@@ -582,6 +582,7 @@ impl FactCollectorCore {
         init_state.bp_value = init_state.sp_value;
 
         let mut traversed: FxHashSet<u32> = FxHashSet::default();
+        let mut enqueued = FxHashSet::default();
         // (depth, state, node, the node to return to, is a tail call)
         let mut queue: VecDeque<(u32, State, u32, Option<u32>, bool)> = VecDeque::new();
         queue.push_back((0, init_state, startpoint, None, false));
@@ -685,6 +686,7 @@ impl FactCollectorCore {
             }
 
             let mut next: Vec<(u32, Option<u32>, bool)> = Vec::new();
+            let mut queued_successor = false;
             let mut call_succ = None;
             let mut ret_succ = None;
             let mut call_is_tail = false;
@@ -700,7 +702,12 @@ impl FactCollectorCore {
                         }
                         Some(EdgeKind::Transition) if !outside => {
                             if !traversed.contains(&succ) {
-                                next.push((succ, None, false));
+                                if enqueued.insert(succ) {
+                                    next.push((succ, None, false));
+                                } else {
+                                    // A join already in the queue still counts as a successor.
+                                    queued_successor = true;
+                                }
                             }
                         }
                         Some(EdgeKind::Call | EdgeKind::Syscall | EdgeKind::Transition) => {
@@ -729,7 +736,7 @@ impl FactCollectorCore {
                 };
                 queue.push_back((depth + 1, succ_state, succ, retnode, is_tail));
             }
-            if let Some(mut state) = state {
+            if !queued_successor && let Some(mut state) = state {
                 state.settle_call_ret(config.ret_offset, config.bytes);
                 self.end_states.push(state);
             }
