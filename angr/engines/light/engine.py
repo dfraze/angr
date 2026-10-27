@@ -192,6 +192,7 @@ _VEX_EXPR_HANDLER_NAMES = {
         "VECRET",
         "GSPTR",
         "RdTmp",
+        "DataSensitiveRdTmp",
         "Get",
         "GetI",
         "Load",
@@ -426,6 +427,9 @@ class SimEngineLightVEX[StateType, DataType_co, ResultType, StmtDataType](
 
     @abstractmethod
     def _handle_expr_RdTmp(self, expr: pyvex.expr.RdTmp) -> DataType_co: ...
+
+    def _handle_expr_DataSensitiveRdTmp(self, expr) -> DataType_co:
+        return self._handle_expr_RdTmp(expr)
 
     @abstractmethod
     def _handle_expr_Get(self, expr: pyvex.expr.Get) -> DataType_co: ...
