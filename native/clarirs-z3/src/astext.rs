@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::CStr;
 
 use clarirs_core::{algorithms::walk, prelude::*};
@@ -551,7 +552,44 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
     /// few kinds that span sorts (`Ite`, uninterpreted constants, numerals) pick
     /// the result sort from the Z3 sort kind.
     fn from_z3(ctx: &'c Context<'c>, ast: impl Into<RcAst>) -> Result<Self, ClarirsError> {
-        let ast = ast.into();
+        AstRef::from_z3_memo(ctx, &mut HashMap::new(), ast.into())
+    }
+}
+
+/// Z3 ASTs are DAGs. We convert each shared subterm once, and use the Z3 AST id as the key.
+trait FromZ3Memo<'c>: Sized {
+    fn from_z3_memo(
+        ctx: &'c Context<'c>,
+        memo: &mut HashMap<u32, AstRef<'c>>,
+        ast: RcAst,
+    ) -> Result<Self, ClarirsError>;
+    fn from_z3_uncached(
+        ctx: &'c Context<'c>,
+        memo: &mut HashMap<u32, AstRef<'c>>,
+        ast: RcAst,
+    ) -> Result<Self, ClarirsError>;
+}
+
+impl<'c> FromZ3Memo<'c> for AstRef<'c> {
+    fn from_z3_memo(
+        ctx: &'c Context<'c>,
+        memo: &mut HashMap<u32, AstRef<'c>>,
+        ast: RcAst,
+    ) -> Result<Self, ClarirsError> {
+        let id = Z3_CONTEXT.with(|z3_ctx| unsafe { Z3_get_ast_id(*z3_ctx, *ast) });
+        if let Some(hit) = memo.get(&id) {
+            return Ok(hit.clone());
+        }
+        let result = AstRef::from_z3_uncached(ctx, memo, ast)?;
+        memo.insert(id, result.clone());
+        Ok(result)
+    }
+
+    fn from_z3_uncached(
+        ctx: &'c Context<'c>,
+        memo: &mut HashMap<u32, AstRef<'c>>,
+        ast: RcAst,
+    ) -> Result<Self, ClarirsError> {
         Z3_CONTEXT.with(|z3_ctx| unsafe {
             let z3_ctx = *z3_ctx;
             match Z3_get_ast_kind(z3_ctx, *ast) {
@@ -595,7 +633,7 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
                     let decl = require(Z3_get_app_decl(z3_ctx, app))?;
                     let decl_kind = Z3_get_decl_kind(z3_ctx, decl);
                     let arg_raw = |i| RcAst::try_from(Z3_get_app_arg(z3_ctx, app, i));
-                    let arg = |i| AstRef::from_z3(ctx, arg_raw(i)?);
+                    let mut arg = |i| AstRef::from_z3_memo(ctx, memo, arg_raw(i)?);
                     let rm = |i| parse_fprm_from_z3(z3_ctx, *arg_raw(i)?);
 
                     match decl_kind {
@@ -754,7 +792,7 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
                                                 RcAst::try_from(Z3_mk_int2bv(z3_ctx, 64, off))?;
                                             let offset_simplified =
                                                 RcAst::try_from(Z3_simplify(z3_ctx, *offset_bv))?;
-                                            let offset = AstRef::from_z3(ctx, offset_simplified)?;
+                                            let offset = AstRef::from_z3_memo(ctx, memo, offset_simplified)?;
                                             ctx.str_index_of(haystack, needle, offset)
                                         }
                                         DeclKind::StrToInt => ctx.str_to_bv(AstRef::from_z3(
