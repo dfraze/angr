@@ -1616,6 +1616,7 @@ def replace_and_build(
     max_stmt_size: int,
     growth_watch_min_replacements: int,
     limit_rejections: list[tuple[Any, Expression]] | None = None,
+    depth_exempt: set[tuple[Any, int]] | None = None,
 ) -> tuple[bool, Block]:
     """
     Apply the replacements of ``SPropagator`` to a block. Returns ``(replaced, block)``. Raises ValueError on an input

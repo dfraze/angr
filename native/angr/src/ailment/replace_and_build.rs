@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PySet, PyTuple};
 
 use crate::ailment::ail_expr::{AilExpression, ExprInner, Expression, PhiEntry};
 use crate::ailment::ail_stmt::{AilStatement, Statement, StmtHeader, StmtInner};
@@ -141,7 +141,7 @@ fn assignment(stmt: &AilStatement, dst: &Arc<AilExpression>, src: AilExpression)
 /// `limit_rejections` records `(location, old expression)` of each replacement that the depth limit or the statement
 /// size limit rejects.
 #[pyfunction]
-#[pyo3(signature = (block, replacements, ail_manager, replace_assignment_dsts, replace_loads, gp, replace_registers, max_expr_depth, max_stmt_size, growth_watch_min_replacements, limit_rejections=None))]
+#[pyo3(signature = (block, replacements, ail_manager, replace_assignment_dsts, replace_loads, gp, replace_registers, max_expr_depth, max_stmt_size, growth_watch_min_replacements, limit_rejections=None, depth_exempt=None))]
 #[expect(clippy::too_many_arguments)]
 pub fn replace_and_build<'py>(
     py: Python<'py>,
@@ -156,6 +156,7 @@ pub fn replace_and_build<'py>(
     max_stmt_size: i64,
     growth_watch_min_replacements: usize,
     limit_rejections: Option<&Bound<'py, PyList>>,
+    depth_exempt: Option<&Bound<'py, PySet>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     match run(
         py,
@@ -170,6 +171,7 @@ pub fn replace_and_build<'py>(
         max_stmt_size,
         growth_watch_min_replacements,
         limit_rejections,
+        depth_exempt,
     ) {
         Ok(r) => Ok(r),
         Err(Stop::Err(e)) => Err(e),
@@ -193,6 +195,7 @@ fn run<'py>(
     max_stmt_size: i64,
     growth_watch_min_replacements: usize,
     limit_rejections: Option<&Bound<'py, PyList>>,
+    depth_exempt: Option<&Bound<'py, PySet>>,
 ) -> ResultAndReason<Bound<'py, PyTuple>> {
     let Ok(rust_block) = block.cast::<Block>() else {
         return Err(Stop::Unsupported("the block is not a Block"));
@@ -256,6 +259,15 @@ fn run<'py>(
     let mut sizes: HashMap<usize, i64> = HashMap::new();
     // the statements that have rejected a replacement
     let mut saturated: HashSet<usize> = HashSet::new();
+    // Only consult Python for a replacement that would otherwise hit the depth limit.
+    let exempt = |item: &Item<'py>| -> PyResult<bool> {
+        match (depth_exempt, &item.old.expr.inner) {
+            (Some(pairs), ExprInner::VirtualVariable { varid, .. }) => {
+                pairs.contains((&codelocs[item.group], *varid))
+            }
+            _ => Ok(false),
+        }
+    };
     let reject = |item: &Item<'py>| -> PyResult<()> {
         match limit_rejections {
             Some(rejections) => rejections.append((&codelocs[item.group], &item.old_obj)),
@@ -377,6 +389,7 @@ fn run<'py>(
                         && new.header.depth > 1
                         && new_src.header.depth >= old.header.depth
                         && new_src.header.depth as i64 > max
+                        && !exempt(item)?
                     {
                         // a replacement that is too deep is not applied, to prevent exponential blowup
                         r = false;
@@ -395,7 +408,7 @@ fn run<'py>(
                     else {
                         return Err(Stop::Unsupported("a statement has no depth"));
                     };
-                    if new_depth >= depth && new_depth as i64 > max - 1 {
+                    if new_depth >= depth && new_depth as i64 > max - 1 && !exempt(item)? {
                         r = false;
                         reject(item)?;
                     }

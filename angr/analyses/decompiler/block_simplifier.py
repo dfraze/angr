@@ -348,10 +348,12 @@ class BlockSimplifier:
         max_expr_depth: int | None = 13,
         max_stmt_size: int = 20_000,
         limit_rejections: list[tuple[AILCodeLocation, Expression]] | None = None,
+        depth_exempt: set[tuple[AILCodeLocation, int]] | None = None,
     ) -> tuple[bool, Block]:
         """
         Apply replacements to a block.
 
+        :param depth_exempt: Pairs of (use location, varid) exempt from the expression depth limit.
         :param limit_rejections: Records the location and the replaced expression of each replacement that is rejected
                                  by the depth limit or the statement size limit. None to disable the recording.
         :return: A tuple of (True if any replacement is applied, the new block or the original block).
@@ -368,6 +370,7 @@ class BlockSimplifier:
             max_stmt_size,
             _STMT_GROWTH_WATCH_MIN_REPLACEMENTS,
             limit_rejections,
+            depth_exempt or None,
         )
 
     @staticmethod
@@ -382,6 +385,7 @@ class BlockSimplifier:
         max_expr_depth: int | None = 13,
         max_stmt_size: int = 20_000,
         limit_rejections: list[tuple[AILCodeLocation, Expression]] | None = None,
+        depth_exempt: set[tuple[AILCodeLocation, int]] | None = None,
     ) -> tuple[bool, Block]:
         """
         The Python implementation of `replace_and_build`, which no longer runs.
@@ -425,6 +429,11 @@ class BlockSimplifier:
                 new = new.deep_copy(ail_manager)
                 limit_rejected = False
                 stmt = new_statements[codeloc.stmt_idx]
+                exempt = (
+                    depth_exempt is not None
+                    and isinstance(old, VirtualVariable)
+                    and (codeloc, old.varid) in depth_exempt
+                )
                 if (
                     not replace_loads
                     and isinstance(old, Load)
@@ -477,6 +486,7 @@ class BlockSimplifier:
                             if (
                                 r
                                 and max_expr_depth is not None
+                                and not exempt
                                 and new.depth > 1
                                 and new_src.depth >= old.depth
                                 and new_src.depth > max_expr_depth
@@ -492,6 +502,7 @@ class BlockSimplifier:
                         if (
                             r
                             and max_expr_depth is not None
+                            and not exempt
                             and new.depth > 1
                             and new_stmt.depth >= stmt.depth
                             and new_stmt.depth > max_expr_depth - 1
