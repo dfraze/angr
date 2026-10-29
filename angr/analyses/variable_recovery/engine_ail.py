@@ -23,7 +23,7 @@ from angr.analyses.typehoon.translator import TypeTranslator
 from angr.engines.light.engine import SimEngineNostmtAIL, ail_binop_handler, ail_unop_handler
 from angr.errors import SimMemoryMissingError
 from angr.procedures.stubs.format_parser import FormatParser, FormatSpecifier, ScanfFormatParser
-from angr.sim_type import SimTypeBottom, SimTypeFunction, SimTypePointer
+from angr.sim_type import SimTypeArray, SimTypeBottom, SimTypeFunction, SimTypePointer
 from angr.sim_variable import SimStackVariable, SimVariable
 from angr.storage.memory_mixins.paged_memory.pages.multi_values import MultiValues
 from angr.utils.constants import MAX_ACCESS_SIZE
@@ -103,8 +103,11 @@ def format_string_arg_types(project, func_name: str, arg_values: list[int | None
     for spec in specifiers:
         ty = spec.ty
         if is_scanf and not isinstance(ty, SimTypePointer):
-            # scanf arguments are pointers to the destination type
-            ty = SimTypePointer(ty)
+            # A scalar conversion writes one object, even if its stack slot has padding.
+            if spec.string[-1:] not in (b"c", b"s", b"["):
+                ty = SimTypePointer(SimTypeArray(ty, length=1)).with_arch(project.arch)
+            else:
+                ty = SimTypePointer(ty)
         arg_types.append(ty)
     return arg_types
 
