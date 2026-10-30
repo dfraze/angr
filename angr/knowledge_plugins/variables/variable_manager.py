@@ -1564,6 +1564,23 @@ class VariableManagerInternal(Serializable):
         congruence_classes = {
             v: {v} for v in self.get_variables() + list(self._phi_variables) if not isinstance(v, SimConstantVariable)
         }
+        # A map from `id(class)` to the vvar IDs of the class members and their interference neighbors.
+        class_vvars: dict[int, tuple[set[int], set[int]]] = {}
+
+        def class_sets(class_: set[SimVariable]) -> tuple[set[int], set[int]]:
+            sets = class_vvars.get(id(class_))
+            if sets is None:
+                assert interference is not None
+                vvar_ids: set[int] = set()
+                for m in class_:
+                    vvar_ids.update(self._variable_to_vvarids.get(m, ()))
+                neighbors: set[int] = set()
+                adj = interference.adj
+                for vvar_id in vvar_ids:
+                    if vvar_id in adj:
+                        neighbors.update(adj[vvar_id])
+                sets = class_vvars[id(class_)] = (vvar_ids, neighbors)
+            return sets
 
         def unify(v1: SimVariable, v2: SimVariable):
             canon_partition = congruence_classes[v1]
@@ -1573,24 +1590,15 @@ class VariableManagerInternal(Serializable):
             canon_partition.update(old_partition)
             for v in old_partition:
                 congruence_classes[v] = canon_partition
+            old_sets = class_vvars.pop(id(old_partition), None)
+            canon_sets = class_vvars.get(id(canon_partition))
+            if canon_sets is not None:
+                if old_sets is None:
+                    del class_vvars[id(canon_partition)]
+                else:
+                    canon_sets[0].update(old_sets[0])
+                    canon_sets[1].update(old_sets[1])
 
-        # the vvar IDs of the congruence class of each variable and the vvar IDs that interfere with the class
-        class_vvarids: dict[SimVariable, tuple[set[int], set[int]]] = {}
-
-        def vvarids_of_class(v: SimVariable, interference: networkx.Graph[int]) -> tuple[set[int], set[int]]:
-            cached = class_vvarids.get(v)
-            if cached is not None:
-                return cached
-            ids: set[int] = set()
-            for member in congruence_classes[v]:
-                ids |= self._variable_to_vvarids[member]
-            interfering_ids: set[int] = set()
-            for vvar_id in ids:
-                if vvar_id in interference:
-                    interfering_ids.update(interference.adj[vvar_id])
-            for member in congruence_classes[v]:
-                class_vvarids[member] = ids, interfering_ids
-            return ids, interfering_ids
 
         if interference is not None:
             # unify variables based on phi nodes
@@ -1608,11 +1616,21 @@ class VariableManagerInternal(Serializable):
             ):
                 stack_vars_by_offset[v.offset].add(v)
             for vs in stack_vars_by_offset.values():
+                if len(vs) < 2:
+                    continue
                 elems = sorted(vs, key=lambda v: v.ident or "")
+                distinct_keys = len({v.ident or "" for v in elems}) == len(elems)
                 for v1 in elems:
-                    for v2 in sorted(
-                        vs - cast(set[SimStackVariable], congruence_classes[v1]), key=lambda v: v.ident or ""
-                    ):
+                    class1 = congruence_classes[v1]
+                    if distinct_keys:
+                        candidates = [v2 for v2 in elems if v2 not in class1]
+                    else:
+                        candidates = sorted(vs - cast(set[SimStackVariable], class1), key=lambda v: v.ident or "")
+                    for v2 in candidates:
+                        class1 = congruence_classes[v1]
+                        class2 = congruence_classes[v2]
+                        if class1 is class2:
+                            continue
                         if v1.size != v2.size and (
                             v1 in self.variables_with_manual_types or v2 in self.variables_with_manual_types
                         ):
@@ -1621,18 +1639,9 @@ class VariableManagerInternal(Serializable):
                             continue
                         if self._stack_vars_are_slot_reuse(v1, v2):
                             continue
-                        # Check that merging v1's class with v2's class
-                        # doesn't put interfering variables together.
-                        class2 = congruence_classes[v2]
-                        if congruence_classes[v1] is not class2:
-                            ids1, interfering_ids1 = vvarids_of_class(v1, interference)
-                            ids2, interfering_ids2 = vvarids_of_class(v2, interference)
-                            if not interfering_ids1.isdisjoint(ids2):
-                                continue
-                            ids1 |= ids2
-                            interfering_ids1 |= interfering_ids2
-                            for member in class2:
-                                class_vvarids[member] = ids1, interfering_ids1
+                        # we must not merge interfering variables
+                        if not class_sets(class1)[1].isdisjoint(class_sets(class2)[0]):
+                            continue
                         unify(v1, v2)
 
         classes_dedup = {
