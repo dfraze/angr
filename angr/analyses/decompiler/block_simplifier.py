@@ -353,7 +353,8 @@ class BlockSimplifier:
         """
         Apply replacements to a block.
 
-        :param depth_exempt: Pairs of (use location, varid) exempt from the expression depth limit.
+        :param depth_exempt: Pairs of `(use location, varid)` whose replacement ignores `max_expr_depth`. The
+                             caller guarantees that these replacements cannot blow up.
         :param limit_rejections: Records the location and the replaced expression of each replacement that is rejected
                                  by the depth limit or the statement size limit. None to disable the recording.
         :return: A tuple of (True if any replacement is applied, the new block or the original block).
