@@ -1231,22 +1231,31 @@ impl FactCollectorCore {
     // Stack pointer changes
     //
 
-    /// The stack pointer change of a block that only sets sp to sp plus a constant. None for any other block.
-    fn simple_sp_delta(config: &FactCollectorConfig, block: &VexBlock) -> Option<i128> {
-        let (word_ty, add_op) = match config.bits {
-            32 => (vex_ffi::ITY_I32, ExactOp::Add32),
-            64 => (vex_ffi::ITY_I64, ExactOp::Add64),
+    /// The stack pointer change of a return instruction. Synthetic blocks cannot be lifted
+    /// one instruction at a time, so carry SP through the block and measure from its last IMark.
+    fn simple_sp_delta(
+        config: &FactCollectorConfig,
+        block: &VexBlock,
+        synthetic: bool,
+    ) -> Option<i128> {
+        let (word_ty, add_op, sub_op) = match config.bits {
+            32 => (vex_ffi::ITY_I32, ExactOp::Add32, ExactOp::Sub32),
+            64 => (vex_ffi::ITY_I64, ExactOp::Add64, ExactOp::Sub64),
             _ => return None,
         };
         let mut sp_tmps: FxHashMap<u32, i128> = FxHashMap::default();
         let mut delta = None;
+        let mut before = None;
         for stmt in &block.stmts {
             match stmt {
+                Stmt::IMark { .. } if synthetic => before = Some(delta.unwrap_or(0)),
                 Stmt::WrTmp { tmp, data } => match block.expr(*data) {
                     Expr::Get { offset, ty } if *offset == config.sp_offset && *ty == word_ty => {
-                        sp_tmps.insert(*tmp, 0);
+                        sp_tmps.insert(*tmp, if synthetic { delta.unwrap_or(0) } else { 0 });
                     }
-                    Expr::Binop { op, args } if op.exact == add_op => {
+                    Expr::Binop { op, args }
+                        if op.exact == add_op || (synthetic && op.exact == sub_op) =>
+                    {
                         if let Expr::RdTmp(base) = block.expr(args[0])
                             && let Some(base_delta) = sp_tmps.get(base).copied()
                             && let Expr::Const {
@@ -1254,7 +1263,15 @@ impl FactCollectorCore {
                                 ..
                             } = block.expr(args[1])
                         {
-                            sp_tmps.insert(*tmp, base_delta + *v as i128);
+                            let v = *v as i128;
+                            sp_tmps.insert(
+                                *tmp,
+                                if op.exact == add_op {
+                                    base_delta + v
+                                } else {
+                                    base_delta - v
+                                },
+                            );
                         }
                     }
                     _ => {}
@@ -1275,6 +1292,9 @@ impl FactCollectorCore {
                 Stmt::IMark { .. } | Stmt::AbiHint { .. } | Stmt::NoOp | Stmt::Store { .. } => {}
                 _ => return None,
             }
+        }
+        if synthetic {
+            return Some(delta? - before?);
         }
         delta.filter(|d| *d < 1i128 << (config.bits - 1))
     }
@@ -1602,7 +1622,13 @@ impl FactCollectorCore {
 
     /// Returns the numbers of bytes that the ret instructions of a function pop after the return address, and the
     /// (address, size) of the ret instructions that we cannot analyze.
-    fn ret_pops(&mut self, py: Python<'_>, graph: &Bound<'_, FunctionGraph>) -> PyResult<RetPops> {
+    #[pyo3(signature = (graph, synthetic=None))]
+    fn ret_pops(
+        &mut self,
+        py: Python<'_>,
+        graph: &Bound<'_, FunctionGraph>,
+        synthetic: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<RetPops> {
         // We read the return sites before lifting blocks so that we do not keep the graph borrowed while we call
         // into Python
         let endpoints: Vec<(u64, u32)> = {
@@ -1629,10 +1655,18 @@ impl FactCollectorCore {
             let Some(last_ins_addr) = block.last_instruction_addr() else {
                 continue;
             };
+            if let Some(synthetic) = synthetic
+                && synthetic.contains(addr)?
+            {
+                if let Some(delta) = Self::simple_sp_delta(config, &block, true) {
+                    pops.insert(delta - config.bytes as i128);
+                }
+                continue;
+            }
             // ret must be the last instruction of the block, so we only lift the last instruction
             let last_size = (addr + block.size as u64).saturating_sub(last_ins_addr) as u32;
             let last_block = self.lift(py, last_ins_addr, last_size, false)?;
-            match Self::simple_sp_delta(config, &last_block) {
+            match Self::simple_sp_delta(config, &last_block, false) {
                 Some(delta) => {
                     pops.insert(delta - config.bytes as i128);
                 }

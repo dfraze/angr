@@ -319,6 +319,7 @@ class FactCollector(Analysis):
         engine = self.project.factory.default_engine
         return (
             isinstance(engine, VEXLifter)
+            and self.function.addr not in self.project.synthetic_irsbs
             and not engine.selfmodifying_code
             and not self.project.kb.patches.has_patches()
         )
@@ -399,7 +400,7 @@ class FactCollector(Analysis):
         The numbers of bytes that the ret instructions of func pop after popping the return addr on the stack.
         """
         sp_offset = self.project.arch.sp_offset
-        resolved, unresolved = self._core.ret_pops(func._graph)
+        resolved, unresolved = self._core.ret_pops(func._graph, self.project.synthetic_irsbs or None)
         pops = set(resolved)
         for last_ins_addr, size in unresolved:
             last_ins_block = self.project.factory.block(last_ins_addr, size=size)

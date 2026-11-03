@@ -86,7 +86,7 @@ class FactCollectorCore:
         :returns: True if every path from the entry to every return site fully writes the register. False otherwise.
         """
 
-    def ret_pops(self, graph: FunctionGraph) -> tuple[list[int], list[tuple[int, int]]]:
+    def ret_pops(self, graph: FunctionGraph, synthetic: dict | None = None) -> tuple[list[int], list[tuple[int, int]]]:
         """
         :returns: The numbers of bytes that the ret instructions of a function pop after the return address, and the
             (address, size) of the ret instructions that we cannot analyze.
