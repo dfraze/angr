@@ -60,6 +60,8 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
         self._vvar_slot: dict[int, tuple] = {}
         self._referenced_vvars: set[int] = set()
         self._slot_bound_vvars: set[int] = slot_bound_vvars or set()
+        # when slot-bound vvars are given, a copy that takes a value out of a bound slot is a temporary
+        self._off_slot_copies = slot_bound_vvars is not None
         self.vvar_id_start = vvar_id_start
         self.ail_manager = ail_manager
         self._stmts_to_prepend = defaultdict(list)
@@ -180,6 +182,7 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
             # variable that one back edge leaves untouched), and the two roles need separate copies
             candidate_vvar_set: set[tuple[bool, int]] = set()
             unresolved_neighbor_map: defaultdict[tuple[bool, int], set[tuple[bool, int]]] = defaultdict(set)
+            slot_candidates: set[tuple[bool, int]] = set()
 
             for i in range(-1, len(src_and_varids)):
                 for j in range(i + 1, len(src_and_varids)):
@@ -195,7 +198,10 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
 
                     conflicting = _slot_conflict(var1, var2)
                     if conflicting:
-                        candidate_vvar_set |= conflicting
+                        if var1 in conflicting:
+                            slot_candidates.add((i != -1, var1))
+                        if var2 in conflicting:
+                            slot_candidates.add((True, var2))
                     elif _classes_interfere(var1, var2):
                         # the intersection considers both liveouts and the vvars used in the last statement of the
                         # block if it is a jump or a conditional jump because we cannot insert a vvar copy statement
@@ -228,6 +234,8 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
                             unresolved_neighbor_map[cand1].add(cand2)
                             unresolved_neighbor_map[cand2].add(cand1)
 
+            candidate_vvar_set.update(slot_candidates)
+
             # process unresolved_neighbor_map in a decreasing order of the number of neighbors
             while unresolved_neighbor_map:
                 cand, neighbors = max(unresolved_neighbor_map.items(), key=lambda x: (len(x[1]), x[0][1], x[0][0]))
@@ -241,14 +249,17 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
                         if not unresolved_neighbor_map[neighbor]:
                             del unresolved_neighbor_map[neighbor]
 
-            # insert copies of variables as needed; the destination goes first
+            # Insert the destination copy first when the same variable plays both roles.
             for is_source, varid in sorted(candidate_vvar_set):
-                insertion_type, new_vvar_ids = self._insert_vvar_copy(varid, {phi_id}, is_source)
+                off_slot = self._off_slot_copies and (is_source, varid) in slot_candidates
+                insertion_type, new_vvar_ids = self._insert_vvar_copy(varid, {phi_id}, is_source, off_slot=off_slot)
 
                 if insertion_type == 0:
                     for src, old_vvar_id, new_vvar_id in sorted(new_vvar_ids):
                         self.copied_vvar_ids.add(new_vvar_id)
-                        self._vvar_slot[new_vvar_id] = self._vvar_slot.get(old_vvar_id)
+                        self._vvar_slot[new_vvar_id] = (
+                            ("vvar", new_vvar_id) if off_slot else self._vvar_slot.get(old_vvar_id)
+                        )
                         _make(new_vvar_id)
                         live_outs[src].add(new_vvar_id)
 
@@ -267,7 +278,9 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
                 else:  # insertion_type == 1, i.e. the copy replaces the phi destination
                     for phi_block_loc, old_phi_varid, new_phi_varid in sorted(new_vvar_ids):
                         self.copied_vvar_ids.add(new_phi_varid)
-                        self._vvar_slot[new_phi_varid] = self._vvar_slot.get(old_phi_varid)
+                        self._vvar_slot[new_phi_varid] = (
+                            ("vvar", new_phi_varid) if off_slot else self._vvar_slot.get(old_phi_varid)
+                        )
                         _make(new_phi_varid)
 
                         live_ins[phi_block_loc].discard(old_phi_varid)
@@ -306,7 +319,7 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
         return mapping
 
     def _insert_vvar_copy(
-        self, varid: int, phi_varids: set[int], is_source: bool
+        self, varid: int, phi_varids: set[int], is_source: bool, off_slot: bool = False
     ) -> tuple[int, set[tuple[tuple[int, int], int, int]]]:
         new_vvar_info: set[tuple[tuple[int, int], int, int]] = set()
         new_vvar_id = self.vvar_id_start
@@ -341,6 +354,8 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
                         )
                         new_category = phi_stmt.dst.category
                         new_oident = phi_stmt.dst.oident
+                        if off_slot:
+                            new_category, new_oident = VirtualVariableCategory.TMP, new_vvar_id
                         new_vvar = VirtualVariable(
                             self.ail_manager.next_atom(),
                             new_vvar_id,
@@ -398,9 +413,9 @@ class GraphDephicationVVarMapping(Analysis):  # pylint:disable=abstract-method
                 self.ail_manager.next_atom(),
                 new_vvar_id,
                 phi_vvar.bits,
-                phi_vvar.category,
-                oident=phi_vvar.oident,
-                reg_vvars=phi_vvar.reg_vvars,
+                VirtualVariableCategory.TMP if off_slot else phi_vvar.category,
+                oident=new_vvar_id if off_slot else phi_vvar.oident,
+                reg_vvars=None if off_slot else phi_vvar.reg_vvars,
                 ins_addr=ins_addr,
             )
             assignment = Assignment(self.ail_manager.next_atom(), phi_vvar, new_vvar, ins_addr=ins_addr, dephi=True)
