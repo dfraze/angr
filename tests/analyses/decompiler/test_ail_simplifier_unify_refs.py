@@ -42,11 +42,7 @@ class TestAILSimplifierUnifyRefs(unittest.TestCase):
         graph.add_node(block)
         func = Function(proj.kb.functions, 0x401000)
         simp = proj.analyses.AILSimplifier(
-            func,
-            func_graph=graph,
-            ail_manager=ailment.Manager(),
-            unify_variables=True,
-            keep_referenced_arg_copies=True,
+            func, func_graph=graph, ail_manager=ailment.Manager(), unify_variables=True, vm_deobfuscation=True
         )
         return next(iter(simp.func_graph)).statements
 
