@@ -1,9 +1,8 @@
 # pylint:disable=no-member,protected-access
 from __future__ import annotations
 
-from collections import defaultdict
-
 import logging
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
@@ -55,8 +54,8 @@ class CFGModel(Serializable):
         "_iropt_level",
         "_memory_data",
         "_node_addrs",
-        "_nodes_by_addr",
         "_node_function_addrs_complete",
+        "_nodes_by_addr",
         "_segment_budget",
         "edges_to_repair",
         "graph",
