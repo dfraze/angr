@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import networkx
 import pyvex
@@ -753,6 +753,7 @@ class PropagatorState:
         self.gpr_size = arch.bits // arch.byte_width  # size of the general-purpose registers
         self._replacements = defaultdict(dict) if replacements is None else replacements
         self._concrete_states = concrete_states
+        self.merged_stack_pointers = None
 
     def __repr__(self):
         return "<PropagatorState>"
@@ -815,6 +816,7 @@ class PropagatorState:
     @concrete_states.setter
     def concrete_states(self, v):
         self._concrete_states = v
+        self.merged_stack_pointers = None
 
     def get_concrete_state(self, block_id):
         """
@@ -896,9 +898,14 @@ class PropagatorVEXState(PropagatorState):
         if merged_concrete_state is None:
             l.debug("Merged state is None")
 
-        return PropagatorVEXState(
+        result = PropagatorVEXState(
             arch=self.arch, concrete_states=merged_concrete_states, replacements=merged_replacements
-        ), None
+        )
+        # A loop can carry multiple stack heights. The merge computed one abstract
+        # state for each height, in this order. Reuse the keys without solving again.
+        if len(merged_concrete_states) > 1:
+            result.merged_stack_pointers = tuple(states_on_same_sp)
+        return result, None
 
     def _merge_concrete_states(self, state0, state1):
         """
@@ -1317,6 +1324,39 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
             if target is not None:
                 succ.globals["cur_block_id"] = target.block_id
 
+    def _unresolved_graph_targets(self, node, state):
+        """Follow the known edges of an unresolved jump, keeping distinct block IDs at a shared address."""
+        targets = list(self._graph.successors(node))
+        if len(targets) == 1:
+            # Preserve the single traced continuation, including the state itself.
+            yield state, targets[0]
+            return
+
+        ip = state.regs.ip
+        solver = state.partial_symbolic_constraint_solver._solver
+        counts = Counter(target.addr for target in targets)
+        for target in targets:
+            conditions = [ip == target.addr]
+            if counts[target.addr] > 1:
+                entry = self._entry_vip(target.block_id, state)
+                if entry is not None:
+                    vip, traced = entry
+                    conditions.append(vip == traced)
+            try:
+                # Use the underlying solver even in fastpath mode. A failed query does not rule out an edge.
+                if not solver.satisfiable(extra_constraints=tuple(conditions)):
+                    continue
+            except SOLVER_EVAL_ERRORS:
+                l.debug("Could not check an unresolved graph edge", exc_info=True)
+
+            # These are alternative continuations of one abstract state. Keep the feasibility checks
+            # local to this edge, as the partial solver conjoins ordinary constraints at later merges.
+            child = state.copy()
+            if "existing_mba_split_constraints" in child.globals:
+                child.globals["existing_mba_split_constraints"] = child.globals["existing_mba_split_constraints"].copy()
+            child.globals["cur_block_id"] = target.block_id
+            yield child, target
+
     def _pin_vip_to_label(self, state):
         """
         Constrain the split conditions that the VIP of a state depends on, so that the VIP takes the value that the
@@ -1563,7 +1603,10 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         # `_input_taken` records where we used to keep an input. The pages may be missing, and then we run the node
         # again.
         taken = node.block_id in self._input_taken and len(concrete_states) == 1
-        if taken and len(list(self.graph.predecessors(node))) > 1:
+        stack_pointers = abstract_state.merged_stack_pointers
+        if stack_pointers is not None and node.block_id in self.project.loop_start_nodes:
+            changed = self._merged_input_changed(node, stack_pointers, concrete_states)
+        elif taken and len(list(self.graph.predecessors(node))) > 1:
             changed = self._input_changed(node, concrete_states[0])
         elif taken and concrete_states[0].globals["same_sp_merged"]:
             concrete_states[0].globals["same_sp_merged"] = False
@@ -1571,10 +1614,10 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         else:
             changed = True
 
-        l.debug("Changed: " + str(changed))
+        l.debug("Changed: %s", changed)
 
         if not changed:
-            self._keep_input(node, concrete_states)
+            self._keep_input(node, concrete_states, stack_pointers)
             return False, abstract_state
 
         if abstract_state is not self._initial_state:
@@ -1695,6 +1738,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
 
             else:
                 split_same_ip_state = False
+                named_graph_targets = False
                 if len(sim_successors.all_successors) == 1:
                     if node.block_id in self.project.split_same_ips_block_addrs:
                         l.warning("Unexpected state")
@@ -1914,20 +1958,19 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                             new_sim_successors.description = sim_successors.description
                             new_sim_successors.sort = sim_successors.sort
 
-                            assert len(list(self.graph.successors(node))) == 1
-
-                            uncon_succ.regs.ip = list(self.graph.successors(node))[0].addr
-
-                            new_sim_successors.add_successor(
-                                uncon_succ,
-                                list(self.graph.successors(node))[0].addr,
-                                uncon_succ.scratch.guard,
-                                uncon_succ.history.jumpkind,
-                                True,
-                                uncon_succ.scratch.exit_stmt_idx,
-                                uncon_succ.scratch.exit_ins_addr,
-                                uncon_succ.scratch.source,
-                            )
+                            named_graph_targets = self._graph.out_degree(node) > 1
+                            for child, target in self._unresolved_graph_targets(node, uncon_succ):
+                                child.regs.ip = target.addr
+                                new_sim_successors.add_successor(
+                                    child,
+                                    target.addr,
+                                    child.scratch.guard,
+                                    child.history.jumpkind,
+                                    True,
+                                    child.scratch.exit_stmt_idx,
+                                    child.scratch.exit_ins_addr,
+                                    child.scratch.source,
+                                )
 
                             sim_successors = new_sim_successors
                             sim_successors.artifacts["irsb_direct_next"] = True
@@ -2007,7 +2050,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                         l.warning("Unexpected state")
 
                 # the exits of a same-ip branch already set the block IDs of its successors
-                if not split_same_ip_state and not same_ip_branch:
+                if not split_same_ip_state and not same_ip_branch and not named_graph_targets:
                     self._name_successors_by_graph(node, sim_successors.all_successors)
 
                 symbolic_sim_successors = sim_successors
@@ -2189,20 +2232,27 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
 
         # later visits only read the replacements of the previous output of this node
         self._states[block_key] = PropagatorVEXState(arch=self.project.arch, replacements=abstract_state._replacements)
-        self._keep_input(node, concrete_states)
+        self._keep_input(node, concrete_states, stack_pointers)
 
         return True, abstract_state
 
     def _input_changed(self, node, state):
         prev = self._prev_input_states.get(node.block_id)
-        if prev is None:
+        if prev is None or None not in prev:
             return True
-        if len(prev) > 1:
-            l.warning("Unexpected state")
-        # right now we assume only one concrete state
-        return self.compare_concrete_states(state, prev[0])
+        return self.compare_concrete_states(state, prev[None])
 
-    def _keep_input(self, node, concrete_states):
+    def _merged_input_changed(self, node, stack_pointers, states):
+        """Compare every partition of the loop input using the same lattice as for a single input."""
+        prev = self._prev_input_states.get(node.block_id)
+        if prev is None or len(prev) != len(states) or len(stack_pointers) != len(states):
+            return True
+        return any(
+            sp not in prev or self.compare_concrete_states(state, prev[sp])
+            for sp, state in zip(stack_pointers, states, strict=True)
+        )
+
+    def _keep_input(self, node, concrete_states, stack_pointers=None):
         """
         Keep the pages of the input of a node, so that we can compare them with the next input of the node.
 
@@ -2217,7 +2267,15 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
             or node is self._start_node
             or node.block_id in self._shared_block_ids
         ):
-            self._prev_input_states[node.block_id] = [_InputPages(s) for s in concrete_states]
+            if stack_pointers is not None and len(stack_pointers) == len(concrete_states):
+                self._prev_input_states[node.block_id] = {
+                    sp: _InputPages(s) for sp, s in zip(stack_pointers, concrete_states, strict=True)
+                }
+            elif len(concrete_states) == 1:
+                self._prev_input_states[node.block_id] = {None: _InputPages(concrete_states[0])}
+            else:
+                # No merge supplied a unique key for each state. Always run this input.
+                self._prev_input_states.pop(node.block_id, None)
 
     def compare_concrete_states(self, conc_state0, conc_state1):
         changed = False

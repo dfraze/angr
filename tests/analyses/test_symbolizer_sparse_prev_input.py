@@ -6,7 +6,8 @@ import networkx
 
 import angr
 from angr import claripy
-from angr.analyses.symbolizer.symbolizer import PropagatorState, Symbolizer
+from angr.analyses.symbolizer.symbolizer import PropagatorState, PropagatorVEXState, Symbolizer
+from angr.analyses.vm_deobfuscation.vm_deobfuscation import AndingSimSolver
 from angr.storage.memory_mixins import DefaultListPagesMemory
 
 
@@ -67,6 +68,45 @@ class TestSymbolizerSparsePrevInput(unittest.TestCase):
         sym._keep_input(head, [self._state()])
         self.assertEqual(sym._input_taken, set())
         self.assertEqual(sym._prev_input_states, {})
+
+    def test_loop_input_with_two_stack_heights_reaches_fixed_point(self):
+        sym, _, _, head, _, _ = self._sym()
+        head.is_simprocedure = False
+        sym.graph.add_edge(head, head)
+        first = self._state()
+        first.register_plugin("partial_symbolic_constraint_solver", AndingSimSolver())
+        first.globals["cur_block_id"] = head.block_id
+        first.regs.sp = 0x4000
+        first.regs.rax = 42
+        second = first.copy()
+        second.regs.sp = 0x4010
+        second.regs.rax = PropagatorState.top(64)
+        sym.project = first.project
+        sym.project.loop_start_nodes = {head.block_id}
+
+        def merge(*states):
+            inputs = [PropagatorVEXState(first.arch, concrete_states=[s]) for s in states]
+            merged, _ = inputs[0].merge(head, *inputs)
+            return merged
+
+        previous = merge(first, second)
+        assert previous.merged_stack_pointers == (0x4000, 0x4010)
+        sym._keep_input(head, previous.concrete_states, previous.merged_stack_pointers)
+        same = merge(second.copy(), first.copy())
+        # A stable loop stops before dispatching any engine. The order of the inputs may change.
+        changed, _ = sym._run_on_node(head, same)
+        assert not changed
+        assert sym._input_changed(head, first)
+        assert sym._merged_input_changed(head, (0x4000, 0x4020), [first, second])
+        updated = first.copy()
+        updated.regs.rax = PropagatorState.top(64)
+        assert sym._merged_input_changed(head, (0x4000, 0x4010), [updated, second])
+        # A new page in just the second partition must also trigger another visit.
+        updated = second.copy()
+        updated.memory.store(0x6000, claripy.BVV(23, 32))
+        assert sym._merged_input_changed(head, (0x4000, 0x4010), [first, updated])
+        sym._keep_input(head, [first, second])
+        assert sym._merged_input_changed(head, (0x4000, 0x4010), [first, second])
 
 
 if __name__ == "__main__":

@@ -10,8 +10,10 @@ from types import SimpleNamespace
 import networkx
 
 import angr
+from angr import claripy
 from angr.analyses.cfg.vm_cfg_model import VMCFGModel
 from angr.analyses.symbolizer.symbolizer import Symbolizer
+from angr.analyses.vm_deobfuscation.vm_deobfuscation import AndingSimSolver
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.knowledge_plugins.cfg.cfg_node import CFGENode
 
@@ -48,6 +50,50 @@ class TestSymbolizerAdoptedBlockId(unittest.TestCase):
     @staticmethod
     def _succ(addr, cur_block_id):
         return _State(addr, {"cur_block_id": cur_block_id, "cur_vm_vpc": None})
+
+    @staticmethod
+    def _unresolved_state(sym):
+        state = sym.project.factory.blank_state()
+        state.register_plugin("partial_symbolic_constraint_solver", AndingSimSolver(claripy.SolverReplacement()))
+        state.ip = claripy.BVS("target", 64)
+        state.globals["existing_mba_split_constraints"] = []
+        sym.project.vip_at_block_entry = {}
+        return state
+
+    def test_unresolved_single_target(self):
+        sym, pred, target = self._setup()
+        state = self._unresolved_state(sym)
+        assert list(sym._unresolved_graph_targets(pred, state)) == [(state, target)]
+
+    def test_unresolved_targets_are_feasible_and_independent(self):
+        sym, pred, first = self._setup()
+        state = self._unresolved_state(sym)
+        for addr in (0x1010, 0x1018):
+            block_id = BlockID(addr, (), "normal", vm_vpc=None)
+            sym._graph.add_edge(pred, CFGENode(addr, 4, pred._cfg_model, block_id=block_id))
+        solver = state.partial_symbolic_constraint_solver
+        solver.add(claripy.Or(state.ip == first.addr, state.ip == 0x1010))
+        choices = list(sym._unresolved_graph_targets(pred, state))
+        assert [target.addr for _, target in choices] == [first.addr, 0x1010]
+        for child, target in choices:
+            assert child is not state
+            assert child.globals["cur_block_id"] == target.block_id
+            assert child.partial_symbolic_constraint_solver.query_signature() == solver.query_signature()
+        choices[0][0].globals["existing_mba_split_constraints"].append("left")
+        assert not choices[1][0].globals["existing_mba_split_constraints"]
+        assert not state.globals["existing_mba_split_constraints"]
+
+    def test_unresolved_targets_can_share_an_address(self):
+        sym, pred, first = self._setup()
+        state = self._unresolved_state(sym)
+        other_id = BlockID(first.addr, (), "normal", vm_vpc=1)
+        sym._graph.add_edge(pred, CFGENode(first.addr, 4, pred._cfg_model, block_id=other_id, vm_vpc=1))
+        assert sym._graph.out_degree(pred) == 2
+        reg = state.arch.registers["rax"]
+        sym.project.vip_at_block_entry = {first.block_id: (*reg, 2), other_id: (*reg, 1)}
+        state.regs.rax = 1
+        [(child, target)] = sym._unresolved_graph_targets(pred, state)
+        assert target.block_id == child.globals["cur_block_id"] == other_id
 
     def _check(self, cur_block_id):
         sym, pred, _ = self._setup()
