@@ -9,6 +9,7 @@ import unittest
 
 import networkx
 
+from angr.analyses.cfg.vm_exploration_memo import ExplorationMemo
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation
 from angr.knowledge_plugins.cfg.block_id import BlockID
 
@@ -130,6 +131,27 @@ class TestHeadSymbolizations(unittest.TestCase):
 
 class TestPassSchedule(unittest.TestCase):
     """`symbolize_loop_heads` adds loop-head passes after the counted passes."""
+
+    def test_complete_replay_after_graph_shrinks(self):
+        stable = VMDeobfuscation._symbolizer_fixed_point
+        assert stable(10, 10, 10, None)
+        assert not stable(8, 8, 10, None)
+        memo = ExplorationMemo(min_available=0)
+        memo.begin_pass()
+        memo.stats.jobs = 9
+        memo.stats.new = 9
+        memo.end_pass()
+        assert not stable(8, 8, 10, memo)
+        memo.begin_pass()
+        memo.stats.jobs = memo.stats.hits = 9
+        memo.end_pass()
+        assert not stable(8, 10, 10, memo)
+        assert stable(8, 8, 10, memo)
+        memo.stats.hits = memo.stats.jobs = 8
+        assert not stable(8, 8, 10, memo)
+        memo.stats.jobs = 9
+        memo.stats.symb_misses = 1
+        assert not stable(8, 8, 10, memo)
 
     def test_counted_passes_first(self):
         # just_if_themida has `max_symbolizer_iterations=1` and no VM loop. The counted pass symbolizes the merge

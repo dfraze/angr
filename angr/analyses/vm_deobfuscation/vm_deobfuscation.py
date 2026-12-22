@@ -1302,8 +1302,7 @@ class VMDeobfuscation(Analysis):
         all_symbolic_expr_locations = {}
         import pickle
 
-        prev_node_count = 0
-        fixed_point = False
+        prev_node_count = peak_node_count = 0
         if max_symbolizer_iterations is None:
             # with `symbolize_loop_heads`, we run no counted passes unless the caller asks for them
             max_symbolizer_iterations = 0 if symbolize_loop_heads else 100
@@ -1518,14 +1517,15 @@ class VMDeobfuscation(Analysis):
 
             if head_pass:
                 continue
-            fixed_point = len(new_cfg.nodes()) == prev_node_count
-            if fixed_point:
+            node_count = len(new_cfg.nodes())
+            if self._symbolizer_fixed_point(node_count, prev_node_count, peak_node_count, self._exploration_memo):
                 if not loop_head_mode:
                     break
                 # the counted passes are done and the loop-head passes follow
                 counted_passes = symb_iter + 1
 
-            prev_node_count = max(len(new_cfg.nodes()), prev_node_count)
+            prev_node_count = node_count
+            peak_node_count = max(node_count, peak_node_count)
 
         # no pass follows, so we drop the recorded successor states
         if self._exploration_memo is not None:
@@ -1857,6 +1857,21 @@ class VMDeobfuscation(Analysis):
         self.draw_graph(new_cfg, self.artifacts.path("final_result_enc_addr.svg"))
 
         self.log_timing_results()
+
+    @staticmethod
+    def _symbolizer_fixed_point(node_count, prev_node_count, peak_node_count, memo):
+        """A re-exploration can discard paths and then stabilize below its previous peak."""
+        if node_count == peak_node_count:
+            return True
+        # Keep exploring after a drop until a complete replay proves that the
+        # same number of jobs ran without a single new path or changed input.
+        return (
+            node_count == prev_node_count
+            and memo is not None
+            and len(memo.history) >= 2
+            and memo.pass_unchanged()
+            and 0 < memo.stats.hits == memo.stats.jobs == memo.history[-2].jobs
+        )
 
     @staticmethod
     def _symbolizer_pass_kind(symb_iter, counted_passes, loop_head_mode):
