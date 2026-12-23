@@ -26,7 +26,8 @@ use crate::ailment::enums::{ConvertType, ExpressionKind, VirtualVariableCategory
 use crate::ailment::manager::Manager;
 use crate::ailment::ops::{AilBinaryOp, AilUnaryOp};
 use crate::ailment::ssa::{
-    BlockDefUse, TmpSite, VVarSite, ail_code_location, block_defuse, tag_truthy, tmp_use_set,
+    BlockDefUse, TmpSite, VVarSite, ail_code_location, block_defuse, stmt_has_call, tag_truthy,
+    tmp_use_set,
 };
 use crate::ailment::tags::{TagKey, Tags};
 
@@ -992,7 +993,10 @@ impl<'a, 'py> Run<'a, 'py> {
                 // force propagation of stack variables to callsites; we set value to src, but const_value stays None
                 // (never a call: a result slot in the argument area must not re-issue the call at every use)
                 value = Some(src);
-            } else if !vvar.is(Register) && !vvar.is(Parameter) {
+            } else if !(vvar.is(Register)
+                || vvar.is(Parameter)
+                || (vvar.is(TmpCategory) && const_value.is_some()))
+            {
                 continue;
             }
 
@@ -1713,8 +1717,18 @@ impl<'a, 'py> Run<'a, 'py> {
                         // we can propagate this load because either we do not consider memory aliasing problem
                         // within the same instruction (blocks must be originally lifted with
                         // CROSS_INSN_OPT=False), or there is no store between its def and use.
-                        if def_ins != use_ins && self.blocks[b].has_store(def_idx + 1, use_idx)? {
-                            continue;
+                        if def_idx + 1 < use_idx {
+                            let between = &self.blocks[b].stmts()?[def_idx + 1..use_idx];
+                            // A compare-and-swap can overwrite the load within its own instruction.
+                            // The same applies to the intrinsic that can replace the compare-and-swap.
+                            if between.iter().any(|s| {
+                                matches!(s.stmt.inner, StmtInner::CAS { .. })
+                                    || (def_ins == use_ins && stmt_has_call(&s.stmt))
+                                    || (def_ins != use_ins
+                                        && matches!(s.stmt.inner, StmtInner::Store { .. }))
+                            }) {
+                                continue;
+                            }
                         }
                     }
                     self.replace((b as u32, use_idx), &key, &value, true)?;

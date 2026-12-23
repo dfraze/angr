@@ -13,6 +13,7 @@ import networkx
 from angr import ailment
 from angr.analyses.analysis import AnalysesHub, Analysis
 from angr.analyses.cfg import CFGBase
+from angr.analyses.s_propagator import sprop_cache_scope
 from angr.analyses.typehoon.typehoon import Typehoon
 from angr.analyses.typehoon.typevars import TypeVariableManager
 from angr.enums import Flavors
@@ -482,7 +483,7 @@ class Decompiler(Analysis):
                 resolve_pattern_selection(o.convert(v) if o.convert is not None else v)
 
     def _decompile_with_cache(self):
-        with large_young_generation():
+        with sprop_cache_scope({}), large_young_generation():
             self._decompile()
 
     def _reuse_cached_decompilation(self, cache, clinic, codegen) -> None:

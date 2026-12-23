@@ -13,6 +13,7 @@ import networkx
 from angr.ailment import Address, AILBlockRewriter, AILBlockViewer, BinaryOpKind, UnaryOpKind
 from angr.ailment.block import Block
 from angr.ailment.expression import (
+    COMPARISON_OPS,
     FLOAT_OPS,
     ITE,
     BinaryOp,
@@ -400,34 +401,34 @@ def _possible_bits(expr: Expression, depth: int = 0) -> int:
             return 1
         return _possible_bits(expr.operand, depth + 1) & full
     if isinstance(expr, BinaryOp):
-        if expr.op.startswith("Cmp"):
+        if expr.op in COMPARISON_OPS:
             return full & 1
         op0, op1 = expr.operands
-        if expr.op in {"Or", "Xor"}:
+        if expr.op in {BinaryOpKind.Or, BinaryOpKind.Xor}:
             return _possible_bits(op0, depth + 1) | _possible_bits(op1, depth + 1)
-        if expr.op == "And":
+        if expr.op == BinaryOpKind.And:
             return _possible_bits(op0, depth + 1) & _possible_bits(op1, depth + 1)
-        if expr.op == "Shr":
+        if expr.op == BinaryOpKind.Shr:
             bits = _possible_bits(op0, depth + 1)
             if isinstance(op1, Const) and isinstance(op1.value, int):
                 return bits >> op1.value
             return (1 << bits.bit_length()) - 1
-        if expr.op in {"Shl", "Mul"}:
+        if expr.op in {BinaryOpKind.Shl, BinaryOpKind.Mul}:
             for value, other in ((op1, op0), (op0, op1)):
                 if isinstance(value, Const) and isinstance(value.value, int):
-                    if expr.op == "Mul" and value.value <= 0:
+                    if expr.op == BinaryOpKind.Mul and value.value <= 0:
                         break  # not a power of two
-                    shift = value.value if expr.op == "Shl" else value.value.bit_length() - 1
-                    if expr.op == "Mul" and value.value != 1 << shift:
+                    shift = value.value if expr.op == BinaryOpKind.Shl else value.value.bit_length() - 1
+                    if expr.op == BinaryOpKind.Mul and value.value != 1 << shift:
                         break
                     return (_possible_bits(other, depth + 1) << shift) & full
-                if expr.op == "Shl":
+                if expr.op == BinaryOpKind.Shl:
                     break
     return full
 
 
 def _or_terms(expr: Expression) -> list[Expression]:
-    if isinstance(expr, BinaryOp) and expr.op == "Or":
+    if isinstance(expr, BinaryOp) and expr.op == BinaryOpKind.Or:
         return _or_terms(expr.operands[0]) + _or_terms(expr.operands[1])
     return [expr]
 
@@ -446,7 +447,11 @@ class FlagBitsToCondJumpRewriter(AILBlockRewriter):
     def _handle_BinaryOp(  # type: ignore
         self, expr_idx: int, expr: BinaryOp, stmt_idx: int, stmt: Statement, block: Block | None
     ):
-        if expr.op == "And" and isinstance(expr.operands[1], Const) and isinstance(expr.operands[1].value, int):
+        if (
+            expr.op == BinaryOpKind.And
+            and isinstance(expr.operands[1], Const)
+            and isinstance(expr.operands[1].value, int)
+        ):
             base = expr.operands[0]
             conv = None
             if isinstance(base, Convert) and not base.is_signed and base.to_bits < base.from_bits:
@@ -461,12 +466,17 @@ class FlagBitsToCondJumpRewriter(AILBlockRewriter):
                     value = kept[0] if kept else Const(self._ail_manager.next_atom(), 0, base.bits, **base.tags)
                     for term in kept[1:]:
                         value = BinaryOp(
-                            self._ail_manager.next_atom(), "Or", [value, term], False, bits=base.bits, **base.tags
+                            self._ail_manager.next_atom(),
+                            BinaryOpKind.Or,
+                            [value, term],
+                            False,
+                            bits=base.bits,
+                            **base.tags,
                         )
                     if conv is not None:
                         value = Convert(conv.idx, conv.from_bits, conv.to_bits, False, value, **conv.tags)
                     return BinaryOp(
-                        expr.idx, "And", [value, expr.operands[1]], expr.signed, bits=expr.bits, **expr.tags
+                        expr.idx, BinaryOpKind.And, [value, expr.operands[1]], expr.signed, bits=expr.bits, **expr.tags
                     )
         return super()._handle_BinaryOp(expr_idx, expr, stmt_idx, stmt, block)
 
@@ -504,7 +514,7 @@ class _ReferencedStackVVars(AILBlockViewer):
         self.slots: set[tuple[int, int]] = set()
 
     def _handle_UnaryOp(self, expr_idx: int, expr: UnaryOp, stmt_idx: int, stmt, block):
-        if expr.op == "Reference" and isinstance(expr.operand, VirtualVariable) and expr.operand.was_stack:
+        if expr.op == UnaryOpKind.Reference and isinstance(expr.operand, VirtualVariable) and expr.operand.was_stack:
             self.varids.add(expr.operand.varid)
             self.slots.add((expr.operand.stack_offset, expr.operand.stack_offset + expr.operand.size))
         return super()._handle_UnaryOp(expr_idx, expr, stmt_idx, stmt, block)
@@ -530,7 +540,7 @@ class _ExtraDefRefFinder(AILBlockViewer):
         self.has_dirty = False
 
     def _handle_UnaryOp(self, expr_idx: int, expr, stmt_idx: int, stmt, block):
-        if expr.op == "Reference" and expr.tags.get("extra_def", False):
+        if expr.op == UnaryOpKind.Reference and expr.tags.get("extra_def", False):
             self.refs.append(expr)
         return super()._handle_UnaryOp(expr_idx, expr, stmt_idx, stmt, block)
 
@@ -1791,7 +1801,7 @@ class AILSimplifier(Analysis):
         ):
             # the two values are the two halves of one variable
             return lo.base
-        return BinaryOp(self._ail_manager.next_atom(), "Concat", [hi, lo], False, bits=outer.bits, **tags)
+        return BinaryOp(self._ail_manager.next_atom(), BinaryOpKind.Concat, [hi, lo], False, bits=outer.bits, **tags)
 
     def _fold_single_use_insert_bases(self) -> bool:
         """
@@ -1897,7 +1907,7 @@ class AILSimplifier(Analysis):
                     isinstance(stmt, Assignment)
                     and isinstance(stmt.dst, VirtualVariable)
                     and isinstance(stmt.src, BinaryOp)
-                    and stmt.src.op == "Or"
+                    and stmt.src.op == BinaryOpKind.Or
                     and self._is_pure_timeless_expr(stmt.src)
                 ):
                     vvar_terms[stmt.dst.varid] = [(term, _possible_bits(term)) for term in _or_terms(stmt.src)]
@@ -3027,11 +3037,7 @@ class AILSimplifier(Analysis):
         # count the uses of every vvar that is a candidate for removal. vvars that are excluded from removal
         # altogether (e.g., non-eliminatable stack variables) are left out and are neither removed nor kept.
         live_use_counts: dict[int, int] = {}
-        # when we do not remove dead memory definitions, only stores used as explicit call arguments are removable
-        variadic_reads = self._unresolved_variadic_call_reads(blocks) if self._remove_dead_memdefs else set()
-        # stack variables that are read through frame pointers that stack SSA did not resolve
-        self._frame_read_vvar_ids = self._frame_reads(blocks) if self._remove_dead_memdefs else set()
-        variadic_reads |= self._frame_read_vvar_ids
+        frame_reads = self._implicit_frame_reads(blocks)
         # The versions of stack variables that a call may read before the call writes them through an escaped
         # address. No vvar use records these reads.
         call_reads = {
@@ -3042,7 +3048,7 @@ class AILSimplifier(Analysis):
             for varid in stmt.tags.get(tag) or ()
         }
         for vvar_id, codeloc in rd.all_vvar_definitions.items():
-            if vvar_id in dead_vvar_ids or vvar_id in variadic_reads or vvar_id in call_reads:
+            if vvar_id in dead_vvar_ids or vvar_id in frame_reads or vvar_id in call_reads:
                 continue
             uses = None
             if vvar_id in self._propagator_dead_vvar_ids:
@@ -3171,6 +3177,16 @@ class AILSimplifier(Analysis):
             return None
         return ref
 
+    def _implicit_frame_reads(self, blocks: dict[Address, Block]) -> set[int]:
+        """Stack versions that cannot be removed even if there is no explicit SSA use."""
+        if not self._remove_dead_memdefs:
+            self._frame_read_vvar_ids = frozenset()
+            return set()
+        reads = self._unresolved_variadic_call_reads(blocks)
+        reads.update(self._frame_reads(blocks))
+        self._frame_read_vvar_ids = reads
+        return reads
+
     def _unresolved_variadic_call_reads(self, blocks: dict[Address, Block]) -> set[int]:
         succs = {
             (node.addr, node.idx): [(succ.addr, succ.idx) for succ in self.func_graph.successors(node)]
@@ -3219,11 +3235,16 @@ class AILSimplifier(Analysis):
         :return: Statements to remove per block, statements to keep per block, and the ids of all dead vvars.
         """
         sites = rd.current_sites
+        self._dead_dst_carriers = {}
+        # The Python path can preserve just the reference that carries a second, live definition.
+        if sites.has_extra_defs():
+            return self._find_dead_statements_py(rd, blocks, retpoints)
         manager = self._stackarg_offset_manager
         if (manager is not None and manager.all_stackarg_vvars is None) or any(
             not same_statements(new.statements, old.statements) for old, new in self.blocks.items()
         ):
             return self._find_dead_statements_py(rd, blocks, retpoints)
+        frame_reads = self._implicit_frame_reads(blocks)
         to_remove, to_keep, dead_vvar_ids = sites.dead_statements(
             self._removed_vvar_ids,
             self._propagator_dead_vvar_ids,
@@ -3232,6 +3253,7 @@ class AILSimplifier(Analysis):
             retpoints,
             manager.all_stackarg_vvars if manager is not None else None,
             self._remove_dead_memdefs,
+            frame_reads,
         )
         return defaultdict(set, to_remove), defaultdict(set, to_keep), dead_vvar_ids
 
@@ -3575,7 +3597,9 @@ class AILSimplifier(Analysis):
         :param dead_vvar_ids:   IDs of the vvars that are already dead.
         :return:                IDs of the vvars on cycles that nothing outside the cycles uses.
         """
-        return rd.current_sites.cyclic_phi_and_dirty_vvars(dead_vvar_ids, rd.implicit_use_ids)
+        return rd.current_sites.cyclic_phi_and_dirty_vvars(
+            dead_vvar_ids, rd.implicit_use_ids | self._frame_read_vvar_ids
+        )
 
     def _find_cyclic_dependent_phis_and_dirty_vvars_py(self, rd: SRDAModel, dead_vvar_ids: set[int]) -> set[int]:
         blocks_dict: dict[tuple[int, int], Block] = {(bb.addr, bb.idx): bb for bb in self.func_graph}

@@ -15,11 +15,13 @@ from angr import ailment, default_cc
 from angr.ailment import Block, Manager
 from angr.ailment.expression import (
     BinaryOp,
+    BinaryOpKind,
     Const,
     Extract,
     Insert,
     Load,
     UnaryOp,
+    UnaryOpKind,
     VirtualVariable,
     VirtualVariableCategory,
 )
@@ -417,8 +419,8 @@ class TestStructMemberLinking(unittest.TestCase):
             m.next_atom(),
             BinaryOp(
                 m.next_atom(),
-                "Add",
-                [UnaryOp(m.next_atom(), "Reference", part_use, bits=64), Const(m.next_atom(), 2, 64)],
+                BinaryOpKind.Add,
+                [UnaryOp(m.next_atom(), UnaryOpKind.Reference, part_use, bits=64), Const(m.next_atom(), 2, 64)],
                 False,
                 bits=64,
             ),
@@ -466,8 +468,8 @@ class TestStructMemberLinking(unittest.TestCase):
             m.next_atom(),
             BinaryOp(
                 m.next_atom(),
-                "Add",
-                [UnaryOp(m.next_atom(), "Reference", p_use, bits=64), Const(m.next_atom(), 2, 64)],
+                BinaryOpKind.Add,
+                [UnaryOp(m.next_atom(), UnaryOpKind.Reference, p_use, bits=64), Const(m.next_atom(), 2, 64)],
                 False,
                 bits=64,
             ),
@@ -518,7 +520,7 @@ class TestStructMemberLinking(unittest.TestCase):
             Assignment(
                 m.next_atom(),
                 VirtualVariable(m.next_atom(), 11, 64, VirtualVariableCategory.REGISTER, oident=24),
-                UnaryOp(m.next_atom(), "Reference", part_ref, bits=64),
+                UnaryOp(m.next_atom(), UnaryOpKind.Reference, part_ref, bits=64),
                 ins_addr=0x400004,
             ),
         ]
@@ -545,7 +547,7 @@ class TestStructMemberLinking(unittest.TestCase):
             Assignment(
                 m.next_atom(),
                 VirtualVariable(m.next_atom(), 11, 64, VirtualVariableCategory.REGISTER, oident=24),
-                UnaryOp(m.next_atom(), "Reference", whole_ref, bits=64),
+                UnaryOp(m.next_atom(), UnaryOpKind.Reference, whole_ref, bits=64),
                 ins_addr=0x400004,
             ),
         ]
@@ -599,7 +601,10 @@ class TestStructMemberLinking(unittest.TestCase):
             Assignment(m.next_atom(), whole, reg(10, 0x34 * 8), ins_addr=0x400000),
             Assignment(m.next_atom(), part, reg(11, 48), ins_addr=0x400004),
             Assignment(
-                m.next_atom(), reg(12, 64), UnaryOp(m.next_atom(), "Reference", whole_ref, bits=64), ins_addr=0x400008
+                m.next_atom(),
+                reg(12, 64),
+                UnaryOp(m.next_atom(), UnaryOpKind.Reference, whole_ref, bits=64),
+                ins_addr=0x400008,
             ),
         ]
         vm = self._link(

@@ -369,7 +369,7 @@ class PrettyAilUnaryOpObj(PrettyAilTextObj):
 
     def create_subobjs(self, obj: ailment.expression.UnaryOp):
         self.add_text("(")
-        self.add_text(obj.op + " ")
+        self.add_text(str(obj.op) + " ")
         self.add_ailobj(obj.operand)
         self.add_text(")")
 
@@ -382,9 +382,7 @@ class PrettyAilBinaryOpObj(PrettyAilTextObj):
     def create_subobjs(self, obj: ailment.expression.BinaryOp):
         self.add_text("(")
         self.add_ailobj(obj.operands[0])
-        verbose_op = OPSTR_MAP.get(obj.verbose_op, obj.verbose_op)
-        if verbose_op is None:
-            verbose_op = "unknown_op"
+        verbose_op = OPSTR_MAP.get(obj.op.name, obj.op.name)
         self.add_text(" " + verbose_op + " ")
         self.add_ailobj(obj.operands[1])
         self.add_text(")")

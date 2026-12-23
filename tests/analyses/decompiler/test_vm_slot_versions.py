@@ -12,11 +12,13 @@ from angr.ailment.block import Block
 from angr.ailment.block_walker import AILBlockViewer
 from angr.ailment.expression import (
     BinaryOp,
+    BinaryOpKind,
     Call,
     Const,
     Extract,
     Phi,
     UnaryOp,
+    UnaryOpKind,
     VirtualVariable,
     VirtualVariableCategory,
 )
@@ -35,7 +37,7 @@ def _stack(varid: int, offset: int, bits: int = 64) -> VirtualVariable:
 
 
 def _ref(vvar: VirtualVariable) -> UnaryOp:
-    return UnaryOp(None, "Reference", vvar, bits=64)
+    return UnaryOp(None, UnaryOpKind.Reference, vvar, bits=64)
 
 
 def _clinic() -> Clinic:
@@ -71,7 +73,7 @@ class TestVMSlotVersions(unittest.TestCase):
             statements=[
                 ConditionalJump(
                     3,
-                    BinaryOp(4, "CmpLT", [call, Const(5, 0, 32)], signed=True, bits=1),
+                    BinaryOp(4, BinaryOpKind.CmpLT, [call, Const(5, 0, 32)], signed=True, bits=1),
                     Const(6, 0x400010, 64),
                     Const(7, 0x400020, 64),
                     ins_addr=0x400000,
@@ -125,13 +127,13 @@ class TestVMSlotVersions(unittest.TestCase):
                 Assignment(
                     11,
                     _stack(2, -80),
-                    BinaryOp(12, "Div", [_stack(3, -32), Const(13, 10, 64)], bits=64),
+                    BinaryOp(12, BinaryOpKind.Div, [_stack(3, -32), Const(13, 10, 64)], bits=64),
                     ins_addr=0x400020,
                 ),
                 Assignment(
                     14,
                     _stack(4, -32),
-                    BinaryOp(15, "Div", [_stack(3, -32), Const(16, 10, 64)], bits=64),
+                    BinaryOp(15, BinaryOpKind.Div, [_stack(3, -32), Const(16, 10, 64)], bits=64),
                     ins_addr=0x400021,
                 ),
                 Jump(17, Const(18, 0x400010, 64), ins_addr=0x400022),
@@ -187,7 +189,9 @@ class TestVMSlotVersions(unittest.TestCase):
                 SideEffectStatement(1, Call(2, Const(3, 0x500000, 64), args=[_ref(_stack(1, -32))], bits=64)),
                 Assignment(4, _stack(2, -32), Const(5, 6, 64), ins_addr=0x400002),
                 Assignment(6, _stack(3, -48), Const(7, 6, 64), ins_addr=0x400003),
-                Return(8, [BinaryOp(9, "Add", [_stack(2, -32), _stack(3, -48)], bits=64)], ins_addr=0x400004),
+                Return(
+                    8, [BinaryOp(9, BinaryOpKind.Add, [_stack(2, -32), _stack(3, -48)], bits=64)], ins_addr=0x400004
+                ),
             ],
         )
         graph = networkx.DiGraph()
@@ -236,7 +240,7 @@ class TestVMSlotVersions(unittest.TestCase):
                     [
                         BinaryOp(
                             9,
-                            "Add",
+                            BinaryOpKind.Add,
                             [
                                 Extract(10, 32, x1(), Const(11, 0, 64), "Iend_LE"),
                                 Extract(12, 32, x1(), Const(13, 8, 64), "Iend_LE"),
@@ -269,7 +273,9 @@ class TestVMSlotVersions(unittest.TestCase):
                 Assignment(1, _stack(1, -32), Const(2, 5, 64), ins_addr=0x400000),
                 SideEffectStatement(3, Call(4, Const(5, 0x500000, 64), args=[_ref(_stack(1, -32))], bits=64)),
                 Assignment(6, _stack(2, -32), Const(7, 6, 64), ins_addr=0x400002),
-                Return(8, [BinaryOp(9, "Add", [_stack(1, -32), _stack(2, -32)], bits=64)], ins_addr=0x400003),
+                Return(
+                    8, [BinaryOp(9, BinaryOpKind.Add, [_stack(1, -32), _stack(2, -32)], bits=64)], ins_addr=0x400003
+                ),
             ],
         )
         graph = networkx.DiGraph()
@@ -405,9 +411,9 @@ class TestVMSlotVersions(unittest.TestCase):
             n = CVariable(SimRegisterVariable(8, arch.bytes, name="n"), variable_type=word, codegen=codegen)
             # in `wrapped + (&buf + n)`, the constant is not split by the stride of the array into an index
             addr = CBinaryOp(
-                "Add",
+                BinaryOpKind.Add,
                 CConstant(wrapped, word, codegen=codegen),
-                CBinaryOp("Add", CUnaryOp("Reference", buf, codegen=codegen), n, codegen=codegen),
+                CBinaryOp(BinaryOpKind.Add, CUnaryOp(UnaryOpKind.Reference, buf, codegen=codegen), n, codegen=codegen),
                 codegen=codegen,
             )
             text = codegen._access(addr, char, True).c_repr()

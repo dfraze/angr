@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from angr.ailment.expression import (
+    COMPARISON_OPS,
+    FLOAT_OPS,
     ITE,
     BinaryOp,
+    BinaryOpKind,
     Const,
     Convert,
     Expression,
@@ -10,6 +13,7 @@ from angr.ailment.expression import (
     Load,
     Tmp,
     UnaryOp,
+    UnaryOpKind,
     VEXCCallExpression,
     VirtualVariable,
 )
@@ -89,19 +93,24 @@ def _position_independent(expr: Expression, depth: int = 0) -> bool:
 
 def _bit_atom(expr: Expression) -> tuple[Expression, int] | None:
     """Return `(x, k)` if `expr` is bit `k` of `x` as an integer, which is `(x & 2**k) >> k` or `(x >> k) & 1`."""
-    if not isinstance(expr, BinaryOp) or expr.floating_point:
+    if not isinstance(expr, BinaryOp) or expr.op in FLOAT_OPS:
         return None
     op0, op1 = expr.operands
-    if expr.op == "Shr" and isinstance(op1, Const) and isinstance(op1.value, int) and isinstance(op0, BinaryOp):
+    if (
+        expr.op == BinaryOpKind.Shr
+        and isinstance(op1, Const)
+        and isinstance(op1.value, int)
+        and isinstance(op0, BinaryOp)
+    ):
         k = op1.value_int
-        if op0.op == "And":
+        if op0.op == BinaryOpKind.And:
             a, b = op0.operands
             if isinstance(a, Const):
                 a, b = b, a
             if isinstance(b, Const) and isinstance(b.value, int) and b.value_int == 1 << k:
                 return a, k
         return None
-    if expr.op == "And":
+    if expr.op == BinaryOpKind.And:
         a, b = op0, op1
         if isinstance(a, Const):
             a, b = b, a
@@ -110,7 +119,7 @@ def _bit_atom(expr: Expression) -> tuple[Expression, int] | None:
             and isinstance(b.value, int)
             and b.value_int == 1
             and isinstance(a, BinaryOp)
-            and a.op == "Shr"
+            and a.op == BinaryOpKind.Shr
             and isinstance(a.operands[1], Const)
             and isinstance(a.operands[1].value, int)
         ):
@@ -120,7 +129,7 @@ def _bit_atom(expr: Expression) -> tuple[Expression, int] | None:
 
 def _single_bit_mask(expr: Expression) -> tuple[Expression, int] | None:
     """Return `(y, j)` if `expr` is `y & 2**j`."""
-    if not (isinstance(expr, BinaryOp) and expr.op == "And"):
+    if not (isinstance(expr, BinaryOp) and expr.op == BinaryOpKind.And):
         return None
     a, b = expr.operands
     if isinstance(a, Const):
@@ -169,11 +178,11 @@ class _Evaluator:
         flip = 0
         for _ in range(32):
             if kind == "cond":
-                if isinstance(x, UnaryOp) and x.op == "Not":
+                if isinstance(x, UnaryOp) and x.op == UnaryOpKind.Not:
                     flip ^= 1
                     x = x.operand
                     continue
-                if isinstance(x, BinaryOp) and x.op in ("CmpEQ", "CmpNE"):
+                if isinstance(x, BinaryOp) and x.op in (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE):
                     a, b = x.operands
                     if isinstance(a, Const):
                         a, b = b, a
@@ -181,35 +190,35 @@ class _Evaluator:
                         bit = _single_bit_mask(a)
                         if bit is not None:
                             # `(y & 2**j) != 0` is bit `j` of `y`
-                            flip ^= int(x.op == "CmpEQ")
+                            flip ^= int(x.op == BinaryOpKind.CmpEQ)
                             kind, (x, k) = "bit", bit
                             continue
-                    if x.op == "CmpNE":
+                    if x.op == BinaryOpKind.CmpNE:
                         flip ^= 1
-                        x = BinaryOp(x.idx, "CmpEQ", list(x.operands), x.signed, bits=1)
+                        x = BinaryOp(x.idx, BinaryOpKind.CmpEQ, list(x.operands), x.signed, bits=1)
                 return "cond", x, 0, flip
             # bit k of x
             if k >= x.bits:
                 return flip
-            if isinstance(x, UnaryOp) and x.op == "BitwiseNeg":
+            if isinstance(x, UnaryOp) and x.op == UnaryOpKind.BitwiseNeg:
                 flip ^= 1
                 x = x.operand
                 continue
-            if isinstance(x, BinaryOp) and not x.floating_point:
+            if isinstance(x, BinaryOp) and x.op not in FLOAT_OPS:
                 op0, op1 = x.operands
-                if x.op in ("Or", "And") and same_value(op0, op1):
+                if x.op in (BinaryOpKind.Or, BinaryOpKind.And) and same_value(op0, op1):
                     x = op0
                     continue
-                if x.op in ("Or", "And", "Xor"):
+                if x.op in (BinaryOpKind.Or, BinaryOpKind.And, BinaryOpKind.Xor):
                     reduced = None
                     for keep, other in ((op0, op1), (op1, op0)):
                         zeros, ones = self._known_bits(other)
                         if not (zeros | ones) >> k & 1:
                             continue
                         value = ones >> k & 1
-                        if (x.op == "Or" and value == 1) or (x.op == "And" and value == 0):
+                        if (x.op == BinaryOpKind.Or and value == 1) or (x.op == BinaryOpKind.And and value == 0):
                             return value ^ flip
-                        if x.op == "Xor":
+                        if x.op == BinaryOpKind.Xor:
                             flip ^= value
                         reduced = keep
                         break
@@ -218,16 +227,16 @@ class _Evaluator:
                         continue
                     break
                 amount = op1.value_int if isinstance(op1, Const) and isinstance(op1.value, int) else None
-                if x.op == "Mul" and amount and amount & (amount - 1) == 0:
-                    amount, op = amount.bit_length() - 1, "Shl"
+                if x.op == BinaryOpKind.Mul and amount and amount & (amount - 1) == 0:
+                    amount, op = amount.bit_length() - 1, BinaryOpKind.Shl
                 else:
                     op = x.op
-                if amount is not None and op == "Shl":
+                if amount is not None and op == BinaryOpKind.Shl:
                     if k < amount:
                         return flip
                     x, k = op0, k - amount
                     continue
-                if amount is not None and op == "Shr":
+                if amount is not None and op == BinaryOpKind.Shr:
                     x, k = op0, k + amount
                     continue
                 break
@@ -272,7 +281,7 @@ class _Evaluator:
         if isinstance(expr, ITE) and isinstance(expr.iftrue, Const) and isinstance(expr.iffalse, Const):
             t, f = expr.iftrue.value_int, expr.iffalse.value_int
             return ~(t | f) & _mask(expr.bits), t & f
-        if isinstance(expr, BinaryOp) and expr.op == "Or":
+        if isinstance(expr, BinaryOp) and expr.op == BinaryOpKind.Or:
             z0, o0 = self._known_bits(expr.operands[0])
             z1, o1 = self._known_bits(expr.operands[1])
             return z0 & z1, o0 | o1
@@ -310,7 +319,7 @@ class _Evaluator:
         bit = _bit_atom(expr)
         if bit is not None:
             return self._bool("bit", *bit)
-        if isinstance(expr, BinaryOp) and expr.op.startswith("Cmp") and expr.bits == 1:
+        if isinstance(expr, BinaryOp) and expr.op in COMPARISON_OPS and expr.bits == 1:
             try:
                 return self._binop(expr, tmps, depth)
             except _NotOneBool:
@@ -325,11 +334,11 @@ class _Evaluator:
         if isinstance(expr, UnaryOp):
             atom, v0, v1 = self.evaluate(expr.operand, tmps, depth + 1)
             m = _mask(expr.bits)
-            if expr.op == "BitwiseNeg":
+            if expr.op == UnaryOpKind.BitwiseNeg:
                 return atom, ~v0 & m, ~v1 & m
-            if expr.op == "Neg":
+            if expr.op == UnaryOpKind.Neg:
                 return atom, -v0 & m, -v1 & m
-            if expr.op == "Not" and expr.bits == 1:
+            if expr.op == UnaryOpKind.Not and expr.bits == 1:
                 return atom, int(not v0), int(not v1)
             raise _NotOneBool
         if isinstance(expr, Convert):
@@ -358,7 +367,7 @@ class _Evaluator:
         raise _NotOneBool
 
     def _binop(self, expr: BinaryOp, tmps, depth) -> _Result:
-        if expr.floating_point or expr.vector_count:
+        if expr.op in FLOAT_OPS or expr.vector_count:
             raise _NotOneBool
         op0, op1 = expr.operands
         a = self.evaluate(op0, tmps, depth + 1)
@@ -431,7 +440,7 @@ class SingleBoolToITE(PeepholeOptimizationExprBase):
             return None
         if expr.bits > 64 or getattr(expr, "floating_point", False) or _bit_atom(expr) is not None:
             return None
-        if isinstance(expr, BinaryOp) and expr.op.startswith("Cmp") and _shallow(expr):
+        if isinstance(expr, BinaryOp) and expr.op in COMPARISON_OPS and _shallow(expr):
             return None
         evaluator = _Evaluator(self, block_defs)
         try:
@@ -453,7 +462,7 @@ class SingleBoolToITE(PeepholeOptimizationExprBase):
         if v0 == v1:
             out = Const(self.manager.next_atom(), v0, expr.bits, **expr.tags)
         elif expr.bits == 1:
-            out = cond if v1 else UnaryOp(self.manager.next_atom(), "Not", cond, bits=1, **expr.tags)
+            out = cond if v1 else UnaryOp(self.manager.next_atom(), UnaryOpKind.Not, cond, bits=1, **expr.tags)
         else:
             out = ITE(
                 expr.idx,
@@ -470,9 +479,9 @@ class SingleBoolToITE(PeepholeOptimizationExprBase):
         if kind == "cond":
             return expr
         mask = Const(self.manager.next_atom(), 1 << bit, expr.bits)
-        masked = BinaryOp(self.manager.next_atom(), "And", [expr, mask], False, bits=expr.bits)
+        masked = BinaryOp(self.manager.next_atom(), BinaryOpKind.And, [expr, mask], False, bits=expr.bits)
         zero = Const(self.manager.next_atom(), 0, expr.bits)
-        return BinaryOp(self.manager.next_atom(), "CmpNE", [masked, zero], False, bits=1)
+        return BinaryOp(self.manager.next_atom(), BinaryOpKind.CmpNE, [masked, zero], False, bits=1)
 
 
 def _shallow(expr: BinaryOp) -> bool:

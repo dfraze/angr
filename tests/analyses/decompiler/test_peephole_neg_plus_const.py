@@ -8,7 +8,7 @@ import unittest
 
 import angr
 from angr import claripy
-from angr.ailment.expression import BinaryOp, Const, Register, UnaryOp
+from angr.ailment.expression import BinaryOp, BinaryOpKind, Const, Register, UnaryOp, UnaryOpKind
 from angr.ailment.manager import Manager
 from angr.analyses.decompiler.peephole_optimizations import EXPR_OPTS, NegPlusConstToSub, vm_peephole_optimizations
 
@@ -37,16 +37,37 @@ class TestNegPlusConstToSub(unittest.TestCase):
 
     def test_folds_the_forms_the_vm_emits(self):
         cases = [
-            (self._bin("Add", self._un("Neg", self.x), self._c(64)), 64),
-            (self._bin("Add", self._un("Neg", self._bin("Sub", self.x, self._c(99))), self._c(64)), 163),
-            (self._bin("Add", self._un("BitwiseNeg", self.x), self._c(64)), 63),
-            (self._bin("Add", self._c(64), self._un("Neg", self.x)), 64),
-            (self._bin("Add", self._un("BitwiseNeg", self._bin("Sub", self.x, self._c(99))), self._c(64)), 162),
-            (self._bin("Add", self._un("Neg", self._bin("Add", self.x, self._c(7))), self._c(64)), 57),
+            (self._bin(BinaryOpKind.Add, self._un(UnaryOpKind.Neg, self.x), self._c(64)), 64),
+            (
+                self._bin(
+                    BinaryOpKind.Add,
+                    self._un(UnaryOpKind.Neg, self._bin(BinaryOpKind.Sub, self.x, self._c(99))),
+                    self._c(64),
+                ),
+                163,
+            ),
+            (self._bin(BinaryOpKind.Add, self._un(UnaryOpKind.BitwiseNeg, self.x), self._c(64)), 63),
+            (self._bin(BinaryOpKind.Add, self._c(64), self._un(UnaryOpKind.Neg, self.x)), 64),
+            (
+                self._bin(
+                    BinaryOpKind.Add,
+                    self._un(UnaryOpKind.BitwiseNeg, self._bin(BinaryOpKind.Sub, self.x, self._c(99))),
+                    self._c(64),
+                ),
+                162,
+            ),
+            (
+                self._bin(
+                    BinaryOpKind.Add,
+                    self._un(UnaryOpKind.Neg, self._bin(BinaryOpKind.Add, self.x, self._c(7))),
+                    self._c(64),
+                ),
+                57,
+            ),
         ]
         for expr, expected in cases:
             out = self.opt.optimize(expr)
-            assert out is not None and out.op == "Sub", f"{expr} was not folded"
+            assert out is not None and out.op == BinaryOpKind.Sub, f"{expr} was not folded"
             assert isinstance(out.operands[0], Const)
             assert out.operands[0].value == expected, f"{expr} -> {out}, expected {expected} - x"
             assert out.operands[1].likes(self.x)
@@ -67,14 +88,14 @@ class TestNegPlusConstToSub(unittest.TestCase):
 
     def test_leaves_a_non_constant_addend_alone(self):
         y = Register(self.manager.next_atom(), 24, BITS)
-        assert self.opt.optimize(self._bin("Add", self._un("Neg", self.x), y)) is None
+        assert self.opt.optimize(self._bin(BinaryOpKind.Add, self._un(UnaryOpKind.Neg, self.x), y)) is None
 
     def test_leaves_a_plain_addition_alone(self):
-        assert self.opt.optimize(self._bin("Add", self.x, self._c(64))) is None
+        assert self.opt.optimize(self._bin(BinaryOpKind.Add, self.x, self._c(64))) is None
 
     def test_result_does_not_refold(self):
         """The output must be a fixed point of the optimizer."""
-        folded = self.opt.optimize(self._bin("Add", self._un("Neg", self.x), self._c(64)))
+        folded = self.opt.optimize(self._bin(BinaryOpKind.Add, self._un(UnaryOpKind.Neg, self.x), self._c(64)))
         assert self.opt.optimize(folded) is None
 
 

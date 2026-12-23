@@ -155,7 +155,7 @@ class TidyStackAddrExactAlignment(TidyStackAddr):
     __slots__ = ()
 
     def optimize(self, expr: BinaryOp, **kwargs):
-        if expr.op == "And":
+        if expr.op == BinaryOpKind.And:
             return self._align(expr)
         return super().optimize(expr, **kwargs)
 

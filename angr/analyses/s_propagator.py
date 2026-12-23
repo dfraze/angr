@@ -11,8 +11,11 @@ import networkx
 from angr.ailment.block import Block
 from angr.ailment.block_walker import AILBlockViewer
 from angr.ailment.expression import (
+    COMPARISON_OPS,
+    FLOAT_OPS,
     ITE,
     BinaryOp,
+    BinaryOpKind,
     Call,
     Const,
     Convert,
@@ -24,6 +27,7 @@ from angr.ailment.expression import (
     StackBaseOffset,
     Tmp,
     UnaryOp,
+    UnaryOpKind,
     VirtualVariable,
     VirtualVariableCategory,
 )
@@ -32,7 +36,7 @@ from angr.ailment.statement import CAS, Assignment, ConditionalJump, Jump, Retur
 from angr.analyses.analysis import Analysis, register_analysis
 from angr.code_location import AILCodeLocation
 from angr.knowledge_plugins.functions import Function
-from angr.rustylib.ailment import UsesDefs  # pylint:disable=import-error
+from angr.rustylib.ailment import UsesDefs, spropagator_run  # pylint:disable=import-error
 from angr.utils.ail import dirty_has_side_effects, has_call
 from angr.utils.ssa import (
     CONST_VVAR_LOAD_DIRTY_WHITELIST,
@@ -140,7 +144,7 @@ def _frame_addr(expr: Expression, sp_offsets: tuple[int, ...], sbo_vvars: Mappin
     if isinstance(expr, Convert):
         return _frame_addr(expr.operand, sp_offsets, sbo_vvars)
     if isinstance(expr, UnaryOp):
-        if expr.op == "Reference" and isinstance(expr.operand, VirtualVariable) and expr.operand.was_stack:
+        if expr.op == UnaryOpKind.Reference and isinstance(expr.operand, VirtualVariable) and expr.operand.was_stack:
             return expr.operand.stack_offset, expr.operand.stack_offset
         return None
     if isinstance(expr, VirtualVariable):
@@ -150,17 +154,17 @@ def _frame_addr(expr: Expression, sp_offsets: tuple[int, ...], sbo_vvars: Mappin
             off = sbo_vvars[expr.varid]
             return off, off
         return None
-    if isinstance(expr, BinaryOp) and expr.op in ("Add", "Sub"):
+    if isinstance(expr, BinaryOp) and expr.op in (BinaryOpKind.Add, BinaryOpKind.Sub):
         op0, op1 = expr.operands
         a0 = _frame_addr(op0, sp_offsets, sbo_vvars)
         if a0 is not None:
             if isinstance(op1, Const) and isinstance(op1.value, int) and a0[0] is not None:
-                delta = op1.value if expr.op == "Add" else -op1.value
+                delta = op1.value if expr.op == BinaryOpKind.Add else -op1.value
                 if op1.value >= 1 << (op1.bits - 1):
-                    delta = delta - (1 << op1.bits) if expr.op == "Add" else delta + (1 << op1.bits)
+                    delta = delta - (1 << op1.bits) if expr.op == BinaryOpKind.Add else delta + (1 << op1.bits)
                 return a0[0] + delta, a0[1]
             return None, a0[1]
-        if expr.op == "Add":
+        if expr.op == BinaryOpKind.Add:
             a1 = _frame_addr(op1, sp_offsets, sbo_vvars)
             if a1 is not None:
                 if isinstance(op0, Const) and isinstance(op0.value, int) and a1[0] is not None:
@@ -241,7 +245,7 @@ class _FrameEscapeCollector(AILBlockViewer):
         self._walk_addr(expr.addr, stmt_idx, stmt, block)
 
     def _handle_BinaryOp(self, expr_idx, expr, stmt_idx, stmt, block):
-        if expr.op.startswith("Cmp"):
+        if expr.op in COMPARISON_OPS:
             # a comparison result does not carry the address
             self._in_addr += 1
             super()._handle_BinaryOp(expr_idx, expr, stmt_idx, stmt, block)
@@ -293,7 +297,7 @@ class _FrameReadCollector(AILBlockViewer):
             self.stack_vvars.append(expr)
 
     def _handle_UnaryOp(self, expr_idx, expr, stmt_idx, stmt, block):
-        if expr.op == "Reference":
+        if expr.op == UnaryOpKind.Reference:
             # a reference is an address, not a read
             return None
         return super()._handle_UnaryOp(expr_idx, expr, stmt_idx, stmt, block)
@@ -376,16 +380,28 @@ class SPropagator:
         # into its uses so that later passes can see the slots that the pointer addresses.
         self._propagate_stack_addresses = propagate_stack_addresses
 
-        bp_as_gpr = False
-        the_func = None
-        if self.func is not None:
-            the_func = self.func
-        else:
-            if self.func_addr is not None:
-                with contextlib.suppress(KeyError):
-                    the_func = self.kb.functions.get_by_addr(self.func_addr)
-        if the_func is not None:
-            bp_as_gpr = the_func.info.get("bp_as_gpr", False)
+        self.model = SPropagatorModel()
+        # The native block pass needs no frame analysis. Graph-wide substitutions and tracked stack
+        # offsets also use the defining instruction, the call's stack adjustment and possible frame aliases.
+        if self.block is not None and self._sp_tracker is None and not self._call_sp_adjustments:
+            replacements = defaultdict(dict)
+            self.model.dead_vvar_ids = spropagator_run(
+                (self.block,),
+                None,
+                self.func_args,
+                self.only_consts,
+                self.stack_arg_offsets,
+                None,
+                None,
+                self._get_bp_as_gpr,
+                self.func_addr,
+                self._ail_manager,
+                replacements,
+            )
+            self.model.replacements = replacements
+            return
+
+        bp_as_gpr = self._get_bp_as_gpr()
         self._bp_as_gpr = bp_as_gpr
         # registers whose values are frame addresses by construction
         self._frame_reg_offsets: tuple[int, ...] = tuple(
@@ -396,11 +412,17 @@ class SPropagator:
         self._sbo_vvars: dict[int, int] | None = None
         self._nonglobal_ptr_vvars: set[int] | None = None
         self._stack_slot_defs: dict[tuple[int, int | None], list[tuple[int, float, float]]] | None = None
-
-        # output
-        self.model = SPropagatorModel()
-
         self._analyze()
+
+    def _get_bp_as_gpr(self) -> bool:
+        the_func = None
+        if self.func is not None:
+            the_func = self.func
+        else:
+            if self.func_addr is not None:
+                with contextlib.suppress(KeyError):
+                    the_func = self.kb.functions.get_by_addr(self.func_addr)
+        return the_func.info.get("bp_as_gpr", False) if the_func is not None else False
 
     @property
     def replacements(self):
@@ -549,7 +571,7 @@ class SPropagator:
             return Const(self._ail_manager.next_atom(), (value.value + adjustment) & mask, value.bits, **value.tags)
         return BinaryOp(
             self._ail_manager.next_atom(),
-            "Add",
+            BinaryOpKind.Add,
             [value, Const(self._ail_manager.next_atom(), adjustment, value.bits)],
             False,
             bits=value.bits,
@@ -875,9 +897,9 @@ class SPropagator:
             return [] if expr.was_stack else [frozenset((expr.varid,))]
         if isinstance(expr, Convert):
             return self._ptr_alternatives(expr.operand, sbo_vvars)
-        if isinstance(expr, BinaryOp) and expr.op in ("Add", "Sub"):
+        if isinstance(expr, BinaryOp) and expr.op in (BinaryOpKind.Add, BinaryOpKind.Sub):
             alts = self._ptr_alternatives(expr.operands[0], sbo_vvars)
-            if expr.op == "Add":
+            if expr.op == BinaryOpKind.Add:
                 alts = alts + self._ptr_alternatives(expr.operands[1], sbo_vvars)
             return alts
         return []
@@ -1610,13 +1632,13 @@ class SPropagator:
         while True:
             if isinstance(expr, Convert) and expr.from_type == Convert.TYPE_INT and expr.to_type == Convert.TYPE_INT:
                 expr = expr.operand
-            elif isinstance(expr, BinaryOp) and expr.op == "And" and isinstance(expr.operands[1], Const):
+            elif isinstance(expr, BinaryOp) and expr.op == BinaryOpKind.And and isinstance(expr.operands[1], Const):
                 expr = expr.operands[0]
             else:
                 break
         return (
             isinstance(expr, BinaryOp)
-            and expr.op == "CmpF"
+            and expr.op == BinaryOpKind.CmpF
             and all(isinstance(op, (Const, VirtualVariable)) for op in expr.operands)
         )
 
@@ -1691,7 +1713,7 @@ class SPropagator:
         if isinstance(expr, Reinterpret):
             return expr.to_type == "F"
         if isinstance(expr, (BinaryOp, UnaryOp)):
-            return bool(expr.floating_point)
+            return expr.op in FLOAT_OPS
         return False
 
     @staticmethod

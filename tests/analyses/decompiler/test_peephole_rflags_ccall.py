@@ -8,7 +8,7 @@ import unittest
 
 import angr
 from angr.ailment.block import Block
-from angr.ailment.expression import BinaryOp, Const, Register, Tmp, VEXCCallExpression
+from angr.ailment.expression import BinaryOp, BinaryOpKind, Const, Register, Tmp, VEXCCallExpression
 from angr.ailment.manager import Manager
 from angr.ailment.statement import Assignment
 from angr.analyses.decompiler.peephole_optimizations import (
@@ -44,11 +44,11 @@ class TestRflagsCcallPeepholes(unittest.TestCase):
 
     def _flag_term(self, reg_offset, mask):
         reg = Register(self.manager.next_atom(), reg_offset, 64)
-        shifted = BinaryOp(self.manager.next_atom(), "Mul", [reg, self._c(mask)], False, bits=64)
-        return BinaryOp(self.manager.next_atom(), "And", [shifted, self._c(mask)], False, bits=64)
+        shifted = BinaryOp(self.manager.next_atom(), BinaryOpKind.Mul, [reg, self._c(mask)], False, bits=64)
+        return BinaryOp(self.manager.next_atom(), BinaryOpKind.And, [shifted, self._c(mask)], False, bits=64)
 
     def _or(self, a, b):
-        return BinaryOp(self.manager.next_atom(), "Or", [a, b], False, bits=64)
+        return BinaryOp(self.manager.next_atom(), BinaryOpKind.Or, [a, b], False, bits=64)
 
     def test_registered(self):
         opts = vm_peephole_optimizations()
@@ -79,7 +79,7 @@ class TestRflagsCcallPeepholes(unittest.TestCase):
                 Assignment(
                     self.manager.next_atom(),
                     t1,
-                    BinaryOp(self.manager.next_atom(), "Add", [t0, self._c(1)], False, bits=64),
+                    BinaryOp(self.manager.next_atom(), BinaryOpKind.Add, [t0, self._c(1)], False, bits=64),
                 ),
             ],
         )

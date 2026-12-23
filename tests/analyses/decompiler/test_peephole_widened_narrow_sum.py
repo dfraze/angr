@@ -8,7 +8,7 @@ import unittest
 
 import angr
 from angr import ailment
-from angr.ailment.expression import BinaryOp, Convert, VirtualVariable, VirtualVariableCategory
+from angr.ailment.expression import BinaryOp, BinaryOpKind, Convert, VirtualVariable, VirtualVariableCategory
 from angr.analyses.decompiler.peephole_optimizations import RemoveRedundantConversions
 
 
@@ -27,7 +27,7 @@ class TestWidenedNarrowSum(unittest.TestCase):
     def _reg(varid, bits):
         return VirtualVariable(None, varid, bits, VirtualVariableCategory.REGISTER, oident=16 + 8 * varid)
 
-    def _sum(self, outer_from, outer_to, op="Add"):
+    def _sum(self, outer_from, outer_to, op=BinaryOpKind.Add):
         a, b = self._reg(1, outer_to), self._reg(2, outer_to)
         inner = BinaryOp(
             None,
@@ -39,7 +39,7 @@ class TestWidenedNarrowSum(unittest.TestCase):
         return Convert(None, outer_from, outer_to, False, inner)
 
     def test_widening_of_a_narrow_sum_is_kept(self):
-        for op in ("Add", "Sub", "Mul", "Shl"):
+        for op in (BinaryOpKind.Add, BinaryOpKind.Sub, BinaryOpKind.Mul, BinaryOpKind.Shl):
             assert self.opt.optimize(self._sum(16, 64, op)) is None, op
 
     def test_c_code_keeps_the_fold(self):
@@ -48,7 +48,7 @@ class TestWidenedNarrowSum(unittest.TestCase):
 
     def test_narrowing_of_a_wide_sum_still_folds(self):
         out = self.opt.optimize(self._sum(64, 16))
-        assert isinstance(out, BinaryOp) and out.op == "Add" and out.bits == 16
+        assert isinstance(out, BinaryOp) and out.op == BinaryOpKind.Add and out.bits == 16
         assert all(isinstance(o, VirtualVariable) for o in out.operands)
 
 

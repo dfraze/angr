@@ -7,6 +7,7 @@ import networkx
 
 from angr import ailment
 from angr.ailment import Expr, Stmt
+from angr.ailment.expression import BinaryOpKind
 from angr.code_location import CodeLocation, ExternalCodeLocation
 from angr.knowledge_plugins.key_definitions import atoms
 from angr.knowledge_plugins.key_definitions.constants import OP_AFTER
@@ -594,7 +595,7 @@ class VMDeobfuscationSimplifierMixin:
             cond_a = node.statements[-1]
             new_condition = Expr.BinaryOp(
                 self._ail_manager.next_atom(),
-                "LogicalAnd",
+                BinaryOpKind.LogicalAnd,
                 (cond_a.condition, cond_b.condition),
                 False,
                 **cond_a.condition.tags,
@@ -658,10 +659,10 @@ class VMDeobfuscationSimplifierMixin:
                     if (
                         isinstance(stmt, Stmt.Assignment)
                         and isinstance(stmt.src, Expr.BinaryOp)
-                        and stmt.src.op == "Xor"
+                        and stmt.src.op == BinaryOpKind.Xor
                         and isinstance(nex_stmt, Stmt.Assignment)
                         and isinstance(nex_stmt.src, Expr.BinaryOp)
-                        and nex_stmt.src.op == "Xor"
+                        and nex_stmt.src.op == BinaryOpKind.Xor
                         and nex_stmt.src.operands[0].likes(stmt.dst)
                         and nex_stmt.src.operands[1].likes(stmt.src.operands[1])
                     ):
@@ -805,29 +806,30 @@ class VMDeobfuscationSimplifierMixin:
             if isinstance(node.statements[-1], Stmt.ConditionalJump):
                 if (
                     isinstance(node.statements[-1].condition, Expr.BinaryOp)
-                    and node.statements[-1].condition.op == "CmpEQ"
+                    and node.statements[-1].condition.op == BinaryOpKind.CmpEQ
                     and isinstance(node.statements[-1].condition.operands[1], Expr.Const)
                     and node.statements[-1].condition.operands[1].value == 0
                 ):
                     # check if the outermost operation is an AND with 64
                     if (
                         isinstance(node.statements[-1].condition.operands[0], Expr.BinaryOp)
-                        and node.statements[-1].condition.operands[0].op == "And"
+                        and node.statements[-1].condition.operands[0].op == BinaryOpKind.And
                         and isinstance(node.statements[-1].condition.operands[0].operands[1], Expr.Const)
                         and node.statements[-1].condition.operands[0].operands[1].value == 64
                     ):
                         if (
                             isinstance(node.statements[-1].condition.operands[0].operands[0], Expr.BinaryOp)
-                            and node.statements[-1].condition.operands[0].operands[0].op == "Or"
+                            and node.statements[-1].condition.operands[0].operands[0].op == BinaryOpKind.Or
                             and isinstance(
                                 node.statements[-1].condition.operands[0].operands[0].operands[0], Expr.BinaryOp
                             )
-                            and node.statements[-1].condition.operands[0].operands[0].operands[0].op == "Or"
+                            and node.statements[-1].condition.operands[0].operands[0].operands[0].op == BinaryOpKind.Or
                             and isinstance(
                                 node.statements[-1].condition.operands[0].operands[0].operands[0].operands[0],
                                 Expr.BinaryOp,
                             )
-                            and node.statements[-1].condition.operands[0].operands[0].operands[0].operands[0].op == "Or"
+                            and node.statements[-1].condition.operands[0].operands[0].operands[0].operands[0].op
+                            == BinaryOpKind.Or
                             and isinstance(
                                 node.statements[-1]
                                 .condition.operands[0]
@@ -844,7 +846,7 @@ class VMDeobfuscationSimplifierMixin:
                             .operands[0]
                             .operands[0]
                             .op
-                            == "Or"
+                            == BinaryOpKind.Or
                         ):
                             ccall = (
                                 node.statements[-1]
@@ -863,11 +865,11 @@ class VMDeobfuscationSimplifierMixin:
                                     node.statements[-1].idx,
                                     condition=Expr.BinaryOp(
                                         node.statements[-1].condition.idx,
-                                        "CmpEQ",
+                                        BinaryOpKind.CmpEQ,
                                         (
                                             Expr.BinaryOp(
                                                 node.statements[-1].condition.operands[0].idx,
-                                                "And",
+                                                BinaryOpKind.And,
                                                 (ccall, node.statements[-1].condition.operands[0].operands[1]),
                                                 node.statements[-1].condition.operands[0].signed,
                                                 **node.statements[-1].condition.operands[0].tags,
@@ -1083,7 +1085,7 @@ class VMDeobfuscationSimplifierMixin:
                                     ):
                                         # check if the conditional check is CmpEQ or CmpNE
                                         if (
-                                            l_succ.statements[1].condition.op == "CmpEQ"
+                                            l_succ.statements[1].condition.op == BinaryOpKind.CmpEQ
                                             and isinstance(
                                                 l_succ.statements[1].condition.operands[0], ailment.expression.Load
                                             )
@@ -1118,7 +1120,7 @@ class VMDeobfuscationSimplifierMixin:
                                                 to_remove.update(ail_graph.successors(r_succ))
 
                                         elif (
-                                            l_succ.statements[1].condition.op == "CmpNE"
+                                            l_succ.statements[1].condition.op == BinaryOpKind.CmpNE
                                             and isinstance(
                                                 l_succ.statements[1].condition.operands[0], ailment.expression.Load
                                             )
@@ -1184,7 +1186,7 @@ class VMDeobfuscationSimplifierMixin:
                                     ):
                                         # check if the conditional check is CmpEQ or CmpNE
                                         if (
-                                            r_succ.statements[1].condition.op == "CmpEQ"
+                                            r_succ.statements[1].condition.op == BinaryOpKind.CmpEQ
                                             and isinstance(
                                                 r_succ.statements[1].condition.operands[0], ailment.expression.Load
                                             )
@@ -1257,7 +1259,7 @@ class VMDeobfuscationSimplifierMixin:
                         isinstance(first_last_stmt, Stmt.Store)
                         and isinstance(first_last_stmt.addr, Expr.Const)
                         and isinstance(first_last_stmt.data, Expr.BinaryOp)
-                        and first_last_stmt.data.op == "Sub"
+                        and first_last_stmt.data.op == BinaryOpKind.Sub
                         and isinstance(first_last_stmt.data.operands[0], Expr.Load)
                         and isinstance(first_last_stmt.data.operands[0].addr, Expr.Const)
                         and isinstance(first_last_stmt.data.operands[1], Expr.Const)
@@ -1274,7 +1276,7 @@ class VMDeobfuscationSimplifierMixin:
                         if (
                             isinstance(second_first_stmt, Stmt.Assignment)
                             and isinstance(second_first_stmt.src, Expr.BinaryOp)
-                            and second_first_stmt.src.op == "Add"
+                            and second_first_stmt.src.op == BinaryOpKind.Add
                             and isinstance(second_first_stmt.src.operands[1], Expr.Const)
                             and isinstance(second_first_stmt.src.operands[0], Expr.Load)
                             and isinstance(second_first_stmt.src.operands[0].addr, Expr.Const)
@@ -1297,7 +1299,7 @@ class VMDeobfuscationSimplifierMixin:
                                     # and simplify the arithmetic
                                     new_expr = Expr.BinaryOp(
                                         None,
-                                        "Add",
+                                        BinaryOpKind.Add,
                                         [
                                             to_replace_with_load_expr,
                                             Expr.Const(None, simplified_offset, second_first_stmt.src.operands[1].bits),
@@ -1492,7 +1494,7 @@ class VMDeobfuscationSimplifierMixin:
                 if (
                     isinstance(stmt, ailment.statement.Store)
                     and isinstance(stmt.data, ailment.expression.BinaryOp)
-                    and stmt.data.op == "Shr"
+                    and stmt.data.op == BinaryOpKind.Shr
                     and isinstance(stmt.data.operands[1], ailment.expression.Const)
                     and stmt.data.operands[1].value == 6
                 ):
@@ -1511,7 +1513,7 @@ class VMDeobfuscationSimplifierMixin:
                             if (
                                 isinstance(cur_node_stmt, ailment.statement.Store)
                                 and isinstance(cur_node_stmt.data, ailment.expression.BinaryOp)
-                                and cur_node_stmt.data.op == "Or"
+                                and cur_node_stmt.data.op == BinaryOpKind.Or
                                 and isinstance(cur_node_stmt.data.operands[1], ailment.expression.Const)
                             ):
                                 # the load address is the bitwise NOT of the constant

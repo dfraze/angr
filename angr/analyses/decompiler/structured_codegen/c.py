@@ -6302,7 +6302,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             lhs = self._fp_operand_bits(lhs, expr.operands[0].bits)
             rhs = self._fp_operand_bits(rhs, expr.operands[1].bits)
 
-        if expr.op == "Mull" and not expr.floating_point:
+        if expr.op == BinaryOpKind.Mull:
             # A widening multiplication reads its operands with its own signedness, e.g. `imul dil`.
             # A constant operand takes its value at that signedness, so 0x93 is -109.
             bits = expr.operands[0].bits
@@ -6318,7 +6318,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
                     factors.append(factor)
                 lhs, rhs = factors
 
-        if expr.op == "Mull":
+        if expr.op == BinaryOpKind.Mull:
             # The operands of an n x n -> 2n bits multiplication are read with the signedness of the multiplication.
             # We widen one operand so that C computes the product at its width.
             bits = expr.operands[0].bits
@@ -6327,10 +6327,9 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             wide = self.default_simtype_from_bits(expr.bits, signed=bool(expr.signed))
             lhs = CKeptCast(None, wide, lhs, codegen=self)
         elif (
-            expr.op in {"Shr", "Sar"}
+            expr.op in {BinaryOpKind.Shr, BinaryOpKind.Sar}
             and isinstance(expr.operands[0], BinaryOp)
-            and expr.operands[0].op in {"Mul", "Mull"}
-            and not expr.operands[0].floating_point
+            and expr.operands[0].op in {BinaryOpKind.Mul, BinaryOpKind.Mull}
             and isinstance(lhs, CBinaryOp)
         ):
             # the code takes the high bits of a product, so we compute the product at its width
@@ -6355,15 +6354,17 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             factors = [lhs.lhs, lhs.rhs]
             typed = [f for f in factors if not isinstance(f, CConstant)] or factors
             signs = [int_width_and_signedness(unpack_typeref(f.type)) if f.type is not None else None for f in typed]
-            if signs and None not in signs and all(sg[1] for sg in signs) != (expr.op == "Sar"):
-                shifted = self.default_simtype_from_bits(bits, signed=expr.op == "Sar")
+            if signs and None not in signs and all(sg[1] for sg in signs) != (expr.op == BinaryOpKind.Sar):
+                shifted = self.default_simtype_from_bits(bits, signed=expr.op == BinaryOpKind.Sar)
                 lhs = CKeptCast(None, shifted, lhs, codegen=self)
 
-        if expr.op in {"Rol", "Ror", "Shr", "Sar"} and not expr.floating_point and expr.operands[0].bits in {8, 16}:
+        if expr.op in {BinaryOpKind.Rol, BinaryOpKind.Ror, BinaryOpKind.Shr, BinaryOpKind.Sar} and expr.operands[
+            0
+        ].bits in {8, 16}:
             lhs = self._narrow_shift_operand(expr.op, lhs, expr.operands[0].bits)
 
         div_signed = None
-        if expr.op in {"Div", "Mod"} and not expr.floating_point:
+        if expr.op in {BinaryOpKind.Div, BinaryOpKind.Mod}:
             # a division reads its operands with its own signedness
             div_signed = bool(expr.signed)
             bits = expr.operands[0].bits
@@ -6386,7 +6387,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
                 lhs, rhs = (
                     CTypeCast(None, ty, o, codegen=self) if is_wrapping_arithmetic(o) else o for o in (lhs, rhs)
                 )
-        elif expr.op in {"CmpEQ", "CmpNE"} and not expr.floating_point:
+        elif expr.op in {BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE}:
             bits = expr.operands[0].bits
             truncated = False
             if bits in {8, 16}:
@@ -6484,7 +6485,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
             return lhs, rhs
         return self._compare_operand(lhs, bits, signed), self._compare_operand(rhs, bits, signed)
 
-    def _narrow_shift_operand(self, op: str, operand: CExpression, bits: int) -> CExpression:
+    def _narrow_shift_operand(self, op: BinaryOpKind, operand: CExpression, bits: int) -> CExpression:
         """
         Get the operand of an 8-bit or 16-bit shift or rotation as C must read it.
 
@@ -6493,8 +6494,8 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
         We cast the operand to the narrow width with the signedness of the shift, unless the operand is already
         printed with that type or, for a shift, the int value is the narrow value extended.
         """
-        signed = op == "Sar"
-        if op in {"Rol", "Ror"}:
+        signed = op == BinaryOpKind.Sar
+        if op in {BinaryOpKind.Rol, BinaryOpKind.Ror}:
             ws = int_width_and_signedness(unpack_typeref(operand.type)) if operand.type is not None else None
             if (
                 ws is not None
@@ -6577,7 +6578,7 @@ class CStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis, Serializab
         child = self._handle(expr.operand)
         if (
             isinstance(expr.operand, BinaryOp)
-            and expr.operand.op == "Mull"
+            and expr.operand.op == BinaryOpKind.Mull
             and expr.to_bits <= expr.operand.operands[0].bits
             and isinstance(child, CBinaryOp)
         ):

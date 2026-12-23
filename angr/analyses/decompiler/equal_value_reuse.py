@@ -27,6 +27,7 @@ from angr.ailment.expression import (
     Expression,
     StackBaseOffset,
     UnaryOp,
+    UnaryOpKind,
     VirtualVariable,
 )
 from angr.ailment.statement import Assignment
@@ -76,7 +77,7 @@ class _ValueKeys:
             ops = [self.of(op) for op in expr.operands]
             if None in ops:
                 return None
-            return ("b", expr.op, expr.bits, expr.signed, expr.floating_point, *ops)
+            return ("b", expr.op, expr.bits, expr.signed, *ops)
         if isinstance(expr, UnaryOp):
             op = self.of(expr.operand)
             return None if op is None else ("u", expr.op, expr.bits, op)
@@ -89,7 +90,7 @@ class _ValueKeys:
 def _is_compound(expr) -> bool:
     if isinstance(expr, UnaryOp):
         # we do not replace an address-of expression
-        return expr.op != "Reference"
+        return expr.op != UnaryOpKind.Reference
     return isinstance(expr, (BinaryOp, Convert))
 
 

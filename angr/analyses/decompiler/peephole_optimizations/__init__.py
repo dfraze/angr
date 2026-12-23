@@ -88,13 +88,13 @@ from .scaled_cmp_zero import ScaledCmpZero
 from .shifted_cmp_zero import ShiftedCmpZero
 from .shl_to_mul import ShlToMul
 from .sign_bit_test import SignBitTest
-from .signed_mod_pow2 import SignedModPow2
 from .sign_overflow_compare import (
     ComplementCompare,
     OrderedOrEqual,
     SignOverflowCompare,
     SignOverflowCompareOfCopies,
 )
+from .signed_mod_pow2 import SignedModPow2
 from .simplify_pc_relative_loads import SimplifyPcRelativeLoads
 from .single_bit_cond_to_boolexpr import SingleBitCondToBoolExpr
 from .single_bit_xor import SingleBitXor
@@ -104,8 +104,6 @@ from .sse_scalar_lowering import SSEScalarLowering, SSEVectorConvertLowering
 from .sse_vector_lane_lowering import SSEVectorLaneLowering
 from .tidy_stack_addr import TidyStackAddr, TidyStackAddrExactAlignment
 from .vector_rol_ror import VectorRolRorRewriter
-from .x87_fp_logic_fold import X87FpLogicFold
-from .x87_narrowing_store import X87NarrowingStore
 from .vm_affine_cancel import AffineVVarCancel
 from .vm_bit_mask import BitToMask, InnerMaskUnderMask, OrOfMasks
 from .vm_bit_test import BitMinusOneToITE, OneLiveBitZeroTest, ScaledBitTest, SingleBitZeroTest
@@ -128,7 +126,7 @@ from .vm_insert_simplifier import VMInsertSimplifier
 from .vm_low_bit_sum import LowBitOfSum
 from .vm_protect_sub_as_not import VMPSubAsNot
 from .vm_remainder_fixup import SignedRemainderFixup
-from .x87_cmpf import X87CmpF
+from .x87_fp_logic_fold import X87FpLogicFold
 from .x87_narrowing_store import X87NarrowingStore
 from .xor_simplifications import XorSimplifications
 

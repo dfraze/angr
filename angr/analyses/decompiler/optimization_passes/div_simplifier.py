@@ -251,7 +251,9 @@ class DivSimplifierAILEngine(SimplifierAILEngine):
                 divisor = self._check_divisor(pow(2, Y), C)
 
         if divisor and X:
-            original = Expr.BinaryOp(expr.idx, "Shr", [operand_0, operand_1], expr.signed, bits=expr.bits, **expr.tags)
+            original = Expr.BinaryOp(
+                expr.idx, BinaryOpKind.Shr, [operand_0, operand_1], expr.signed, bits=expr.bits, **expr.tags
+            )
             r = self._division(original, X, divisor, bool(expr.signed), expr.idx, expr.tags)
             if r is not None:
                 return r
@@ -337,7 +339,9 @@ class DivSimplifierAILEngine(SimplifierAILEngine):
             and isinstance(operand_0.operands[1], Expr.Const)
         ):
             new_const_value = operand_1.value * operand_0.operands[1].value
-            original = Expr.BinaryOp(expr.idx, "Div", [operand_0, operand_1], expr.signed, bits=expr.bits, **expr.tags)
+            original = Expr.BinaryOp(
+                expr.idx, BinaryOpKind.Div, [operand_0, operand_1], expr.signed, bits=expr.bits, **expr.tags
+            )
             r = self._division(original, operand_0.operands[0], new_const_value, bool(expr.signed), expr.idx, expr.tags)
             if r is not None:
                 return r
@@ -351,7 +355,7 @@ class DivSimplifierAILEngine(SimplifierAILEngine):
         op0 = self._expr(expr.operands[0])
         op1 = self._expr(expr.operands[1])
 
-        original = Expr.BinaryOp(expr.idx, "Add", [op0, op1], expr.signed, bits=expr.bits, **expr.tags)
+        original = Expr.BinaryOp(expr.idx, BinaryOpKind.Add, [op0, op1], expr.signed, bits=expr.bits, **expr.tags)
         for a, b in ((op0, op1), (op1, op0)):
             matched, new_expr = self._match_signed_division_add_operands(a, b)
             if matched:

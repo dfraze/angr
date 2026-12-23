@@ -7,7 +7,7 @@ __package__ = __package__ or "tests.analyses.decompiler"  # pylint:disable=redef
 import unittest
 
 import angr
-from angr.ailment.expression import BinaryOp, Const, Register
+from angr.ailment.expression import BinaryOp, BinaryOpKind, Const, Register
 from angr.ailment.manager import Manager
 from angr.analyses.decompiler.peephole_optimizations import BinaryOpCanonicalization
 from angr.analyses.decompiler.variable_map import VariableMap
@@ -34,7 +34,7 @@ class TestBinaryOpCanonicalization(unittest.TestCase):
         return Register(self.m.next_atom(), off, 64)
 
     def _add(self, a, b):
-        return BinaryOp(self.m.next_atom(), "Add", [a, b], False, bits=64)
+        return BinaryOp(self.m.next_atom(), BinaryOpKind.Add, [a, b], False, bits=64)
 
     def test_only_the_root_keeps_the_idx(self):
         # (x + 6327401) + (577907475 + y)  ->  (x + y) + 584234876
@@ -42,7 +42,7 @@ class TestBinaryOpCanonicalization(unittest.TestCase):
         expr = self._add(self._add(x, self._c(6327401)), self._add(self._c(577907475), y))
         r = self.opt.optimize(expr)
         assert r is not None
-        assert r.op == "Add" and isinstance(r.operands[1], Const) and r.operands[1].value == 584234876
+        assert r.op == BinaryOpKind.Add and isinstance(r.operands[1], Const) and r.operands[1].value == 584234876
         assert r.idx == expr.idx
         idxs = [n.idx for n in _nodes(r, [])]
         assert len(idxs) == len(set(idxs)), idxs
@@ -60,7 +60,7 @@ class TestBinaryOpCanonicalization(unittest.TestCase):
 
     def test_constant_variable_ignored_on_shared_idx(self):
         c = Const(5, 584234876, 64)
-        b = BinaryOp(5, "Add", [self._reg(16), c], False, bits=64)
+        b = BinaryOp(5, BinaryOpKind.Add, [self._reg(16), c], False, bits=64)
         vm = VariableMap()
         vm.set_variable(c, SimConstantVariable(8, ident="ic_5", value=584234876))
         assert vm.variable(b) is None
