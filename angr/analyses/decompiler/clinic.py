@@ -4788,9 +4788,8 @@ class Clinic(VMDeobfuscationSimplifierMixin, Analysis, Serializable):
 
         AILGraphWalker(self._ail_graph, _handler, replace_nodes=True).walk()
         if changed:
-            self._stackarg_offset_manager.update_stackoff_vvars(
-                self._compute_reaching_definitions(func_args=self.func_args)
-            )
+            locator = VVarLocator.from_project(self.project, self._ail_graph, self.func_args)
+            self._stackarg_offset_manager.update_stackoff_vvars(locator)
 
     def _fix_fp_call_return_values(self, ail_graph: networkx.DiGraph) -> None:
         """
