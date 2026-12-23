@@ -15,6 +15,8 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
     Tracks the history of memory writes.
     """
 
+    _before_fork: SegmentList | None = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._parent = None
@@ -39,6 +41,11 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
                 page._parent = None
                 page._history_depth = 0
             else:
+                # The last owner can still write this page in place. Separate
+                # earlier writes from those made after the first child split.
+                if self._before_fork is None:
+                    self._before_fork = self._changed_offsets
+                    self._changed_offsets = SegmentList()
                 page._parent = self
                 page._changed_offsets = SegmentList()
         return page
@@ -49,7 +56,14 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
             yield parent
             parent = parent._parent
 
+    def _collect_offsets(self, offsets: SegmentList):
+        if self._before_fork is not None:
+            offsets.update(self._before_fork)
+        offsets.update(self._changed_offsets)
+
     def changed_bytes(self, other, **kwargs) -> set[int] | None:
+        if self is other:
+            return set()
         candidates = SegmentList()
 
         self_history_list = [self, *list(self.parents())]
@@ -66,10 +80,14 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
                 i -= 1
                 j -= 1
 
+            # Only post-fork writes to the common ancestor can differ.
+            # A page loaded from an older checkpoint has a single set of
+            # offsets, so conservatively check that entire set.
+            candidates.update(self_history_list[i + 1]._changed_offsets)
             for page in self_history_list[: i + 1]:
-                candidates.update(page._changed_offsets)
+                page._collect_offsets(candidates)
             for page in other_history_list[: j + 1]:
-                candidates.update(page._changed_offsets)
+                page._collect_offsets(candidates)
 
             # Convert to a set of indices. This can be super slow if the ranges are
             # large!
@@ -83,10 +101,8 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
         return None
 
     def all_bytes_changed_in_history(self) -> SegmentList:
-        changed_bytes: SegmentList = self._changed_offsets.copy()
-
-        mem = self._parent
-        while mem is not None:
-            changed_bytes.update(mem._changed_offsets)
-            mem = mem._parent
+        changed_bytes = SegmentList()
+        self._collect_offsets(changed_bytes)
+        for parent in self.parents():
+            parent._collect_offsets(changed_bytes)
         return changed_bytes

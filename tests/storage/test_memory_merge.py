@@ -207,6 +207,29 @@ class TestMemoryMerge(TestCase):
         vals = (v for v in state3.solver.eval_upto(state3.memory.load(state3.regs.rsp, 2), 10))
         assert {0x1122, 0xAABB} == set(vals)
 
+    def test_writes_by_the_last_owner_after_a_fork(self):
+        for memory_cls in (UltraPageMemory, ListPageMemory):
+            with self.subTest(memory=memory_cls):
+                state = SimState(project=minimal_project("AMD64"), mode="symbolic", plugins={"memory": memory_cls()})
+                base = 0x4000
+                state.memory.store(base, claripy.BVV(0, 64))
+                first = state.copy()
+                first.memory.store(base + 1, claripy.BVV(1, 8))
+                state.memory.store(base + 2, claripy.BVV(2, 8))
+                second = state.copy()
+                second.memory.store(base + 3, claripy.BVV(3, 8))
+                state.memory.store(base + 4, claripy.BVV(4, 8))
+
+                # The parent was also written between the two forks.
+                for left, right, offsets in (
+                    (state, first, (1, 2, 4)),
+                    (state, second, (3, 4)),
+                    (first, second, (1, 2, 3)),
+                ):
+                    expected = {base + off for off in offsets}
+                    assert left.memory.changed_bytes(right.memory) == expected
+                    assert right.memory.changed_bytes(left.memory) == expected
+
     def test_history_tracking(self):
         state = SimState(project=minimal_project("AMD64"), mode="symbolic", plugins={"memory": UltraPageMemory()})
 
