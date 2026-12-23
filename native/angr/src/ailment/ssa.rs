@@ -78,7 +78,11 @@ pub(crate) fn tag_truthy(py: Python<'_>, tags: &Tags, key: &TagKey) -> bool {
 
 /// Read an int-list tag, which is `extra_defs`, `clobber_defs` or `clobber_stack_defs`.
 /// Return `None` when the tag is absent or falsy.
-fn tag_int_list(py: Python<'_>, tags: &Tags, key: &TagKey) -> PyResult<Option<Vec<i64>>> {
+pub(crate) fn tag_int_list(
+    py: Python<'_>,
+    tags: &Tags,
+    key: &TagKey,
+) -> PyResult<Option<Vec<i64>>> {
     Ok(match tag_extra(tags, key) {
         Some(TagExtra::IntList(v)) if !v.is_empty() => Some(v.clone()),
         Some(TagExtra::Opaque(o)) => {
@@ -101,7 +105,12 @@ fn varid_of(expr: &AilExpression) -> Option<i64> {
 }
 
 /// Build `VirtualVariable(None, varid, bits, category, oident=offset)`. See `angr.utils.ssa.clobber_def_vvars`.
-fn clobber_vvar(varid: i64, offset: i64, bits: i64, category: VirtualVariableCategory) -> AilExpression {
+pub(crate) fn clobber_vvar(
+    varid: i64,
+    offset: i64,
+    bits: i64,
+    category: VirtualVariableCategory,
+) -> AilExpression {
     AilExpression {
         header: ExprHeader::new(0, 0, bits as u32, Tags::default()),
         inner: ExprInner::VirtualVariable {
@@ -149,6 +158,7 @@ struct Raw {
     phis: Vec<(i64, Vec<Option<i64>>)>,
     /// varids every ``extra_defs`` statement tag declares (checked against the merged defs by the caller)
     extra_declared: Vec<i64>,
+    retained: Vec<i64>,
     vvar_uses: Vec<VVarSite>,
     tmp_defs: Vec<(i64, u32, usize)>,
     tmp_uses: Vec<TmpSite>,
@@ -158,7 +168,7 @@ struct Raw {
 const PURE_INTRINSIC_CALLS: [&str; 1] = ["__fxam"];
 
 /// Port of ``HasCallExprWalker.walk_statement``.
-fn stmt_has_call(stmt: &AilStatement) -> bool {
+pub(crate) fn stmt_has_call(stmt: &AilStatement) -> bool {
     let target = |t: &CFGTarget| matches!(t, CFGTarget::Expr(e) if expr_has_call(e));
     match &stmt.inner {
         StmtInner::SideEffectStatement { .. } => true,
@@ -792,6 +802,13 @@ fn stmt_defs(py: Python<'_>, raw: &mut Raw, stmt_idx: usize, stmt: &AilStatement
         raw.vvar_defs.append(&mut w.found);
         raw.extra_declared.extend(declared);
     }
+    for key in ["clobber_stack_reads", "clobber_stack_kept"] {
+        if tags.has(key)
+            && let Some(ids) = tag_int_list(py, tags, &TagKey::from_key(key))?
+        {
+            raw.retained.extend(ids);
+        }
+    }
     for (key, category) in [
         ("clobber_defs", VirtualVariableCategory::Register),
         ("clobber_stack_defs", VirtualVariableCategory::Stack),
@@ -800,6 +817,10 @@ fn stmt_defs(py: Python<'_>, raw: &mut Raw, stmt_idx: usize, stmt: &AilStatement
             && let Some(triples) = tag_int_list(py, tags, &TagKey::from_key(key))?
         {
             for t in triples.as_chunks::<3>().0 {
+                if matches!(stmt.inner, StmtInner::Store { .. }) {
+                    // The definition is only a possible write. Removing it would remove the actual store.
+                    raw.retained.push(t[0]);
+                }
                 raw.vvar_defs.push(VVarSite {
                     varid: t[0],
                     stmt_idx,
@@ -1124,6 +1145,8 @@ pub struct BlockDefUse {
     pub(crate) phis: Vec<(i64, Vec<Option<i64>>)>,
     /// varids declared by ``extra_defs`` tags
     pub(crate) extra_declared: Vec<i64>,
+    /// Stack versions read through escaped addresses and versions defined by unresolved stores.
+    retained: Vec<i64>,
     /// ``(tmp_idx, bits, stmt_idx)`` of every tmp definition
     pub(crate) tmp_defs: Vec<(i64, u32, usize)>,
     /// tmp uses grouped by ``(tmp_idx, bits)`` in first-use order
@@ -1280,8 +1303,6 @@ fn scan_block(
         }
         uses.stmt(stmt_idx, stmt, true);
         let stmt_has_call = stmt_has_call(stmt);
-        has_call.push(stmt_has_call);
-        kept_for_side_effects.push(is_kept_for_side_effects(stmt, stmt_has_call));
         let mut assign_dst = None;
         let mut stack_copy_src = None;
         let mut flags_read = false;
@@ -1296,6 +1317,8 @@ fn scan_block(
                 stack_copy_src = Some(*offset);
             }
         }
+        has_call.push(stmt_has_call && !flags_read);
+        kept_for_side_effects.push(is_kept_for_side_effects(stmt, stmt_has_call && !flags_read));
         stack_copy_srcs.push(stack_copy_src);
         has_effects.push(
             (stmt_has_call && !flags_read)
@@ -1348,6 +1371,7 @@ fn scan_block(
             vvar_uses: raw.vvar_uses,
             phis: raw.phis,
             extra_declared: raw.extra_declared,
+            retained: raw.retained,
             tmp_defs: raw.tmp_defs,
             tmp_use_groups,
             argless_calls,
@@ -2252,8 +2276,20 @@ impl UsesDefs {
             memo.insert(varid, d);
             Ok(d)
         };
-        let vvars = self.cyclic_vvars(&mut is_dead, &|varid| implicit_uses.contains(varid))?;
+        let retained: HashSet<i64> = self
+            .blocks
+            .iter()
+            .flat_map(|du| du.retained.iter().copied())
+            .collect();
+        let vvars = self.cyclic_vvars(&mut is_dead, &|varid| {
+            Ok(retained.contains(&varid) || implicit_uses.contains(varid)?)
+        })?;
         PySet::new(py, vvars)
+    }
+
+    /// Does a statement also define a stack variable through an embedded reference?
+    fn has_extra_defs(&self) -> bool {
+        self.blocks.iter().any(|du| !du.extra_declared.is_empty())
     }
 
     /// Port of the detection half of ``AILSimplifier._remove_dead_assignments``: the use-count worklist of
@@ -2264,7 +2300,7 @@ impl UsesDefs {
     /// ``implicit_uses`` holds ``(varid, block addr, block idx, stmt_idx)`` of the uses without an expression.
     /// ``stackarg_vvars`` is None when there is no stack argument manager.
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (removed, propagator_dead, func_args, implicit_uses, retpoints, stackarg_vvars, remove_dead_memdefs))]
+    #[pyo3(signature = (removed, propagator_dead, func_args, implicit_uses, retpoints, stackarg_vvars, remove_dead_memdefs, frame_reads=None))]
     fn dead_statements<'py>(
         &self,
         py: Python<'py>,
@@ -2275,6 +2311,7 @@ impl UsesDefs {
         retpoints: &Bound<'py, PySet>,
         stackarg_vvars: Option<&Bound<'py, PySet>>,
         remove_dead_memdefs: bool,
+        frame_reads: Option<HashSet<i64>>,
     ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>, Bound<'py, PySet>)> {
         const REMOVE: u8 = 1;
         const KEEP: u8 = 2;
@@ -2361,6 +2398,11 @@ impl UsesDefs {
 
         let mut implicit_counts: Vec<u32> = vec![0; varids.len()];
         let mut implicit_at: HashMap<usize, Vec<usize>> = HashMap::new();
+        // These reads have no individual use sites to retire with a dead statement.
+        let mut retained = frame_reads.unwrap_or_default();
+        for du in &self.blocks {
+            retained.extend(&du.retained);
+        }
         let mut implicit_ids: HashSet<i64> = HashSet::new();
         if !implicit_uses.is_empty() {
             let block_of: HashMap<(i64, i64), usize> = self
@@ -2413,7 +2455,7 @@ impl UsesDefs {
         let mut worklist: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         let no_propagator_dead = propagator_dead.is_empty();
         for (var, varid) in varids.iter().enumerate() {
-            if in_removed(*varid)? {
+            if in_removed(*varid)? || retained.contains(varid) {
                 continue;
             }
             let (category, stack_offset) = infos[var];
@@ -2565,7 +2607,9 @@ impl UsesDefs {
         let mut is_dead = |varid: i64| -> PyResult<bool> {
             Ok(var_of(varid).is_some_and(|var| dead[var]) || in_removed(varid)?)
         };
-        let cyclic = self.cyclic_vvars(&mut is_dead, &|varid| Ok(implicit_ids.contains(&varid)))?;
+        let cyclic = self.cyclic_vvars(&mut is_dead, &|varid| {
+            Ok(implicit_ids.contains(&varid) || retained.contains(&varid))
+        })?;
         for varid in cyclic {
             let Some((bi, stmt_idx)) = var_of(varid).and_then(site_of) else {
                 continue;

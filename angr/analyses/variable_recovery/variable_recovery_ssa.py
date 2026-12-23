@@ -57,6 +57,7 @@ class VariableRecoverySSA(VariableRecoveryBase):
         variable_map=None,
         flavor: str | None = None,
         multi_value_returns: bool = False,
+        vvar_sizes: dict[int, int] | None = None,
     ):
         self._variable_map = variable_map
         if not isinstance(func, Function):
@@ -102,13 +103,14 @@ class VariableRecoverySSA(VariableRecoveryBase):
         self.ret_val_size = None
         self.stack_offset_typevars: dict[int, TypeVariable] = {}
 
-        self._analyze(func_graph, stack_region_vars, multi_value_returns)
+        self._analyze(func_graph, stack_region_vars, multi_value_returns, vvar_sizes)
 
     def _analyze(
         self,
         func_graph: networkx.DiGraph[ailment.Block],
         stack_region_vars: dict[int, tuple[SimStackVariable, int]] | None,
         multi_value_returns: bool,
+        vvar_sizes: dict[int, int] | None,
     ) -> None:
         arch = self.project.arch
         blocks, revisited = self._traversal_order(func_graph)
@@ -193,6 +195,7 @@ class VariableRecoverySSA(VariableRecoveryBase):
             (counters["register"], counters["stack"], counters["constant"]),
             self.tv_manager._counter,
             records,
+            vvar_sizes=vvar_sizes,
         )
         support.apply_results(results)
         self._post_analysis()

@@ -344,6 +344,7 @@ class FactCollector(Analysis):
             track_arg_passthru=self._track_arg_passthru,
             bp_as_gpr=self.function.info.get("bp_as_gpr", False),
             direct_lift=self._can_lift_directly(),
+            is_hooked=self.project.is_hooked if self._vm_deobfuscation else None,
         )
         self._core.run()
 

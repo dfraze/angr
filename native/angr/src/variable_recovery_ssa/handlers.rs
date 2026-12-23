@@ -13,8 +13,9 @@ use super::types::{ConstKey, Constraint, Label, Ty, TyKey};
 use crate::ailment::ail_expr::{AilExpression, CFGTarget, ExprInner};
 use crate::ailment::ail_stmt::{AilStatement, StmtInner};
 use crate::ailment::const_value::ConstValue;
-use crate::ailment::enums::ConvertType;
+use crate::ailment::enums::{ConvertType, VirtualVariableCategory};
 use crate::ailment::ops::{AilBinaryOp, AilUnaryOp};
+use crate::ailment::ssa::{clobber_vvar, tag_int_list};
 use crate::ailment::tags::{TagExtra, TagKey, Tags};
 use crate::claripy::prelude::*;
 
@@ -276,6 +277,46 @@ impl<'py> Engine<'py> {
     }
 
     fn stmt(&mut self, s: &AilStatement) -> PyResult<()> {
+        self.stmt_inner(s)?;
+        let tags = &s.header.tags;
+        if tags.has("clobber_stack_defs") {
+            self.bind_clobbered_stack_vars(tags)?;
+        }
+        Ok(())
+    }
+
+    // The new version names the same variable as the escaped stack slot that the call may have read.
+    // It inherits its value and type, but the statement only writes its own return value.
+    fn bind_clobbered_stack_vars(&mut self, tags: &Tags) -> PyResult<()> {
+        let Some(reads) = tag_int_list(self.py, tags, &TagKey::from_key("clobber_stack_reads"))?
+        else {
+            return Ok(());
+        };
+        let Some(defs) = tag_int_list(self.py, tags, &TagKey::from_key("clobber_stack_defs"))?
+        else {
+            return Ok(());
+        };
+        for &[varid, offset, bits] in defs.as_chunks::<3>().0 {
+            for &read in &reads {
+                let read = self.mapped_vvarid(read).unwrap_or(read);
+                let Some(value) = self.vvar_region.get(&read) else {
+                    continue;
+                };
+                let Some((off, var)) = self.extract(value).into_iter().find(|&(_, var)| {
+                    matches!(self.var_kind(var), VarKind::Stack(base)
+                        if offset >= base && offset.abs_diff(base) < self.var_size(var).max(1) as u64)
+                }) else { continue };
+                let dest = self.mapped_vvarid(varid).unwrap_or(varid);
+                self.vvar_region.insert(dest, value.clone());
+                let expr = clobber_vvar(varid, offset, bits, VirtualVariableCategory::Stack);
+                self.fm_bind_version(var, off, Atom::Expr(&expr))?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt_inner(&mut self, s: &AilStatement) -> PyResult<()> {
         match &s.inner {
             StmtInner::Assignment { dst, src } => self.stmt_assignment(dst, src),
             StmtInner::WeakAssignment { dst, src } => {
@@ -580,18 +621,19 @@ impl<'py> Engine<'py> {
             if self.member_address_argument(atom)? {
                 continue;
             }
+            let arg_info = self.sup.call_method1(
+                intern!(self.py, "arg_info"),
+                (prototype, &info.libname, arg_idx),
+            )?;
+            if arg_info.is_none() {
+                continue;
+            }
             let (arg_type, ptr_flags, lifted, struct_info): (
                 Bound<'py, PyAny>,
                 u8,
                 Bound<'py, PyAny>,
                 Option<(Bound<'py, PyAny>, i64, bool)>,
-            ) = self
-                .sup
-                .call_method1(
-                    intern!(self.py, "arg_info"),
-                    (prototype, &info.libname, arg_idx),
-                )?
-                .extract()?;
+            ) = arg_info.extract()?;
             let is_pointer = ptr_flags & 1 != 0;
             let pointee_known = ptr_flags & 2 != 0;
             if let Some(callee) = &info.refinable_addr {
@@ -994,8 +1036,9 @@ impl<'py> Engine<'py> {
                 let vv = VVar::of(e).expect("a virtual variable");
                 let mapped = self.mapped_vvarid(vv.varid);
                 let mut r = self.read_from_vvar(&vv, Some(Atom::Expr(e)), mapped)?;
-                // An 80-bit virtual variable can only come from an x87 long double
+                // An 80-bit virtual variable may also carry the untyped bytes of a long double.
                 if bits == 80
+                    && !tag_truthy(&e.header.tags, "int80")
                     && let Some(tv) = r.tv
                 {
                     let c = Constraint::Sub(Self::float80(), tv);
@@ -1732,7 +1775,13 @@ impl<'py> Engine<'py> {
                     };
                     return Ok(R::typed(compute, Some(ty)));
                 }
-                Ok(R::typed(self.top(bits)?, r0.tv))
+                // A widening product has its own type, independent of either narrow operand.
+                let ty = if signed {
+                    Self::signed_ty(bits)
+                } else {
+                    Self::unsigned_ty(bits)
+                };
+                Ok(R::typed(self.top(bits)?, Some(ty)))
             }
             AilBinaryOp::Div => {
                 let r0 = self.operand(arg0, true)?;

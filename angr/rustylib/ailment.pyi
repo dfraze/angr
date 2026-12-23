@@ -1746,6 +1746,7 @@ class UsesDefs:
         A cycle is not dead when a statement that is kept for its side effects defines a member of the cycle.
         """
 
+    def has_extra_defs(self) -> bool: ...
     def dead_statements(
         self,
         removed: set[int],
@@ -1755,6 +1756,7 @@ class UsesDefs:
         retpoints: set[tuple[int, int]],
         stackarg_vvars: set[int] | None,
         remove_dead_memdefs: bool,
+        frame_reads: set[int] | None = ...,
     ) -> tuple[dict[tuple[int, int], set[int]], dict[tuple[int, int], set[int]], set[int]]:
         """
         The statements that dead assignment removal removes and keeps, each as ``{(addr, idx): {stmt_idx}}``, and the

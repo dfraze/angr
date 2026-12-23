@@ -65,6 +65,7 @@ def run(
     counters: tuple[int, int, int],
     tv_counter: int,
     records: list[tuple[int, int, int | None, Any, int | None]],
+    vvar_sizes: dict[int, int] | None = ...,
 ) -> tuple[Any, ...]:
     """
     Run the native engine of VariableRecoverySSA on the blocks of a function.

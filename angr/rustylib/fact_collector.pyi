@@ -56,6 +56,7 @@ class FactCollectorCore:
         track_arg_passthru: bool,
         bp_as_gpr: bool,
         direct_lift: bool,
+        is_hooked: Callable[[int], bool] | None = ...,
     ) -> None:
         """
         :arg graph: The graph of the function.

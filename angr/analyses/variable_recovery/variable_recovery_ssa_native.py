@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from angr.analyses.calling_convention.utils import CALLSITE_PASSTHROUGH_LABEL
 from angr.analyses.typehoon import typeconsts, typevars
 from angr.analyses.typehoon.typevars import DerivedTypeVariable, TypeVariable
-from angr.code_location import CodeLocation
+from angr.code_location import CodeLocation, ExternalCodeLocation
 from angr.errors import AngrVariableRecoveryError
 from angr.knowledge_plugins.variables.variable_access import VariableAccessSort
 from angr.rustylib.variable_recovery_ssa import ConstraintKind, LabelTag, TypeTag
@@ -176,8 +177,12 @@ class VariableRecoverySSANativeSupport:
                 _, var, block_addr, block_idx, stmt_idx, atom_hash = op
                 loc = CodeLocation(block_addr, stmt_idx, block_idx=block_idx)
                 manager.remove_variable_by_atom_hash(loc, var, atom_hash)
-            else:
+            elif code == 7:
                 manager._phi_variables.setdefault(op[1], set()).add(op[2])
+            elif code == 8:
+                # A new frame version inherits its variable without a read or write at the call.
+                _, var, offset, atom_hash, varid = op
+                manager.record_variable_by_hash(ExternalCodeLocation(), var, offset, atom_hash, varid)
 
     def fm_find(
         self, block_addr: int, block_idx: int | None, stmt_idx: int, atom_hash: int | None, memory: bool
@@ -301,6 +306,8 @@ class VariableRecoverySSANativeSupport:
                     pointed-to struct of the lifted type with its size and whether it is a C++ class.
         """
         arg_type = prototype.args[arg_idx]
+        if arg_type.label == CALLSITE_PASSTHROUGH_LABEL:
+            return None
         if libname:
             arg_type = dereference_simtype_by_lib(arg_type, libname)
         flags = 0

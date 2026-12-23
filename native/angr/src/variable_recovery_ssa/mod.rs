@@ -263,6 +263,8 @@ impl<'py> Engine<'py> {
 ///                     the offset.
 #[pyfunction]
 #[expect(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyo3(signature = (support, blocks, successors, flags, config, initial_registers, return_address, arguments,
+    func_ret_var, vvar_to_vvar, type_hints, stack_region_vars, counters, tv_counter, records, vvar_sizes=None))]
 fn run<'py>(
     py: Python<'py>,
     support: Bound<'py, PyAny>,
@@ -292,6 +294,7 @@ fn run<'py>(
     counters: (u32, u32, u32),
     tv_counter: u32,
     records: Vec<(usize, usize, Option<u32>, Bound<'py, PyAny>, Option<i64>)>,
+    vvar_sizes: Option<HashMap<i64, i64>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let cfg = Config {
         bits: config.1,
@@ -338,6 +341,9 @@ fn run<'py>(
     )?;
 
     // TODO: This is unnecessary once we port VariableManagerInternal into Rust.
+    if let Some(sizes) = vvar_sizes {
+        engine.vvar_sizes.extend(sizes);
+    }
     for (block, stmt_idx, atom_hash, var, offset) in &records {
         let var = engine.import_var(var)?;
         engine.import_record(*block, *stmt_idx, *atom_hash, var, *offset);

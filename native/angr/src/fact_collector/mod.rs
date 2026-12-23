@@ -196,6 +196,7 @@ pub struct FactCollectorCore {
     track_arg_passthru: bool,
     bp_as_gpr: bool,
     direct_lift: bool,
+    is_hooked: Option<Py<PyAny>>,
 
     blocks: FxHashMap<(u64, u32, bool), Arc<VexBlock>>,
     backers: Vec<(u64, PyBuffer<u8>)>,
@@ -382,6 +383,16 @@ impl FactCollectorCore {
             return Ok(None);
         }
         Ok(Some(block))
+    }
+
+    fn skip_block(&self, py: Python<'_>, addr: u64, size: u32) -> PyResult<bool> {
+        if size == 0 {
+            return Ok(true);
+        }
+        match &self.is_hooked {
+            Some(check) => check.bind(py).call1((addr,))?.is_truthy(),
+            None => Ok(false),
+        }
     }
 
     fn lift(
@@ -599,7 +610,7 @@ impl FactCollectorCore {
                 self.end_states.push(state);
                 break;
             }
-            if is_block && size == 0 {
+            if is_block && self.skip_block(py, addr, size)? {
                 continue;
             }
 
@@ -797,7 +808,9 @@ impl FactCollectorCore {
             {
                 continue;
             }
-            if self.lift(py, addr, size, false)?.jumpkind != JumpKind::Call {
+            if self.skip_block(py, addr, size)?
+                || self.lift(py, addr, size, false)?.jumpkind != JumpKind::Call
+            {
                 continue;
             }
             let mut has_fake_return = false;
@@ -965,7 +978,7 @@ impl FactCollectorCore {
                 if depth > ENDPOINT_LOOKBACK {
                     break;
                 }
-                if is_block && size == 0 {
+                if is_block && self.skip_block(py, addr, size)? {
                     continue;
                 }
 
@@ -1203,7 +1216,7 @@ impl FactCollectorCore {
                     continue;
                 }
                 let (kind, addr, size, _) = graph.node(node)?;
-                if kind != NodeKind::Block || size == 0 {
+                if kind != NodeKind::Block || self.skip_block(py, addr, size)? {
                     continue;
                 }
                 if done.insert(node) {
@@ -1325,7 +1338,7 @@ impl FactCollectorCore {
     #[new]
     #[pyo3(signature = (
         graph, config, callee_query, get_backer, py_lift, *, max_depth, track_arg_uses, track_arg_passthru, bp_as_gpr,
-        direct_lift
+        direct_lift, is_hooked=None
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1339,6 +1352,7 @@ impl FactCollectorCore {
         track_arg_passthru: bool,
         bp_as_gpr: bool,
         direct_lift: bool,
+        is_hooked: Option<Py<PyAny>>,
     ) -> Self {
         Self {
             graph: Arc::new(graph.clone()),
@@ -1351,6 +1365,7 @@ impl FactCollectorCore {
             track_arg_passthru,
             bp_as_gpr,
             direct_lift,
+            is_hooked,
             blocks: FxHashMap::default(),
             backers: Vec::new(),
             callees: FxHashMap::default(),
@@ -1567,7 +1582,7 @@ impl FactCollectorCore {
         let mut writes: FxHashMap<u32, bool> = FxHashMap::default();
         for &idx in &nodes {
             let (kind, addr, size, _) = graph.node(idx)?;
-            if kind != NodeKind::Block || size == 0 {
+            if kind != NodeKind::Block || self.skip_block(py, addr, size)? {
                 continue;
             }
             let block = self.lift(py, addr, size, false)?;
@@ -1645,7 +1660,7 @@ impl FactCollectorCore {
         let mut pops = IndexSet::new();
         let mut unresolved = Vec::new();
         for (addr, size) in endpoints {
-            if size == 0 {
+            if self.skip_block(py, addr, size)? {
                 continue;
             }
             let block = self.lift(py, addr, size, false)?;

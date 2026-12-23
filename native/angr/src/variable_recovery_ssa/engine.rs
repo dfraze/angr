@@ -325,6 +325,8 @@ pub struct Engine<'py> {
 
     pub vvar_region: FxHashMap<i64, Val>,
     pub vvar_to_vvar: FxHashMap<i64, i64>,
+    /// Widest register or temporary width in bytes per mapped virtual variable.
+    pub vvar_sizes: FxHashMap<i64, i64>,
     pub stack: Intervals,
     pub globals: Intervals,
     registers: FxHashMap<i64, Vec<(Option<usize>, Val)>>,
@@ -413,6 +415,7 @@ impl<'py> Engine<'py> {
             stack_base,
             vvar_region: FxHashMap::default(),
             vvar_to_vvar,
+            vvar_sizes: FxHashMap::default(),
             stack: Intervals::default(),
             globals: Intervals::default(),
             registers: FxHashMap::default(),
@@ -953,6 +956,13 @@ impl<'py> Engine<'py> {
             atom.map(|a| a.0),
             atom.and_then(|a| a.1),
         ))
+    }
+
+    /// Bind an escaped frame variable to its next SSA version without recording an access at the call.
+    pub fn fm_bind_version(&self, var: VarId, off: i64, atom: Atom<'_>) -> PyResult<()> {
+        let offset = (off != 0).then_some(off);
+        self.ops
+            .append((8u8, self.var_py(var), offset, atom.hash(), atom.vvar_id()))
     }
 
     /// Remove the record of a variable for an atom of the current statement.
