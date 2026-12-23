@@ -444,8 +444,8 @@ class _Writer:
     def _function_state(self, func):
         """Return the fields of the function exactly as they are stored."""
         protos = []
-        for flavor, proto in getattr(func, "_prototypes", {}).items():
-            source = getattr(func, "_prototype_sources", {}).get(flavor)
+        for flavor, proto in (func._prototypes or {}).items():
+            source = (func._prototype_sources or {}).get(flavor)
             protos.append({"flavor": flavor, "proto": self._type_json(proto), "source": getattr(source, "name", None)})
         out = {
             "name": func.name,

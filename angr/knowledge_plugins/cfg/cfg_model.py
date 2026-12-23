@@ -588,6 +588,17 @@ class CFGModel(Serializable):
 
         return self.graph.nodes()
 
+    def _predecessors_and_jumpkinds(self, node: CFGNode):
+        if isinstance(self.graph, SpillingCFG):
+            return self.graph.predecessors_and_jumpkinds(node)
+        # Context-sensitive CFGs may use a plain NetworkX graph.
+        return ((src, attrs.get("jumpkind")) for src, _, attrs in self.graph.in_edges([node], data=True))
+
+    def _successors_and_jumpkinds(self, node: CFGNode):
+        if isinstance(self.graph, SpillingCFG):
+            return self.graph.successors_and_jumpkinds(node)
+        return ((dst, attrs.get("jumpkind")) for _, dst, attrs in self.graph.out_edges([node], data=True))
+
     def get_predecessors(
         self, cfgnode: CFGNode, excluding_fakeret: bool = True, jumpkind: str | None = None
     ) -> list[CFGNode]:
@@ -612,7 +623,7 @@ class CFGModel(Serializable):
             return []
 
         predecessors = []
-        for pred, jk in self.graph.predecessors_and_jumpkinds(cfgnode):
+        for pred, jk in self._predecessors_and_jumpkinds(cfgnode):
             if jumpkind is not None:
                 if jk == jumpkind:
                     predecessors.append(pred)
@@ -648,7 +659,7 @@ class CFGModel(Serializable):
             return []
 
         successors = []
-        for suc, jk in self.graph.successors_and_jumpkinds(node):
+        for suc, jk in self._successors_and_jumpkinds(node):
             if jumpkind is not None:
                 if jumpkind == jk:
                     successors.append(suc)
@@ -671,7 +682,7 @@ class CFGModel(Serializable):
         """
 
         successors = []
-        for suc, jk in self.graph.successors_and_jumpkinds(node):
+        for suc, jk in self._successors_and_jumpkinds(node):
             if not excluding_fakeret or jk != "Ijk_FakeRet":
                 successors.append((suc, jk))
         return successors
@@ -691,7 +702,7 @@ class CFGModel(Serializable):
         """
 
         predecessors = []
-        for pred, jk in self.graph.predecessors_and_jumpkinds(node):
+        for pred, jk in self._predecessors_and_jumpkinds(node):
             if not excluding_fakeret or jk != "Ijk_FakeRet":
                 predecessors.append((pred, jk))
         return predecessors
