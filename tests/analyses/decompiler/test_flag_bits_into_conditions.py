@@ -96,7 +96,7 @@ class TestFlagBitsIntoConditions(unittest.TestCase):
     def test_zero_flag_test_reads_its_term(self):
         cond = str(self._cond(64).condition)
         assert "vvar_2" not in cond
-        assert "CmpEQ 5" in cond and BinaryOpKind.CmpLT not in cond and "38505" not in cond
+        assert "CmpEQ 5" in cond and "CmpLT" not in cond and "38505" not in cond
 
     def test_sign_flag_test_reads_its_term(self):
         cond = str(self._cond(128).condition)

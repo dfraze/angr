@@ -33,7 +33,9 @@ class TestMemsetLoopSimplifier(unittest.TestCase):
         text = dec.codegen.text
         fills = re.findall(r"\n\s+memset\(&(\w+)\[\w+ \+ 1\], 0, \(unsigned int\)~\w+ & 7\);", text)
         # the two calls follow each other: the zero-count tests are gone
-        assert len(fills) == 2 and fills[1] == "g_40d0e8"
+        # Both addresses are saved across the calls preceding the fills.
+        assert len(fills) == 2 and fills[0] != fills[1]
+        assert re.search(rf"\n\s+{fills[0]} = g_40d0e0;\n\s+{fills[1]} = g_40d0e8;", text)
         assert re.search(r"memset\([^\n]*\n\s+memset\(", text)
         assert re.search(r"\] = 0;\n\s+\}", text) is None
 

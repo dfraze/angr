@@ -38,6 +38,21 @@ def _vvar(idx, bits, oident):
     return VirtualVariable(idx, idx, bits, VirtualVariableCategory.REGISTER, oident=oident)
 
 
+def _operators(expr):
+    """Collect the typed operators used by the integer conditions below."""
+    if isinstance(expr, Convert):
+        yield from _operators(expr.operand)
+    elif isinstance(expr, UnaryOp):
+        yield expr.op
+        yield from _operators(expr.operand)
+    elif isinstance(expr, BinaryOp):
+        yield expr.op
+        for operand in expr.operands:
+            yield from _operators(operand)
+    else:
+        assert isinstance(expr, (VirtualVariable, Const)), expr
+
+
 def _eval(e, env: dict[int, int]) -> int:
     """Evaluate an integer AIL expression. `env` maps the varid of each variable to its value."""
     mask = (1 << e.bits) - 1
@@ -233,7 +248,7 @@ class TestConditionProcessor(TestCase):
                 bits=1,
             )
             out = cp.convert_claripy_bool_ast(cp.claripy_ast_from_ail_condition(cond))
-            assert UnaryOpKind.BitwiseNeg not in str(out), out
+            assert UnaryOpKind.BitwiseNeg not in _operators(out), out
             assert isinstance(out, BinaryOp) and out.op == back, out
 
     def test_one_bit_arithmetic_converts_to_logic(self):
@@ -253,17 +268,15 @@ class TestConditionProcessor(TestCase):
             (~(a + b) & ~c) != one,
         ):
             out = cp.convert_claripy_bool_ast(ast)
-            text = str(out)
-            assert (
-                BinaryOpKind.Add not in text and BinaryOpKind.Sub not in text and UnaryOpKind.BitwiseNeg not in text
-            ), out
+            arithmetic = {BinaryOpKind.Add, BinaryOpKind.Sub, UnaryOpKind.BitwiseNeg}
+            assert arithmetic.isdisjoint(_operators(out)), out
             for bits in range(8):
                 xv, yv = (bits & 1) << 11 | (bits >> 1 & 1) << 7, (bits >> 2) << 3
                 want = claripy.is_true(ast.replace(x, claripy.BVV(xv, 32)).replace(y, claripy.BVV(yv, 32)))
                 assert _eval(out, {1: xv, 2: yv}) == int(want), (ast, out, bits)
         # wider operands keep their arithmetic
         wide = cp.convert_claripy_bool_ast((~x[8:7] + y[4:3]) == claripy.BVV(1, 2))
-        assert BinaryOpKind.Add in str(wide) and UnaryOpKind.BitwiseNeg in str(wide), wide
+        assert {BinaryOpKind.Add, UnaryOpKind.BitwiseNeg}.issubset(_operators(wide)), wide
 
     def test_signed_comparisons_map_to_signed_claripy_operations(self):
         arch = archinfo.ArchAMD64()

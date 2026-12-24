@@ -8,6 +8,10 @@ import os
 import re
 import unittest
 
+from angr.ailment.block import Block
+from angr.ailment.expression import BinaryOp, BinaryOpKind, Call, Const, Load, VirtualVariable, VirtualVariableCategory
+from angr.ailment.statement import Assignment, SideEffectStatement
+from angr.analyses.decompiler.region_simplifiers.loop_rotation import RotatedLoopSimplifier, _LoopVariables
 from tests.common import bin_location, load_project_with_scoped_cfg
 
 test_location = os.path.join(bin_location, "tests", "x86_64")
@@ -24,15 +28,35 @@ class TestRotatedLoopSimplifier(unittest.TestCase):
     def test_guarded_dowhile(self):
         # a string comparison of crontab (-O2): c = *a; if (c) { do { ..; c = *++a; } while (c); }
         text = _decompile("decbench_crontab_O2_noinline_stripped", 0x4081D0)
-        assert "for (v1 = *a0; (char)v1; i += 1)" in text
+        assert "for (v1 = *a0; (unsigned char)v1; i += 1)" in text
+        assert "} while (" not in text
+
+    def test_saved_next_pointer_becomes_the_loop_update(self):
+        # crond (-O2) saves the next link before the call, then tests that saved value.
+        text = _decompile("decbench_cronie_crond_O2_noinline_stripped", 0x408050)
+        assert re.search(r"for \(i = ptr->field_28; i; i = v2\)\s+\{\s+v2 = \*i;\s+sub_408e20\(i\);\s+\}", text)
         assert "} while (" not in text
 
     def test_stale_bottom_test_is_kept(self):
-        # a function of crond (-O2) frees a list: the bottom test reads the link of the node of this iteration, and
-        # the guard tests the first node
-        text = _decompile("decbench_cronie_crond_O2_noinline_stripped", 0x408050)
-        assert re.search(r"if \(ptr->field_28\)\n\s+\{\n\s+do\n", text)
-        assert "} while (*v2);" in text
+        # A fresh load through the previous pointer after a call is a different test.
+        node = VirtualVariable(0, 1, 64, VirtualVariableCategory.REGISTER, oident=24)
+        saved = VirtualVariable(1, 2, 64, VirtualVariableCategory.REGISTER, oident=32)
+        link = Load(2, node, 8, "Iend_LE")
+        latch = Block(
+            0x4000,
+            8,
+            statements=[Assignment(0, saved, link), SideEffectStatement(1, Call(3, "release", args=[node], bits=64))],
+            idx=0,
+        )
+        variables = _LoopVariables(latch={2: node}, latch_sources={1: {2}})
+        simplifier = RotatedLoopSimplifier.__new__(RotatedLoopSimplifier)
+
+        def nonzero(value):
+            return BinaryOp(4, BinaryOpKind.CmpNE, [value, Const(5, 0, 64)], False, bits=1)
+
+        assert simplifier._head_condition(nonzero(link), variables, [latch]) is None
+        new_test = simplifier._head_condition(nonzero(saved), variables, [latch])
+        assert new_test is not None and new_test.likes(nonzero(node))
 
     def test_guard_on_the_loaded_value(self):
         # a function of dash (-O2) frees a NULL-terminated array: p = *list; if (*list) { do { .. } while (p[1]); }

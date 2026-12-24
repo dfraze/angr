@@ -32,7 +32,9 @@ class TestMIPSBranchLikely(unittest.TestCase):
         assert not dec.structuring_failures
         # the alignment loop returns the pointer whose byte matched
         loop_bodies = re.findall(r"while \(1\)\s*\{([^{}]*)\}", dec.codegen.text)
-        assert any(re.search(r"if \(\*\(char \*\)(\w+) == \w+\)\s+return \1;", body) for body in loop_bodies)
+        assert any(
+            re.search(r"if \(\(unsigned char\)\*\(char \*\)(\w+) == \w+\)\s+return \1;", body) for body in loop_bodies
+        )
 
     def test_delay_slot_runs_on_the_taken_path(self):
         # "beql $a2, $a1, 0x412f44" at 0x412fc8 of _dl_sort_fini decrements s3 in its delay slot, which runs only when

@@ -189,7 +189,11 @@ class TestVMProtectedFunctions(unittest.TestCase):
         proj = self._project()
         a = proj.analyses.VMProtectedFunctions()
         r = a.register_save(BASE + TEXT + 0x400)
-        assert r["ok"] and BASE + VMP + 0x608 in r["trace"]
+        # VEX can either lift F3 9C as one instruction or leave the prefix for the detector to skip.
+        prefix = BASE + VMP + 0x607
+        pushf = prefix if proj.factory.block(prefix, num_inst=1).instructions else prefix + 1
+        assert r["ok"] and r["pushf"] is not None
+        assert r["trace"][r["pushf"] : r["pushf"] + 2] == [pushf, prefix + 2]
         m = next(f for f in a.functions if f.stub_start == BASE + TEXT + 0x400)
         assert (m.protector, m.vm_entry, m.whole_function) == ("vmprotect", BASE + VMP + 0x600, True)
         # prefixes that change the instruction are not skipped

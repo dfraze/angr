@@ -13,6 +13,7 @@ from angr.analyses.cfg.vm_cfg_node import VMCFGENode
 from angr.analyses.vm_fastpath import VMFastpath, has_external_breakpoints
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32, DataSensitiveU64, is_same_ip_branch
 from angr.knowledge_plugins.cfg.block_id import BlockID
+from angr.storage.memory_mixins.paged_memory.pages.list_page import ListPage
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.graph import GraphUtils, as_networkx
 from angr.utils.solver_errors import SOLVER_EVAL_ERRORS
@@ -29,7 +30,6 @@ from ...engines.unicorn import SimEngineUnicorn
 from ...engines.vex import HeavyResilienceMixin, SimInspectMixin, SuperFastpathMixin
 from ...errors import SimMemoryError, SimSolverError, SimUnsatError, SimValueError
 from ...storage import SimMemoryObject
-from ...storage.memory_mixins.paged_memory.pages.list_page import ListPage
 from .. import register_analysis
 from ..analysis import Analysis
 from ..forward_analysis import ForwardAnalysis

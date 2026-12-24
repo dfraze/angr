@@ -100,7 +100,12 @@ class TestX86CalleeCleanup(unittest.TestCase):
         func.return_from_call(callee, ret_block)
         func.normalized = True
         clinic = types.SimpleNamespace(
-            function=func, kb=p.kb, project=p, flavor="pseudocode", _is_unresolvable_call_target=lambda _: False
+            function=func,
+            kb=p.kb,
+            project=p,
+            flavor="pseudocode",
+            vm_deobfuscation=True,
+            _is_unresolvable_call_target=lambda _: False,
         )
         spt = types.SimpleNamespace(callee_cleanup_size_at=lambda _: 0)
         assert Clinic._direct_callee_cleanups_known(clinic, spt) is False
