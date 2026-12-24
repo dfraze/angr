@@ -9,7 +9,8 @@ import angr
 from angr import claripy, sim_options
 from angr.engines.vex.claripy.irop import vexop_to_simop
 from angr.engines.vex.heavy.resilience import HeavyResilienceMixin
-from angr.errors import UnsupportedIROpError
+from angr.errors import SimOperationError, UnsupportedIROpError
+from angr.state_plugins.sim_action_object import SimActionObject
 
 binaries_base = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "..", "binaries", "tests")
 
@@ -21,6 +22,27 @@ RM_TOWARDS_ZERO = claripy.BVV(3, 32)
 
 
 class TestVectorConversions(TestCase):
+    def test_integer_ops_keep_wrapped_arguments(self):
+        x = claripy.BVS("x", 32)
+        y = claripy.BVV(0x87654321, 32)
+        shift = claripy.BVV(4, 8)
+        for name, args in (
+            ("Iop_32Uto64", (x,)),
+            ("Iop_32to8", (y,)),
+            ("Iop_Add32", (x, y)),
+            ("Iop_Shl32", (x, shift)),
+        ):
+            op = vexop_to_simop(name)
+            direct = op.calculate(*args)
+            for i in range(len(args)):
+                wrapped = list(args)
+                wrapped[i] = SimActionObject(wrapped[i])
+                with self.subTest(name=name, index=i):
+                    assert direct.identical(op.calculate(*wrapped))
+
+        with self.assertRaises(SimOperationError):
+            vexop_to_simop("Iop_Add32").calculate(x, 1)
+
     def test_fp_to_fp_uses_the_vex_signature(self):
         one_f32 = claripy.BVV(0x3F800000, 32)
         one_f64 = claripy.BVV(0x3FF0000000000000, 64)

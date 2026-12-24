@@ -499,10 +499,9 @@ class SimIROp:
             if v is not None and v != "":
                 print(f"... {k}: {v}")
 
-    def calculate(self, *args):
-        # calculate may recieve SimActionObjects (if AST_DEPS is enabled) or
-        # claripy expressions, so we need to unpack the SAOs before passing them
-        # to claripy.
+    def _unpack_args(self, args):
+        # AST_DEPS may wrap operands in SimActionObjects. Floating-point
+        # operations also need their original operands instead of raw bits.
         unpacked_args = []
         for arg in args:
             if isinstance(arg, SimActionObject):
@@ -511,10 +510,23 @@ class SimIROp:
                 unpacked_args.append(arg)
             else:
                 raise SimOperationError(f"Unsupported argument type {type(arg)}")
-        args = unpacked_args
+        if self._float:
+            return unpacked_args
+        for index, arg in enumerate(unpacked_args):
+            if type(arg) is not claripy.ast.BV:
+                unpacked_args[index] = arg.raw_to_bv()
+        return tuple(unpacked_args)
 
-        if not self._float:
-            args = tuple(arg.raw_to_bv() for arg in args)
+    def calculate(self, *args):
+        # For the common integer unary and binary operations the input tuple
+        # already contains the exact values that BV.raw_to_bv() would return.
+        if (
+            self._float
+            or len(args) not in (1, 2)
+            or type(args[0]) is not claripy.ast.BV
+            or (len(args) == 2 and type(args[1]) is not claripy.ast.BV)
+        ):
+            args = self._unpack_args(args)
 
         try:
             if self._vector_size is None:
