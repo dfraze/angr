@@ -1344,7 +1344,7 @@ impl Drop for DataRefWindows {
     }
 }
 
-/// Buffers registered as read-only regions, kept alive until deregistration (pyvex's `_ro_region_cdata_cache`).
+/// Legacy pyvex has one process-wide registration table.
 static RO_REGION_BUFFERS: Mutex<Vec<PyBuffer<u8>>> = Mutex::new(Vec::new());
 
 /// libpyvex `register_readonly_region(start, size, content)`: `content` must support the buffer protocol and is
@@ -1357,6 +1357,14 @@ fn register_readonly_region(
     content: Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     vex_ffi::init_symbols(py);
+    if vex_ffi::thread_init_fn().is_some() {
+        // Share the calling thread's pinned buffers with Python. Another
+        // thread clearing its regions must not free our backing memory.
+        return py
+            .import("pyvex._pyvex")?
+            .call_method1("register_readonly_region", (start, size, content))?
+            .extract();
+    }
     let f = vex_ffi::register_readonly_region_fn()
         .ok_or_else(|| PyRuntimeError::new_err("libpyvex register_readonly_region not found"))?;
     let buf = PyBuffer::<u8>::get(&content)?;
@@ -1369,7 +1377,9 @@ fn register_readonly_region(
         return Err(PyValueError::new_err("size is larger than content"));
     }
     let ok = unsafe { f(start, size, buf.buf_ptr() as *const u8) } != 0;
-    RO_REGION_BUFFERS.lock().unwrap().push(buf);
+    if ok {
+        RO_REGION_BUFFERS.lock().unwrap().push(buf);
+    }
     Ok(ok)
 }
 
@@ -1377,6 +1387,11 @@ fn register_readonly_region(
 #[pyfunction]
 fn deregister_all_readonly_regions(py: Python<'_>) -> PyResult<()> {
     vex_ffi::init_symbols(py);
+    if vex_ffi::thread_init_fn().is_some() {
+        py.import("pyvex._pyvex")?
+            .call_method0("deregister_all_readonly_regions")?;
+        return Ok(());
+    }
     let f = vex_ffi::deregister_all_readonly_regions_fn().ok_or_else(|| {
         PyRuntimeError::new_err("libpyvex deregister_all_readonly_regions not found")
     })?;
