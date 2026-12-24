@@ -37,13 +37,17 @@ from angr.analyses.vm_deobfuscation.vex_concrete_fold import (
     symbolize_uninitialized_data,
     written_image_pages,
 )
-from angr.analyses.vm_deobfuscation.vex_dead import syntactically_dead_statements
+from angr.analyses.vm_deobfuscation.vex_dead import all_assignments_live, syntactically_dead_statements
 from angr.analyses.vm_deobfuscation.vex_tmps import (
+    ADD_SUB_PREFIXES,
+    ARITHMETIC_PREFIXES,
     DanglingTmpError,
+    arithmetic_tmp_dependencies,
     drop_abihints_reading_undefined_tmps,
     find_dangling_tmp_reads,
     join_irsb_chain,
     join_irsbs,
+    replace_one_expression,
 )
 from angr.analyses.vm_fastpath import VMFastpath, VMInternalBreakpoint
 from angr.code_location import CodeLocation, ExternalCodeLocation
@@ -3906,7 +3910,7 @@ class VMDeobfuscation(Analysis):
                                 if stmt.stmt_idx == -2:
                                     node.irsb.next = new
                                 else:
-                                    new_stmts[stmt.stmt_idx].replace_expression({old: new})
+                                    replace_one_expression(new_stmts[stmt.stmt_idx], old, new)
 
         l.debug("Done")
         return new_model, prop.symbolic_expr_locations
@@ -6311,6 +6315,15 @@ class VMDeobfuscation(Analysis):
             if dead_stmts is not None:
                 dead_stmts = set(array.array("I", dead_stmts))
             self._block_memo_stats["dae_hit" if dead_stmts is not None else "dae_miss"] += 1
+            if (
+                dead_stmts is None
+                and _project_bool_attr(self.project, "vm_deob_dae_prove_live", True)
+                and proj.arch.byte_width == 8
+                and all_assignments_live(cur_irsb, proj)
+            ):
+                dead_stmts = set()
+                if memo_key is not None:
+                    self._dae_memo[memo_key] = b""
             if dead_stmts is None:
                 cur_block = angr.Block(node.irsb.addr, project=proj, vex=cur_irsb)
                 rd = self.project.analyses.ReachingDefinitions(
@@ -6685,32 +6698,66 @@ class VMDeobfuscation(Analysis):
                     imark_ind = ind
         return imark_ind
 
+    @staticmethod
+    def _arithmetic_dependencies(irsb, proj, addr):
+        if _project_bool_attr(proj, "vm_deob_bas_tmp_index", True):
+            local = arithmetic_tmp_dependencies(irsb)
+            if local is not None:
+                return local
+        block = angr.Block(irsb.addr, project=proj, vex=irsb)
+        result = proj.analyses.ReachingDefinitions(
+            block,
+            track_tmps=True,
+            track_consts=False,
+            observation_points=[("node", addr, OP_AFTER)],
+            dep_graph=True,
+            track_liveness=False,
+            vm_deobfuscation=True,
+        )
+        graph = result.dep_graph
+        tmp_defs = defaultdict(list)
+        for defn in graph.nodes():
+            if isinstance(defn.atom, atoms.Tmp):
+                tmp_defs[defn.atom.tmp_idx].append(defn)
+        definitions = {tmp: defs[0].codeloc.stmt_idx for tmp, defs in tmp_defs.items()}
+        predecessors = {}
+        for stmt in irsb.statements:
+            if not (
+                isinstance(stmt, pyvex.stmt.WrTmp)
+                and isinstance(stmt.data, pyvex.expr.Binop)
+                and stmt.data.op.startswith(ARITHMETIC_PREFIXES)
+            ):
+                continue
+            if stmt.data.op.startswith(ADD_SUB_PREFIXES) and all(
+                isinstance(arg, pyvex.expr.Const) for arg in stmt.data.args
+            ):
+                continue
+            (definition,) = tmp_defs[stmt.tmp]
+            # XOR also checks for non-temporary and external predecessors.
+            predecessors[stmt.tmp] = [
+                p.codeloc.stmt_idx
+                for p in graph.predecessors(definition)
+                if isinstance(p.atom, atoms.Tmp) or stmt.data.op.startswith("Iop_Xor")
+            ]
+        return definitions, predecessors
+
     @logtime
     @skip_if_unchanged
     def block_arithmetic_simplifications_using_dep_graph(self, cfg, proj):
         l.debug("Block arithmetic simplification using dep graph")
 
         def check_stmt_add_sub(stmt):
-            if isinstance(stmt, pyvex.stmt.WrTmp) and isinstance(stmt.data, pyvex.expr.Binop):
-                add_sub_prefix = ("Iop_Add32", "Iop_Sub32", "Iop_Sub64", "Iop_Add64")
-                if stmt.data.op.startswith(add_sub_prefix):
-                    return True
-            return False
+            return (
+                isinstance(stmt, pyvex.stmt.WrTmp)
+                and isinstance(stmt.data, pyvex.expr.Binop)
+                and stmt.data.op.startswith(ADD_SUB_PREFIXES)
+            )
 
         def get_single_pred_stmt(tmp_idx, statements):
-            cur_stmt_defs = find_tmp_definitions(tmp_idx)
-            assert len(cur_stmt_defs) == 1
-            pred_defs = list(dep_graph.predecessors(cur_stmt_defs[0]))
-            no_pred_defs = 0
-            pred_def_to_return = None
-            for pred_def in pred_defs:
-                if isinstance(pred_def.atom, atoms.Tmp):
-                    no_pred_defs += 1
-                    pred_def_to_return = pred_def
-
-            if no_pred_defs != 1:
+            inputs = predecessors.get(tmp_idx, ())
+            if len(inputs) != 1:
                 return False, None, None
-            return True, statements[pred_def_to_return.codeloc.stmt_idx], pred_def_to_return.codeloc.stmt_idx
+            return True, statements[inputs[0]], inputs[0]
 
         def one_const(stmt):
             # t465 = Add32(t667,t667)
@@ -6753,30 +6800,10 @@ class VMDeobfuscation(Analysis):
                 block_fixpoint = _project_bool_attr(self.project, "vm_deob_bas_block_fixpoint", True)
                 all_changed = set()
                 for _ in range(_BAS_BLOCK_ROUNDS):
-                    cur_block = angr.Block(cur_irsb.addr, project=proj, vex=cur_irsb)
-                    result = proj.analyses.ReachingDefinitions(
-                        cur_block,
-                        track_tmps=True,
-                        track_consts=False,
-                        observation_points=[("node", node.addr, OP_AFTER)],
-                        dep_graph=True,
-                        track_liveness=False,
-                        vm_deobfuscation=True,
-                    )
-                    dep_graph = result.dep_graph
-                    tmp_defs_index = None
-
-                    def find_tmp_definitions(tmp_idx):
-                        nonlocal tmp_defs_index
-                        if tmp_defs_index is None:
-                            tmp_defs_index = defaultdict(list)
-                            for defn in dep_graph.nodes():
-                                if isinstance(defn.atom, atoms.Tmp):
-                                    tmp_defs_index[defn.atom.tmp_idx].append(defn)
-                        return list(tmp_defs_index.get(tmp_idx, ()))
+                    definitions, predecessors = self._arithmetic_dependencies(cur_irsb, proj, node.addr)
 
                     new_stmts = []
-                    changed_stmt_idx = []
+                    changed_stmt_idx = set()
                     for stmt_idx, stmt in enumerate(cur_irsb.statements):
                         new_stmt = stmt
                         if check_stmt_add_sub(stmt):
@@ -6839,7 +6866,7 @@ class VMDeobfuscation(Analysis):
                                             ],
                                         ),
                                     )
-                                    changed_stmt_idx.append(stmt_idx)
+                                    changed_stmt_idx.add(stmt_idx)
 
                                 else:
                                     # both the operations are different, and const in the second arg for both
@@ -6878,7 +6905,7 @@ class VMDeobfuscation(Analysis):
                                             ],
                                         ),
                                     )
-                                    changed_stmt_idx.append(stmt_idx)
+                                    changed_stmt_idx.add(stmt_idx)
 
                             elif not only_one_pred:
                                 # t1492 = Sub32(t1491, t1458)
@@ -6888,7 +6915,7 @@ class VMDeobfuscation(Analysis):
                                 cur_stmt_tmp_arg1 = stmt.data.args[0].tmp
                                 cur_stmt_tmp_arg2 = stmt.data.args[1].tmp
 
-                                pred_stmt_idx = find_tmp_definitions(cur_stmt_tmp_arg1)[0].codeloc.stmt_idx
+                                pred_stmt_idx = definitions[cur_stmt_tmp_arg1]
                                 pred_stmt = cur_irsb.statements[pred_stmt_idx]
 
                                 if pred_stmt_idx in changed_stmt_idx:
@@ -6908,7 +6935,7 @@ class VMDeobfuscation(Analysis):
                                     # check if the second tmp arg is same for both and the operations or opposites i.e add/sub
                                     if cur_stmt_tmp_arg2 == pred_stmt_tmp_arg2 and stmt.data.op != pred_stmt.data.op:
                                         new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.RdTmp(pred_stmt_tmp_arg1))
-                                        changed_stmt_idx.append(stmt_idx)
+                                        changed_stmt_idx.add(stmt_idx)
 
                                 elif (
                                     check_stmt_add_sub(pred_stmt)
@@ -6924,7 +6951,7 @@ class VMDeobfuscation(Analysis):
                                         new_stmt = pyvex.stmt.WrTmp(
                                             stmt.tmp, pyvex.expr.Const(pred_stmt.data.args[0]).con
                                         )
-                                        changed_stmt_idx.append(stmt_idx)
+                                        changed_stmt_idx.add(stmt_idx)
                                 else:
                                     # t76 = Add32(t855,0xfe604eee)
                                     # t1209 = Add32(t855, 0x208780e0)
@@ -6932,10 +6959,10 @@ class VMDeobfuscation(Analysis):
                                     cur_stmt_tmp_arg1 = stmt.data.args[0].tmp
                                     cur_stmt_tmp_arg2 = stmt.data.args[1].tmp
 
-                                    pred_stmt_idx_1 = find_tmp_definitions(cur_stmt_tmp_arg1)[0].codeloc.stmt_idx
+                                    pred_stmt_idx_1 = definitions[cur_stmt_tmp_arg1]
                                     pred_stmt_1 = cur_irsb.statements[pred_stmt_idx_1]
 
-                                    pred_stmt_idx_2 = find_tmp_definitions(cur_stmt_tmp_arg2)[0].codeloc.stmt_idx
+                                    pred_stmt_idx_2 = definitions[cur_stmt_tmp_arg2]
                                     pred_stmt_2 = cur_irsb.statements[pred_stmt_idx_2]
 
                                     if (pred_stmt_idx_1 in changed_stmt_idx) or (pred_stmt_idx_2 in changed_stmt_idx):
@@ -6968,7 +6995,7 @@ class VMDeobfuscation(Analysis):
                                                 )
                                             ),
                                         )
-                                        changed_stmt_idx.append(stmt_idx)
+                                        changed_stmt_idx.add(stmt_idx)
 
                         elif (
                             isinstance(stmt, pyvex.stmt.WrTmp)
@@ -6978,10 +7005,8 @@ class VMDeobfuscation(Analysis):
                             # XOR simplification
                             # t154 = Xor32(t151,t26)
                             # t158 = Xor32(t26,t154)
-                            cur_stmt_defs = find_tmp_definitions(stmt.tmp)
-                            assert len(cur_stmt_defs) == 1
-                            pred_defs = list(dep_graph.predecessors(cur_stmt_defs[0]))
-                            if any(not isinstance(pd.codeloc.stmt_idx, int) for pd in pred_defs):
+                            pred_defs = predecessors[stmt.tmp]
+                            if any(not isinstance(idx, int) for idx in pred_defs):
                                 # A predecessor without a statement cannot be looked up below. An example is an external
                                 # memory definition that the load of the operand depends on.
                                 new_stmts.append(new_stmt)
@@ -6990,10 +7015,9 @@ class VMDeobfuscation(Analysis):
                                 # at least one arg is constant
                                 # t154 = Xor32(t151, 3)
                                 # t158 = Xor32(3 ,t154)
-                                pred_def = pred_defs[0]
-                                pred_stmt = cur_irsb.statements[pred_def.codeloc.stmt_idx]
+                                pred_stmt = cur_irsb.statements[pred_defs[0]]
 
-                                if pred_def.codeloc.stmt_idx in changed_stmt_idx:
+                                if pred_defs[0] in changed_stmt_idx:
                                     # if the pred_stmt has been modified already then skip
                                     new_stmts.append(new_stmt)
                                     continue
@@ -7024,7 +7048,7 @@ class VMDeobfuscation(Analysis):
                                         # make sure one arg is tmp and one is constant
                                         if pred_stmt_const_arg == cur_stmt_const_arg:
                                             new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.RdTmp(pred_stmt_tmp_arg))
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                         else:
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp,
@@ -7038,7 +7062,7 @@ class VMDeobfuscation(Analysis):
                                                     ],
                                                 ),
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                 elif (
                                     isinstance(stmt.data.args[0], pyvex.expr.RdTmp)
                                     and isinstance(stmt.data.args[1], pyvex.expr.RdTmp)
@@ -7047,17 +7071,13 @@ class VMDeobfuscation(Analysis):
                                     # t89 = Xor32(t355,t355)
                                     const_class = pyvex.const.ty_to_const_class(cur_irsb.tyenv.lookup(stmt.tmp))
                                     new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.Const(const_class(0)))
-                                    changed_stmt_idx.append(stmt_idx)
+                                    changed_stmt_idx.add(stmt_idx)
 
                             elif len(pred_defs) == 2:
                                 # both args are temps
                                 # t154 = Xor32(t151,t26)
                                 # t158 = Xor32(t26,t154)
-                                pred_def_1 = pred_defs[0]
-                                pred_def_2 = pred_defs[1]
-
-                                pred_stmt_1_idx = pred_def_1.codeloc.stmt_idx
-                                pred_stmt_2_idx = pred_def_2.codeloc.stmt_idx
+                                pred_stmt_1_idx, pred_stmt_2_idx = pred_defs
 
                                 pred_stmt_1 = cur_irsb.statements[pred_stmt_1_idx]
                                 pred_stmt_2 = cur_irsb.statements[pred_stmt_2_idx]
@@ -7081,12 +7101,12 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.RdTmp(pred_stmt_1.data.args[1].tmp)
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                         elif pred_stmt_2.tmp == pred_stmt_1.data.args[1].tmp:
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.RdTmp(pred_stmt_1.data.args[0].tmp)
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                     elif isinstance(pred_stmt_1.data.args[0], pyvex.expr.RdTmp) and isinstance(
                                         pred_stmt_1.data.args[1], pyvex.expr.Const
                                     ):
@@ -7095,7 +7115,7 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.Const(pred_stmt_1.data.args[1]).con
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                     elif isinstance(pred_stmt_1.data.args[0], pyvex.expr.Const) and isinstance(
                                         pred_stmt_1.data.args[1], pyvex.expr.RdTmp
                                     ):
@@ -7104,7 +7124,7 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.Const(pred_stmt_1.data.args[0]).con
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
 
                                 if (
                                     stmt_idx not in changed_stmt_idx
@@ -7121,12 +7141,12 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.RdTmp(pred_stmt_2.data.args[1].tmp)
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
                                         elif pred_stmt_1.tmp == pred_stmt_2.data.args[1].tmp:
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.RdTmp(pred_stmt_2.data.args[0].tmp)
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
 
                                     elif isinstance(pred_stmt_2.data.args[0], pyvex.expr.RdTmp) and isinstance(
                                         pred_stmt_2.data.args[1], pyvex.expr.Const
@@ -7136,7 +7156,7 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.Const(pred_stmt_2.data.args[1]).con
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
 
                                     elif isinstance(pred_stmt_2.data.args[0], pyvex.expr.Const) and isinstance(
                                         pred_stmt_2.data.args[1], pyvex.expr.RdTmp
@@ -7146,7 +7166,7 @@ class VMDeobfuscation(Analysis):
                                             new_stmt = pyvex.stmt.WrTmp(
                                                 stmt.tmp, pyvex.expr.Const(pred_stmt_2.data.args[0]).con
                                             )
-                                            changed_stmt_idx.append(stmt_idx)
+                                            changed_stmt_idx.add(stmt_idx)
 
                                 if stmt_idx not in changed_stmt_idx:
                                     if (
@@ -7170,23 +7190,23 @@ class VMDeobfuscation(Analysis):
                                             pred_stmt_2.data.args[1].con.value ^ pred_stmt_1.data.args[1].con.value
                                         )
                                         new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.Const(const_class(new_const)))
-                                        changed_stmt_idx.append(stmt_idx)
+                                        changed_stmt_idx.add(stmt_idx)
 
                             if stmt_idx not in changed_stmt_idx:
                                 if isinstance(stmt.data.args[1], pyvex.expr.Const) and stmt.data.args[1].con.value == 0:
                                     # t135 = Xor8(t138, 0x00)
                                     new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.RdTmp(stmt.data.args[0].tmp))
-                                    changed_stmt_idx.append(stmt_idx)
+                                    changed_stmt_idx.add(stmt_idx)
                                 elif (
                                     isinstance(stmt.data.args[0], pyvex.expr.Const) and stmt.data.args[0].con.value == 0
                                 ):
                                     # t135 = Xor8(0x00, t138)
                                     new_stmt = pyvex.stmt.WrTmp(stmt.tmp, pyvex.expr.RdTmp(stmt.data.args[1].tmp))
-                                    changed_stmt_idx.append(stmt_idx)
+                                    changed_stmt_idx.add(stmt_idx)
 
                         new_stmts.append(new_stmt)
                     # a rewrite to an identical statement is not a change
-                    changed_stmt_idx = [i for i in changed_stmt_idx if str(new_stmts[i]) != str(cur_irsb.statements[i])]
+                    changed_stmt_idx = {i for i in changed_stmt_idx if str(new_stmts[i]) != str(cur_irsb.statements[i])}
                     all_changed.update(changed_stmt_idx)
                     if not changed_stmt_idx or not block_fixpoint:
                         break

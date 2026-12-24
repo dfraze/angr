@@ -11,7 +11,9 @@ import pyvex
 import angr
 from angr.analyses.cfg.vm_cfg_model import VMCFGModel
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
+from angr.analyses.vm_deobfuscation.vex_tmps import arithmetic_tmp_dependencies
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation
+from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 
 ADDR = 0x1000
 
@@ -152,6 +154,49 @@ class TestBlockFixpoints(unittest.TestCase):
         node = self._arith(False)
         assert self._pp(node, 3) == "t2 = Add64(t0,0x0000000000000003)"
         assert self._pp(node, 4) == "t3 = Add64(t2,0x0000000000000004)"
+
+    def test_arith_index_matches_reaching_definitions(self):
+        def make_block(proj):
+            stmts = [
+                pyvex.stmt.WrTmp(0, pyvex.expr.Get(proj.arch.registers["rax"][0], "Ity_I64")),
+                pyvex.stmt.WrTmp(1, pyvex.expr.Get(proj.arch.registers["rbx"][0], "Ity_I64")),
+            ]
+            for op, x, y in (
+                ("Xor", _t(0), _t(1)),
+                ("Xor", _t(1), _t(2)),
+                ("Xor", _t(0), _c(5)),
+                ("Xor", _c(5), _t(4)),
+                ("Add", _t(0), _t(0)),
+                ("Add", _t(6), _c(3)),
+                ("Add", _t(7), _c(8)),
+                ("Sub", _t(8), _c(3)),
+                ("Sub", _t(9), _t(7)),
+                ("Add", _c(2), _c(3)),
+            ):
+                stmts.append(pyvex.stmt.WrTmp(len(stmts), pyvex.expr.Binop("Iop_" + op + "64", [x, y])))
+            return _block(proj, stmts, len(stmts))
+
+        definitions, operands = arithmetic_tmp_dependencies(make_block(self.proj))
+        assert definitions[6] == 7
+        assert operands[6] == [1]
+        assert operands[2] == [1, 2]
+        for block in (make_block, _add_chain_block, _add_chain_back_block):
+            for fixpoint in (True, False):
+                with self.subTest(block=block.__name__, fixpoint=fixpoint):
+                    self.proj.vm_deob_bas_tmp_index = False
+                    reference = self._arith(fixpoint, block)
+                    self.proj.vm_deob_bas_tmp_index = True
+                    indexed = self._arith(fixpoint, block)
+                    assert str(indexed.irsb) == str(reference.irsb)
+
+    def test_arith_index_defers_ambiguous_inputs(self):
+        for operand in (_t(42), DataSensitiveRdTmp(0, (ADDR,)), pyvex.expr.Binop("Iop_Add64", [_t(0), _c(1)])):
+            block = _add_chain_block(self.proj)
+            block.statements[2].data.args[0] = operand
+            assert arithmetic_tmp_dependencies(block) is None
+        block = _add_chain_block(self.proj)
+        block.statements.insert(2, pyvex.stmt.WrTmp(0, _c(2)))
+        assert arithmetic_tmp_dependencies(block) is None
 
 
 if __name__ == "__main__":

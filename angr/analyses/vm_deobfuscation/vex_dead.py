@@ -15,7 +15,85 @@ from __future__ import annotations
 
 import pyvex
 
+from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
+
 _BARRIERS = (pyvex.stmt.Dirty, pyvex.stmt.PutI)
+
+
+def all_assignments_live(irsb: pyvex.IRSB, project) -> bool:
+    """
+    Prove that block-local reaching definitions cannot remove any more assignments.
+
+    Only accept flat blocks with at most one memory write. Register writes
+    must reach a read or the end of the block. Working backwards, each
+    temporary must feed a live statement or the data-sensitive next expression.
+    Decline implicit writes, unknown uses and non-SSA temporaries.
+    """
+    needed = set()
+    if irsb.jumpkind in ("Ijk_Call", "Ijk_Boring"):
+        # A hooked target can clobber definitions at block end.
+        if not isinstance(irsb.next, pyvex.expr.Const) or project.is_hooked(irsb.next.con.value):
+            return False
+    elif irsb.jumpkind != "Ijk_Ret":
+        return False
+    if isinstance(irsb.next, DataSensitiveRdTmp):
+        needed.add(irsb.next.tmp)
+    elif not isinstance(irsb.next, pyvex.expr.Const):
+        return False
+
+    def read(operand):
+        if type(operand) is pyvex.expr.RdTmp:
+            needed.add(operand.tmp)
+            return True
+        return isinstance(operand, pyvex.expr.Const)
+
+    defined = set()
+    registers = set()
+    has_store = False
+    for stmt in reversed(irsb.statements):
+        if isinstance(stmt, (pyvex.stmt.IMark, pyvex.stmt.NoOp)):
+            continue
+        if isinstance(stmt, pyvex.stmt.Exit):
+            if not read(stmt.guard):
+                return False
+            continue
+        if isinstance(stmt, pyvex.stmt.WrTmp):
+            if stmt.tmp not in needed or stmt.tmp in defined:
+                return False
+            needed.remove(stmt.tmp)
+            defined.add(stmt.tmp)
+        elif isinstance(stmt, pyvex.stmt.Put):
+            bits = stmt.data.result_size(irsb.tyenv)
+            if bits <= 0 or bits % 8:
+                return False
+            span = range(stmt.offset, stmt.offset + bits // 8)
+            if not registers.isdisjoint(span):
+                return False
+            registers.update(span)
+        elif isinstance(stmt, pyvex.stmt.Store):
+            if has_store or not read(stmt.addr):
+                return False
+            has_store = True
+        else:
+            return False
+
+        data = stmt.data
+        if isinstance(data, pyvex.expr.Get):
+            if registers:
+                registers.difference_update(range(data.offset, data.offset + data.result_size(irsb.tyenv) // 8))
+            continue
+        if isinstance(data, pyvex.expr.Load):
+            if not read(data.addr):
+                return False
+        elif isinstance(data, (pyvex.expr.Unop, pyvex.expr.Binop, pyvex.expr.CCall)):
+            if not all(read(arg) for arg in data.args):
+                return False
+        elif isinstance(data, pyvex.expr.ITE):
+            if not (read(data.cond) and read(data.iftrue) and read(data.iffalse)):
+                return False
+        elif not read(data):
+            return False
+    return not needed
 
 
 def _scan(obj, tmps, regs):

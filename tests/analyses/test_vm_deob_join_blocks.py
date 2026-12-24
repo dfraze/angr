@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __package__ = __package__ or "tests.analyses"  # pylint:disable=redefined-builtin
 
+import copy
 import unittest
 
 import archinfo
@@ -15,6 +16,7 @@ from angr.analyses.vm_deobfuscation.vex_tmps import (
     drop_abihints_reading_undefined_tmps,
     find_dangling_tmp_reads,
     join_irsbs,
+    replace_one_expression,
     vex_stmt_tmp_defs,
 )
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation, _check_vex_tmps
@@ -50,6 +52,29 @@ def _reads(stmt):
 
 def _defines(tmp):
     return lambda s: tmp in vex_stmt_tmp_defs(s)
+
+
+class TestExpressionReplacement(unittest.TestCase):
+    def test_same_result_as_eager_singleton(self):
+        new = pyvex.expr.Const(pyvex.const.U64(17))
+        count = 0
+        for irsb in (_first(), _second()):
+            for stmt in irsb.statements:
+                for i, old in enumerate(stmt.expressions):
+                    expected = copy.deepcopy(stmt)
+                    expected.replace_expression({old: new})
+                    actual = copy.deepcopy(stmt)
+                    replace_one_expression(actual, list(actual.expressions)[i], new)
+                    assert str(actual) == str(expected)
+                    count += 1
+        assert count > 10
+
+    def test_equal_but_distinct_children(self):
+        left, right = pyvex.expr.RdTmp(1), pyvex.expr.RdTmp(1)
+        stmt = pyvex.stmt.WrTmp(2, pyvex.expr.Binop("Iop_Add64", [left, right]))
+        new = pyvex.expr.Const(pyvex.const.U64(17))
+        replace_one_expression(stmt, left, new)
+        assert all(arg is new for arg in stmt.data.args)
 
 
 class TestJoinIRSBs(unittest.TestCase):

@@ -11,7 +11,9 @@ import pyvex
 import angr
 from angr.analyses.cfg.vm_cfg_model import VMCFGModel
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
+from angr.analyses.vm_deobfuscation.vex_dead import all_assignments_live
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation
+from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 
 
 def _analysis(proj, start_addr):
@@ -100,6 +102,50 @@ class TestDaeBlockFixpoint(unittest.TestCase):
         a._eliminate_dead_assignments(cfg, self.proj)
         assert len(node.irsb.statements) == 4
         assert not a._pass_changed
+
+    def test_prove_uses_and_live_out(self):
+        irsb = _dead_chain_block(self.proj, 0x1000)
+        assert not all_assignments_live(irsb, self.proj)
+        irsb.statements = irsb.statements[:4]
+        assert all_assignments_live(irsb, self.proj)
+        put = irsb.statements.pop()
+        assert not all_assignments_live(irsb, self.proj)
+        irsb.jumpkind = "Ijk_Ret"
+        irsb.next = DataSensitiveRdTmp(1, 0)
+        assert all_assignments_live(irsb, self.proj)
+        irsb.statements.append(put)
+        irsb.statements.insert(2, irsb.statements[1])
+        assert not all_assignments_live(irsb, self.proj)
+
+    def test_prove_register_bytes_read_before_overwrite(self):
+        irsb = _dead_chain_block(self.proj, 0x1000)
+        offset = irsb.statements[3].offset
+        irsb.tyenv.add("Ity_I64")
+        irsb.statements.insert(4, pyvex.stmt.WrTmp(2, pyvex.expr.Get(offset, "Ity_I64")))
+        irsb.statements.append(pyvex.stmt.Put(pyvex.expr.RdTmp(2), self.proj.arch.registers["rcx"][0]))
+        assert all_assignments_live(irsb, self.proj)
+        irsb.statements[4] = pyvex.stmt.WrTmp(2, pyvex.expr.Get(offset + 1, "Ity_I64"))
+        assert not all_assignments_live(irsb, self.proj)
+
+    def test_prove_store_address_and_data(self):
+        irsb = _dead_chain_block(self.proj, 0x1000)
+        store = pyvex.stmt.Store(pyvex.expr.RdTmp(0), pyvex.expr.RdTmp(1), "Iend_LE")
+        irsb.statements[3:] = [store]
+        assert all_assignments_live(irsb, self.proj)
+        irsb.statements.append(store)
+        assert not all_assignments_live(irsb, self.proj)
+        irsb.statements[3:] = [pyvex.stmt.Store(pyvex.expr.RdTmp(3), pyvex.expr.RdTmp(1), "Iend_LE")]
+        assert not all_assignments_live(irsb, self.proj)
+
+    def test_unknown_and_hooked_targets_require_reaching_definitions(self):
+        irsb = _dead_chain_block(self.proj, 0x1000)
+        irsb.statements = irsb.statements[:4]
+        self.proj.hook(0x1004, angr.SIM_PROCEDURES["stubs"]["ReturnUnconstrained"]())
+        assert not all_assignments_live(irsb, self.proj)
+        irsb.jumpkind = "Ijk_Call"
+        assert not all_assignments_live(irsb, self.proj)
+        irsb.next = DataSensitiveRdTmp(1, 0)
+        assert not all_assignments_live(irsb, self.proj)
 
 
 if __name__ == "__main__":

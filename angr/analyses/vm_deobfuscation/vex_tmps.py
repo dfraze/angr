@@ -7,6 +7,7 @@ This module covers definitions, dangling reads, and the renumbering that joins t
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 
 import pyvex
 
@@ -14,6 +15,50 @@ from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 from angr.errors import AngrAnalysisError
 
 _INVALID_TMP = 0xFFFFFFFF
+ADD_SUB_PREFIXES = ("Iop_Add32", "Iop_Sub32", "Iop_Sub64", "Iop_Add64")
+ARITHMETIC_PREFIXES = (*ADD_SUB_PREFIXES, "Iop_Xor")
+
+
+class _OneReplacement(Mapping):
+    """A singleton mapping for pyvex's recursive replace_expression visitor.
+
+    The symbolizer normally gives us the very expression in the statement.
+    Hashing it serializes the whole expression tree, once per dictionary
+    lookup. Preserve normal dictionary semantics for distinct, equal nodes.
+    """
+
+    __slots__ = ("new", "old")
+
+    def __init__(self, old, new):
+        self.old = old
+        self.new = new
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        yield self.old
+
+    def __contains__(self, key):
+        if key is self.old:
+            return True
+        # VEXObject.__eq__ requires an instance of the same class or a subclass.
+        if not isinstance(key, type(self.old)) and not isinstance(self.old, type(key)):
+            return False
+        return key in {self.old: self.new}
+
+    def __getitem__(self, key):
+        if key is self.old:
+            return self.new
+        return {self.old: self.new}[key]
+
+
+def replace_one_expression(stmt, old, new):
+    """Apply one replacement in order, including equal occurrences within the statement."""
+    if type(stmt) in (pyvex.stmt.WrTmp, pyvex.stmt.Put) and stmt.data is old:
+        stmt.data = new
+    else:
+        stmt.replace_expression(_OneReplacement(old, new))
 
 
 class DanglingTmpError(AngrAnalysisError):
@@ -45,6 +90,43 @@ def vex_stmt_tmp_defs(stmt) -> list[int]:
     if isinstance(stmt, pyvex.stmt.LLSC):
         return [stmt.result]
     return []
+
+
+def arithmetic_tmp_dependencies(irsb):
+    """Index the defining statements and direct operands used by the arithmetic folds.
+
+    In flat VEX, the inputs to a binary operation are constants or earlier
+    temporaries. With track_tmps=True and track_consts=False, each distinct
+    temporary contributes exactly one incoming edge. Defer to reaching definitions
+    for nested expressions, missing or repeated definitions, and special producers.
+    """
+    definitions = {}
+    predecessors = {}
+    for index, stmt in enumerate(irsb.statements):
+        if isinstance(stmt, pyvex.stmt.WrTmp):
+            data = stmt.data
+            if isinstance(data, pyvex.expr.Binop) and data.op.startswith(ARITHMETIC_PREFIXES):
+                inputs = []
+                for arg in data.args:
+                    if isinstance(arg, pyvex.expr.Const):
+                        continue
+                    if type(arg) is not pyvex.expr.RdTmp:
+                        return None
+                    source = definitions.get(arg.tmp)
+                    if source is None or not isinstance(irsb.statements[source], pyvex.stmt.WrTmp):
+                        return None
+                    if source not in inputs:
+                        inputs.append(source)
+                predecessors[stmt.tmp] = inputs
+            if stmt.tmp in definitions:
+                return None
+            definitions[stmt.tmp] = index
+        else:
+            for tmp in vex_stmt_tmp_defs(stmt):
+                if tmp in definitions:
+                    return None
+                definitions[tmp] = index
+    return definitions, predecessors
 
 
 _DEF_FIELDS = {
