@@ -8,6 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use z3_sys::{Z3_L_FALSE, Z3_L_TRUE, Z3_L_UNDEF, Z3_lbool};
 
+/// These values already have the form returned by Z3. Keep conversions
+/// for annotations, floats and unsupported widths on the ordinary path.
+fn plain_literal(expr: &AstRef<'_>) -> bool {
+    expr.annotations().is_empty()
+        && match expr.op() {
+            AstOp::BoolV(_) | AstOp::StringV(_) => true,
+            AstOp::BVV(v) => v.len() > 0,
+            _ => false,
+        }
+}
+
 /// A persistent z3 solver, incrementally extended as constraints are added.
 ///
 /// Kept in thread-local storage keyed by [`Z3Solver::cache_id`], since z3 objects
@@ -431,11 +442,21 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
         if exprs.is_empty() {
             return Ok(Vec::new());
         }
-        // we draw every value from one model, so that the results are consistent with each other
+        if exprs.iter().all(plain_literal) {
+            return if self.satisfiable()? {
+                Ok(exprs.to_vec())
+            } else {
+                Err(ClarirsError::Unsat)
+            };
+        }
+        // All symbolic entries must use one consistent model.
         let model = self.make_model()?;
         exprs
             .iter()
             .map(|expr| {
+                if plain_literal(expr) {
+                    return Ok(expr.clone());
+                }
                 let expr = expr.simplify()?.simplify_z3()?;
                 if expr.concrete() {
                     return Ok(expr);
@@ -454,11 +475,14 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
         if n == 0 {
             return Ok(Vec::new());
         }
+        if !exprs.is_empty() && exprs.iter().all(plain_literal) {
+            return if self.satisfiable()? { Ok(vec![exprs.to_vec()]) } else { Ok(Vec::new()) };
+        }
         let ctx = self.context();
 
         let exprs: Vec<AstRef<'c>> = exprs
             .iter()
-            .map(|expr| expr.simplify_z3())
+            .map(|expr| if plain_literal(expr) { Ok(expr.clone()) } else { expr.simplify_z3() })
             .collect::<Result<_, _>>()?;
 
         // Values are read straight out of the model. `Z3_model_eval` is called
@@ -949,6 +973,25 @@ mod tests {
         assert!(!solver.satisfiable_with_extra(&[ctx.eq_(&x, &k(200)?)?])?);
         let v = solver.eval(&x)?;
         assert!(solver.satisfiable_with_extra(&[ctx.eq_(&x, &v)?])?);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_batches_still_require_a_model() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut solver = Z3Solver::new(&ctx);
+        let row = vec![ctx.true_()?, ctx.stringv("text")?, ctx.bvv(BitVec::ones(129))?];
+        assert_eq!(solver.batch_eval(&row)?, row);
+        assert!(solver.batch_eval_n(&row, 0)?.is_empty());
+        assert_eq!(solver.batch_eval_n(&row, 3)?, vec![row.clone()]);
+        let x = ctx.bvs("x", 129)?;
+        solver.add(&ctx.eq_(&x, &row[2])?)?;
+        let mixed = [row[0].clone(), row[1].clone(), x];
+        assert_eq!(solver.batch_eval(&mixed)?, row);
+        assert_eq!(solver.batch_eval_n(&mixed, 2)?, vec![row.clone()]);
+        solver.add(&ctx.false_()?)?;
+        assert!(matches!(solver.batch_eval(&row), Err(ClarirsError::Unsat)));
+        assert!(solver.batch_eval_n(&row, 2)?.is_empty());
         Ok(())
     }
 
