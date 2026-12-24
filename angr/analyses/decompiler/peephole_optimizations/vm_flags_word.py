@@ -124,6 +124,7 @@ class ExpandMaskedFlagsWord(PeepholeOptimizationExprBase):
 
     NAME = "Expand masked x86 flags words"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And,)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, stmt_idx=None, block=None, block_defs: BlockDefs | None = None, **kwargs):

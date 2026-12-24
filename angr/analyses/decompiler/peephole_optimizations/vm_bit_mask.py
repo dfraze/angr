@@ -79,6 +79,7 @@ class BitToMask(PeepholeOptimizationExprBase):
 
     NAME = "(x >> k & 1) << k => x & 2^k"
     expr_classes = (ITE, BinaryOp)
+    expr_ops = (BinaryOpKind.Mul, BinaryOpKind.Shl)
 
     def optimize(self, expr, **kwargs):
         src = None
@@ -135,6 +136,7 @@ class OrOfMasks(PeepholeOptimizationExprBase):
 
     NAME = "(x & c1) | (x & c2) => x & (c1 | c2)"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Or,)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):
@@ -211,6 +213,7 @@ class InnerMaskUnderMask(PeepholeOptimizationExprBase):
 
     NAME = "E & c => E without the constants c cannot see"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         m = _masked(expr)

@@ -19,6 +19,7 @@ class LowBitOfSum(PeepholeOptimizationExprBase):
 
     NAME = "(a +/- b) & 1 => (a ^ b) & 1"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if not _bitwise(expr, BinaryOpKind.And):

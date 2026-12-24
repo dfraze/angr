@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
+from angr.ailment.block_walker import _dispatch_key
 from angr.ailment.expression import (
-    FLOAT_OPS,
     ITE,
     BinaryOp,
     BinaryOpKind,
@@ -54,22 +54,29 @@ def known_bits(
     `resolve` maps a virtual variable to the known bits of its definition.
     `tmps` holds the Tmp definitions of the block where `expr` is evaluated.
     """
-    full = _mask(expr.bits)
     if depth > _MAX_DEPTH:
         return 0, 0
-    if isinstance(expr, Const):
+    # The Rust expression variants share a Python type. Resolve the marker
+    # once per visit instead of calling its metaclass for each possible kind.
+    kind = _dispatch_key(expr)
+    if kind is BinaryOp:
+        # Native operands share a Rust tree. Cross back to Python only at
+        # nodes that need the current resolver, temporaries or other rules.
+        return expr._binary_known_bits(depth, _MAX_DEPTH, known_bits, resolve, tmps)
+    full = _mask(expr.bits)
+    if kind is Const:
         if not isinstance(expr.value, int):
             return 0, 0
         c = expr.value_int & full
         return full & ~c, c
-    if isinstance(expr, VirtualVariable):
+    if kind is VirtualVariable:
         return resolve(expr, depth + 1) if resolve is not None else (0, 0)
-    if isinstance(expr, Tmp):
+    if kind is Tmp:
         src = tmps.get(expr.tmp_idx) if tmps is not None else None
         if src is None or src.bits != expr.bits:
             return 0, 0
         return known_bits(src, resolve, depth + 1, tmps)
-    if isinstance(expr, Convert):
+    if kind is Convert:
         if expr.from_type != Convert.TYPE_INT or expr.to_type != Convert.TYPE_INT:
             return 0, 0
         z, o = known_bits(expr.operand, resolve, depth + 1, tmps)
@@ -86,10 +93,10 @@ def known_bits(
         if o & sign:
             return z, o | high
         return z, o
-    if isinstance(expr, UnaryOp) and expr.op == UnaryOpKind.BitwiseNeg and expr.operand.bits == expr.bits:
+    if kind is UnaryOp and expr.op == UnaryOpKind.BitwiseNeg and expr.operand.bits == expr.bits:
         z, o = known_bits(expr.operand, resolve, depth + 1, tmps)
         return o, z
-    if isinstance(expr, VEXCCallExpression):
+    if kind is VEXCCallExpression:
         split = flags_word_ccall(expr)
         if split is None:
             return 0, 0
@@ -100,7 +107,7 @@ def known_bits(
             support = flag_bits(split[0])
             return (z | ~support) & full, o & support
         return full & ~support, 0
-    if isinstance(expr, ITE):
+    if kind is ITE:
         if expr.cond.bits == 1:
             zc, oc = known_bits(expr.cond, resolve, depth + 1, tmps)
             if zc & 1:
@@ -110,7 +117,7 @@ def known_bits(
         z0, o0 = known_bits(expr.iftrue, resolve, depth + 1, tmps)
         z1, o1 = known_bits(expr.iffalse, resolve, depth + 1, tmps)
         return z0 & z1, o0 & o1
-    if isinstance(expr, Insert):
+    if kind is Insert:
         shift = _insert_shift(expr)
         if shift is None:
             return 0, 0
@@ -118,51 +125,6 @@ def known_bits(
         zb, ob = known_bits(expr.base, resolve, depth + 1, tmps)
         zv, ov = known_bits(expr.value, resolve, depth + 1, tmps)
         return (zb & ~hole) | (zv << shift), (ob & ~hole) | (ov << shift)
-    if isinstance(expr, BinaryOp) and expr.op not in FLOAT_OPS and not expr.vector_count:
-        op0, op1 = expr.operands
-        if expr.op == BinaryOpKind.Concat:
-            z0, o0 = known_bits(op0, resolve, depth + 1, tmps)
-            z1, o1 = known_bits(op1, resolve, depth + 1, tmps)
-            return (z0 << op1.bits) | z1, (o0 << op1.bits) | o1
-        if expr.op in {BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE} and expr.bits == 1 and op1.bits == op0.bits:
-            z0, o0 = known_bits(op0, resolve, depth + 1, tmps)
-            z1, o1 = known_bits(op1, resolve, depth + 1, tmps)
-            if (z0 & o1) | (o0 & z1):
-                differ = True
-            elif (z0 | o0) == (z1 | o1) == _mask(op0.bits):
-                differ = False
-            else:
-                return 0, 0
-            return (0, 1) if differ == (expr.op == BinaryOpKind.CmpNE) else (1, 0)
-        if op0.bits != expr.bits:
-            return 0, 0
-        if expr.op in {BinaryOpKind.And, BinaryOpKind.Or, BinaryOpKind.Xor, BinaryOpKind.Add} and op1.bits == expr.bits:
-            z0, o0 = known_bits(op0, resolve, depth + 1, tmps)
-            z1, o1 = known_bits(op1, resolve, depth + 1, tmps)
-            if expr.op == BinaryOpKind.And:
-                return z0 | z1, o0 & o1
-            if expr.op == BinaryOpKind.Or:
-                return z0 & z1, o0 | o1
-            if expr.op == BinaryOpKind.Add:
-                if (z0 | z1) & full != full:
-                    # a carry may come out of some bit position
-                    return 0, 0
-                # no bit is set in both operands, so no carry occurs and the sum equals the disjunction
-                return z0 & z1, o0 | o1
-            k = (z0 | o0) & (z1 | o1)
-            return k & ~(o0 ^ o1), k & (o0 ^ o1)
-        if expr.op in {BinaryOpKind.Shl, BinaryOpKind.Shr, BinaryOpKind.Mul}:
-            amount = op1.value_int if isinstance(op1, Const) and isinstance(op1.value, int) else None
-            if expr.op == BinaryOpKind.Mul:
-                if amount is None or amount <= 0 or amount & (amount - 1):
-                    return 0, 0
-                amount = amount.bit_length() - 1
-            if amount is None or amount >= expr.bits:
-                return 0, 0
-            z, o = known_bits(op0, resolve, depth + 1, tmps)
-            if expr.op == BinaryOpKind.Shr:
-                return (z >> amount) | (full & ~(full >> amount)), o >> amount
-            return ((z << amount) | _mask(amount)) & full, (o << amount) & full
     return 0, 0
 
 
@@ -345,6 +307,7 @@ class KnownBitsAndMask(PeepholeOptimizationExprBase):
 
     NAME = "x & C => constant for known bits"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And,)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, block_defs: BlockDefs | None = None, block=None, stmt_idx=None, **kwargs):

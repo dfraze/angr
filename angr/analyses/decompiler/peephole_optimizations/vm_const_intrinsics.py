@@ -58,6 +58,7 @@ class ConstRotate(PeepholeOptimizationExprBase):
 
     NAME = "rotate of constants"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Rol, BinaryOpKind.Ror)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op not in {BinaryOpKind.Rol, BinaryOpKind.Ror}:
@@ -86,6 +87,7 @@ class ExpCmpNEToCmpNE(PeepholeOptimizationExprBase):
 
     NAME = "ExpCmpNE => CmpNE"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.ExpCmpNE,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.ExpCmpNE:
@@ -102,6 +104,7 @@ class ConstBitwiseNeg(PeepholeOptimizationExprBase):
 
     NAME = "~C => constant"
     expr_classes = (UnaryOp,)
+    expr_ops = (UnaryOpKind.BitwiseNeg,)
 
     def optimize(self, expr: UnaryOp, **kwargs):
         if expr.op != UnaryOpKind.BitwiseNeg or not (
@@ -122,6 +125,7 @@ class XorAllOnes(PeepholeOptimizationExprBase):
 
     NAME = "x ^ allones => ~x"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Xor,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.Xor or expr.vector_count:

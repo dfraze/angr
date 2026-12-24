@@ -11,6 +11,7 @@ class XorSimplifications(PeepholeOptimizationExprBase):
 
     NAME = "expr 2 ^ expr1 ^ expr1 => expr2"
     expr_classes = (BinaryOp,)  # all expressions are allowed
+    expr_ops = (BinaryOpKind.Xor, BinaryOpKind.And, BinaryOpKind.Or)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if (

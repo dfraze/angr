@@ -32,6 +32,7 @@ class BorrowlessSub(PeepholeOptimizationExprBase):
 
     NAME = "(K | x) - (K & y) => (K | x) ^ (K & y)"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Sub,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if not _bitwise(expr, BinaryOpKind.Sub):

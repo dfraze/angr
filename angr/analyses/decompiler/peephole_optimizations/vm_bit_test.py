@@ -117,6 +117,7 @@ class SingleBitZeroTest(PeepholeOptimizationExprBase):
 
     NAME = "(2^j & E) == 0 => v == 0"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):
@@ -238,6 +239,7 @@ class ScaledBitTest(PeepholeOptimizationExprBase):
 
     NAME = "(2^k & ~(s * 2^k)) == 0 => (s & 1) != 0"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):
@@ -294,6 +296,7 @@ class BitMinusOneToITE(PeepholeOptimizationExprBase):
 
     NAME = "bit - 1 => bit ? 0 : ~0"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add,)
 
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):
         if expr.op != BinaryOpKind.Add or expr.vector_count:
@@ -344,6 +347,7 @@ class OneLiveBitZeroTest(PeepholeOptimizationExprBase):
 
     NAME = "~v == 0 => (~v & 2^k) == 0 when only bit k of v is not known"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):
         if (

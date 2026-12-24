@@ -166,6 +166,7 @@ class VMInsertSimplifier(PeepholeOptimizationExprBase):
 
     NAME = "Fold self-referential partial-register Inserts"
     expr_classes = (Insert, Convert, BinaryOp)
+    expr_ops = (BinaryOpKind.Concat,)
 
     @skip_side_effects
     def optimize(self, expr: Expression, *, block_defs=None, block=None, stmt_idx=None, **kwargs):

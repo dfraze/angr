@@ -18,6 +18,7 @@ class ScaledCmpZero(PeepholeOptimizationExprBase):
 
     NAME = "(b * 2**k) cmp 0 => b cmp 0"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):
         if expr.op not in {BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE}:

@@ -10,6 +10,7 @@ class DivModDivisorSize(PeepholeOptimizationExprBase):
 
     NAME = "DivMod(expr_size_a, const_size_b) => DivMod(expr_size_a, const_size_a)"
     expr_classes = (BinaryOp,)  # all expressions are allowed
+    expr_ops = (BinaryOpKind.DivMod,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         # DivMod((0x0<64> CONCAT rax<8>), 0xa<64>)

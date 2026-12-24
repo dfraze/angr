@@ -179,6 +179,7 @@ class AffineVVarCancel(PeepholeOptimizationExprBase):
 
     NAME = "Cancel variables whose definitions differ by a constant"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add, BinaryOpKind.Sub)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, block_defs: BlockDefs | None = None, **kwargs):

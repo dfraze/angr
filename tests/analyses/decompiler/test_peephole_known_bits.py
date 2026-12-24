@@ -23,6 +23,7 @@ from angr.ailment.expression import (
     Phi,
     Register,
     StackBaseOffset,
+    Tmp,
     UnaryOp,
     UnaryOpKind,
     VirtualVariable,
@@ -56,6 +57,55 @@ class TestKnownBits(unittest.TestCase):
 
     def _vvar(self, varid):
         return VirtualVariable(self.m.next_atom(), varid, 32, VirtualVariableCategory.REGISTER, oident=8)
+
+    def test_binary_masks_across_python_subtrees(self):
+        visits = []
+
+        def resolve(vvar, depth):
+            visits.append((vvar.varid, depth))
+            return 0xFFFFFFFF ^ vvar.varid, vvar.varid
+
+        tmp = Tmp(self.m.next_atom(), 5, 32)
+        tmps = {5: self._bin(BinaryOpKind.Shl, self._vvar(1), self._c(3))}
+        expr = self._bin(BinaryOpKind.Or, tmp, self._bin(BinaryOpKind.And, self._vvar(2), self._c(3)))
+        assert known_bits(expr, resolve, tmps=tmps) == (0xFFFFFFFF ^ 10, 10)
+        assert visits == [(1, 4), (2, 3)]
+        visits.clear()
+        assert known_bits(expr, resolve, depth=23, tmps=tmps) == (0, 0)
+        assert not visits
+
+    def test_binary_resolver_short_circuit(self):
+        def fail(vvar, depth):
+            raise LookupError((vvar.varid, depth))
+
+        x, y = self._vvar(1), self._vvar(2)
+        for expr in (
+            self._bin(BinaryOpKind.Sub, x, y),
+            self._bin(BinaryOpKind.Shr, x, y),
+            self._bin(BinaryOpKind.Mul, x, self._c(3)),
+            self._bin(BinaryOpKind.And, x, self._c(1, 8)),
+            self._bin(BinaryOpKind.Shl, x, self._c(2**100, 128)),
+            BinaryOp(10, BinaryOpKind.Xor, [x, y], False, bits=32, vector_count=2, vector_size=16),
+        ):
+            assert known_bits(expr, fail) == (0, 0)
+        with self.assertRaises(LookupError) as error:
+            known_bits(self._bin(BinaryOpKind.Or, x, y), fail)
+        assert error.exception.args == ((1, 2),)
+
+    def test_wide_binary_masks_and_shifts(self):
+        width = 257
+        full = (1 << width) - 1
+        high = self._bin(BinaryOpKind.Mul, self._c(-1, width), self._c(1 << 193, width))
+        low = self._bin(BinaryOpKind.Shr, self._c(-1, width), self._c(64, width))
+        assert known_bits(self._bin(BinaryOpKind.Add, high, low)) == (0, full)
+        assert known_bits(self._bin(BinaryOpKind.Add, high, high)) == (0, 0)
+        assert known_bits(self._bin(BinaryOpKind.Concat, self._c(0, 3), high, width + 3)) == (
+            (7 << width) | ((1 << 193) - 1),
+            full ^ ((1 << 193) - 1),
+        )
+        assert known_bits(self._bin(BinaryOpKind.Shr, high, self._c(width))) == (0, 0)
+        with self.assertRaisesRegex(ValueError, "negative shift count"):
+            known_bits(self._bin(BinaryOpKind.Shl, high, self._c(-1)))
 
     def _flags_word(self, x):
         # Build `PF | ZF | SF` of a LOGIC result as the flags rewriter writes it.

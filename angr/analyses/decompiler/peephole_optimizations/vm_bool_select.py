@@ -335,6 +335,7 @@ class DisjointAddToOr(PeepholeOptimizationExprBase):
 
     NAME = "a + b => a | b for disjoint bit supports"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.Add:
@@ -359,6 +360,7 @@ class BoolMulXor(PeepholeOptimizationExprBase):
 
     NAME = "(b1 * K) ^ (b2 * K) => (b1 ^ b2) * K"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Xor,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.Xor:
@@ -389,6 +391,7 @@ class MulPow2ShrCancel(PeepholeOptimizationExprBase):
 
     NAME = "(x * 2**k) >> k => x"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Shr,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.Shr:
@@ -417,6 +420,7 @@ class BoolPlusConstToITE(PeepholeOptimizationExprBase):
 
     NAME = "bool + K => c ? K + 1 : K"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op != BinaryOpKind.Add:

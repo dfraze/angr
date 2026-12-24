@@ -72,6 +72,7 @@ class BitTestOfRootVariable(PeepholeOptimizationExprBase):
 
     NAME = "(e & 2^k) ==/!= 0 => the test of the bit of the variable e copies it from"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):

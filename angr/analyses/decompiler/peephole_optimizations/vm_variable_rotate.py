@@ -102,6 +102,7 @@ class VariableRotateFromShifts(PeepholeOptimizationExprBase):
 
     NAME = "(x >> (-n & (w-1))) | (x << (n & (w-1))) => rol(x, n & (w-1))"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Or,)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):

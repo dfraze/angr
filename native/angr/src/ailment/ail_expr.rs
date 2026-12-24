@@ -4670,6 +4670,26 @@ impl Expression {
         Ok((true, Py::new(py, Expression::wrap(rebuilt))?.into_any()))
     }
 
+    /// Keep binary operands in Rust. Delegate other subtrees to the
+    /// existing visitor with its resolver and temporary definitions.
+    fn _binary_known_bits(
+        &self,
+        depth: u32,
+        max_depth: u32,
+        visit: &Bound<'_, PyAny>,
+        resolve: &Bound<'_, PyAny>,
+        tmps: &Bound<'_, PyAny>,
+    ) -> PyResult<super::known_bits::Masks> {
+        if max_depth > 128 {
+            return Err(PyValueError::new_err(
+                "excessive known-bits recursion depth",
+            ));
+        }
+        super::known_bits::evaluate(&self.expr, depth, max_depth, &|expr, d| {
+            visit.call1((expr, resolve, d, tmps))?.extract()
+        })
+    }
+
     /// ``has_atom(atom, identity=True)`` -- recursive subtree search.
     #[pyo3(signature = (atom, identity=true))]
     fn has_atom(&self, atom: PyRef<'_, Expression>, identity: bool) -> PyResult<bool> {

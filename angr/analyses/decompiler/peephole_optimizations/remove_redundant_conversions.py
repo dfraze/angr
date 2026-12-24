@@ -22,6 +22,17 @@ from angr.sim_type import SimTypeFloat
 from .base import PeepholeOptimizationExprBase
 from .known_bits import block_defs_resolver, known_bits
 
+_INT_CMP_OPS = frozenset(
+    {
+        BinaryOpKind.CmpEQ,
+        BinaryOpKind.CmpNE,
+        BinaryOpKind.CmpLT,
+        BinaryOpKind.CmpLE,
+        BinaryOpKind.CmpGT,
+        BinaryOpKind.CmpGE,
+    }
+)
+
 _FP_CMP_OPS = frozenset(
     {
         BinaryOpKind.CmpEQF,
@@ -45,12 +56,7 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
         BinaryOpKind.And,
         BinaryOpKind.Add,
         BinaryOpKind.Sub,
-        BinaryOpKind.CmpEQ,
-        BinaryOpKind.CmpNE,
-        BinaryOpKind.CmpLT,
-        BinaryOpKind.CmpLE,
-        BinaryOpKind.CmpGT,
-        BinaryOpKind.CmpGE,
+        *_INT_CMP_OPS,
         *_FP_CMP_OPS,
     )
 
@@ -100,101 +106,80 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
         return BinaryOp(expr.idx, expr.op, [op0.operand, con], expr.signed, bits=bits, **expr.tags)
 
     def _optimize_BinaryOp(self, expr: BinaryOp):
-        if (
-            expr.op == BinaryOpKind.And
-            and isinstance(expr.operands[1], Const)
-            and isinstance(expr.operands[1].value, int)
-        ):
+        # Reading operands materializes Python wrappers for the native expressions.
+        lhs, rhs = expr.operands
+        op = expr.op
+        if op == BinaryOpKind.And and isinstance(rhs, Const) and isinstance(rhs.value, int):
             # (Conv(n->N, x) + A) & (2**n - 1)  ==>  Conv(n->N, x + A)
-            mask = expr.operands[1].value
+            mask = rhs.value
             bits = mask.bit_length()
             if mask == (1 << bits) - 1:
-                narrow = self._narrow_sum(expr.operands[0], bits)
+                narrow = self._narrow_sum(lhs, bits)
                 if narrow is not None:
                     return Convert(self.manager.next_atom(), bits, expr.bits, False, narrow, **expr.tags)
         # TODO make this lhs/rhs agnostic
-        if isinstance(expr.operands[0], Convert):  # noqa: SIM102
-            # check: is the lhs convert an up-cast and is rhs a const?
-            if expr.operands[0].to_bits > expr.operands[0].from_bits and isinstance(expr.operands[1], Const):
-                to_bits = expr.operands[0].to_bits
-                from_bits = expr.operands[0].from_bits
-                if expr.op == BinaryOpKind.And:
-                    if 0 <= expr.operands[1].value <= ((1 << from_bits) - 1) or expr.operands[1].value >= (
-                        1 << to_bits
-                    ) - (1 << (from_bits - 1)):
-                        con = Const(
-                            self.manager.next_atom(), expr.operands[1].value, from_bits, **expr.operands[1].tags
-                        )
-                        new_expr = BinaryOp(
-                            expr.idx,
-                            BinaryOpKind.And,
-                            (expr.operands[0].operand, con),
-                            expr.signed,
-                            bits=from_bits,
-                            **expr.tags,
-                        )
-                        return Convert(
-                            expr.operands[0].idx,
-                            from_bits,
-                            to_bits,
-                            expr.operands[0].is_signed,
-                            new_expr,
-                            **expr.operands[0].tags,
-                        )
-
-                elif expr.op in _FP_CMP_OPS and (
-                    expr.operands[0].from_type == Convert.TYPE_FP or expr.operands[0].to_type == Convert.TYPE_FP
-                ):
-                    # Conv(32F->64F, x) == c compares as a float iff c is a float
-                    con = self._narrowed_fp_const(expr.operands[1], from_bits, to_bits)
-                    if con is None:
-                        return None
-                    return BinaryOp(
+        if isinstance(lhs, Convert) and lhs.to_bits > lhs.from_bits and isinstance(rhs, Const):
+            to_bits = lhs.to_bits
+            from_bits = lhs.from_bits
+            if op == BinaryOpKind.And:
+                if 0 <= rhs.value <= ((1 << from_bits) - 1) or rhs.value >= (1 << to_bits) - (1 << (from_bits - 1)):
+                    con = Const(self.manager.next_atom(), rhs.value, from_bits, **rhs.tags)
+                    new_expr = BinaryOp(
                         expr.idx,
-                        expr.op,
-                        (expr.operands[0].operand, con),
+                        BinaryOpKind.And,
+                        (lhs.operand, con),
                         expr.signed,
-                        bits=1,
+                        bits=from_bits,
                         **expr.tags,
                     )
+                    return Convert(
+                        lhs.idx,
+                        from_bits,
+                        to_bits,
+                        lhs.is_signed,
+                        new_expr,
+                        **lhs.tags,
+                    )
 
-                elif expr.op in {
-                    BinaryOpKind.CmpEQ,
-                    BinaryOpKind.CmpNE,
-                    BinaryOpKind.CmpGT,
-                    BinaryOpKind.CmpGE,
-                    BinaryOpKind.CmpLT,
-                    BinaryOpKind.CmpLE,
-                } and Convert.TYPE_FP not in (expr.operands[0].from_type, expr.operands[0].to_type):
-                    if 0 <= expr.operands[1].value <= ((1 << from_bits) - 1) or (
-                        expr.operands[0].is_signed and expr.operands[1].value >= (1 << to_bits) - (1 << (from_bits - 1))
-                    ):
-                        con = Const(
-                            self.manager.next_atom(), expr.operands[1].value, from_bits, **expr.operands[1].tags
-                        )
-                        return BinaryOp(
-                            expr.idx,
-                            expr.op,
-                            (expr.operands[0].operand, con),
-                            expr.signed,
-                            bits=1,
-                            **expr.tags,
-                        )
+            elif op in _FP_CMP_OPS and (lhs.from_type == Convert.TYPE_FP or lhs.to_type == Convert.TYPE_FP):
+                # Conv(32F->64F, x) == c compares as a float iff c is a float
+                con = self._narrowed_fp_const(rhs, from_bits, to_bits)
+                if con is None:
+                    return None
+                return BinaryOp(
+                    expr.idx,
+                    op,
+                    (lhs.operand, con),
+                    expr.signed,
+                    bits=1,
+                    **expr.tags,
+                )
 
-                # `Add(Conv(n->N, x), A)` is not `Conv(n->N, Add(x, A))` because the narrow sum drops the carry out of
-                # n bits. We keep the sum at the width where it is computed.
+            elif (
+                op in _INT_CMP_OPS
+                and Convert.TYPE_FP not in (lhs.from_type, lhs.to_type)
+                and (
+                    0 <= rhs.value <= ((1 << from_bits) - 1)
+                    or (lhs.is_signed and rhs.value >= (1 << to_bits) - (1 << (from_bits - 1)))
+                )
+            ):
+                con = Const(self.manager.next_atom(), rhs.value, from_bits, **rhs.tags)
+                return BinaryOp(
+                    expr.idx,
+                    op,
+                    (lhs.operand, con),
+                    expr.signed,
+                    bits=1,
+                    **expr.tags,
+                )
+
+            # `Add(Conv(n->N, x), A)` is not `Conv(n->N, Add(x, A))` because the narrow sum drops the carry out of
+            # n bits. We keep the sum at the width where it is computed.
 
         # a more complex case
         # (Conv(expr) >> A) & B == C  ==>  (expr >> A) & B == C
-        if expr.op in {
-            BinaryOpKind.CmpEQ,
-            BinaryOpKind.CmpNE,
-            BinaryOpKind.CmpGT,
-            BinaryOpKind.CmpGE,
-            BinaryOpKind.CmpLT,
-            BinaryOpKind.CmpLE,
-        } and isinstance(expr.operands[1], Const):
-            op0 = expr.operands[0]
+        if op in _INT_CMP_OPS and isinstance(rhs, Const):
+            op0 = lhs
             if isinstance(op0, BinaryOp):
                 left, b = op0.operands
                 if (
@@ -211,7 +196,7 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
                     if isinstance(a, Const) and isinstance(shift_lhs, Convert):
                         from_bits = shift_lhs.from_bits
                         if 0 < a.value < from_bits:
-                            c = expr.operands[1]
+                            c = rhs
                             r0 = BinaryOp(
                                 left.idx,
                                 left.op,
@@ -230,7 +215,7 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
                             )
                             return BinaryOp(
                                 expr.idx,
-                                expr.op,
+                                op,
                                 [r1, Const(c.idx, c.value, from_bits)],
                                 expr.signed,
                                 bits=1,
@@ -240,16 +225,16 @@ class RemoveRedundantConversions(PeepholeOptimizationExprBase):
         # simpler cases
         # (A & mask) & mask  ==>  A & mask
         if (
-            expr.op == BinaryOpKind.And
-            and isinstance(expr.operands[1], Const)
-            and isinstance(expr.operands[0], BinaryOp)
-            and expr.operands[0].op == BinaryOpKind.And
+            op == BinaryOpKind.And
+            and isinstance(rhs, Const)
+            and isinstance(lhs, BinaryOp)
+            and lhs.op == BinaryOpKind.And
         ):
-            inner_op0, inner_op1 = expr.operands[0].operands
-            if (isinstance(inner_op0, Const) and inner_op0.value == expr.operands[1].value) or (
-                isinstance(inner_op1, Const) and inner_op1.value == expr.operands[1].value
+            inner_op0, inner_op1 = lhs.operands
+            if (isinstance(inner_op0, Const) and inner_op0.value == rhs.value) or (
+                isinstance(inner_op1, Const) and inner_op1.value == rhs.value
             ):
-                return expr.operands[0]
+                return lhs
 
         return None
 

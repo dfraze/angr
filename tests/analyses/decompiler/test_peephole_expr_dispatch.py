@@ -17,6 +17,7 @@ from angr.analyses.decompiler.peephole_optimizations import (
     EXPR_OPTS,
     ARMCmpF,
     RewriteMipsGpLoads,
+    vm_peephole_optimizations,
 )
 from angr.analyses.decompiler.peephole_optimizations.base import PeepholeOptimizationExprBase
 from angr.analyses.decompiler.utils import _PeepholeExprsWalker, peephole_optimize_exprs
@@ -57,7 +58,17 @@ class _AnyOperatorLast(_RecordingOptimizer):
 
 class TestPeepholeExprDispatch(unittest.TestCase):
     def test_index_of_registered_optimizers(self):
-        opts = [cls(None, None, Manager()) for cls in EXPR_OPTS]
+        self._check_registered_optimizers(EXPR_OPTS)
+
+    def test_index_of_vm_optimizers(self):
+        self._check_registered_optimizers(
+            [opt for opt in vm_peephole_optimizations() if issubclass(opt, PeepholeOptimizationExprBase)]
+        )
+
+    def _check_registered_optimizers(self, classes):
+        opts = [cls(None, None, Manager()) for cls in classes]
+        for opt in opts:
+            assert all(isinstance(op, (BinaryOpKind, UnaryOpKind)) for op in opt.expr_ops or ())
         walker = _PeepholeExprsWalker(expr_opts=opts)
 
         for kind, expr_cls, op_cls in (

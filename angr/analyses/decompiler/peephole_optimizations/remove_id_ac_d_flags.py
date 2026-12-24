@@ -22,6 +22,7 @@ class RemoveIdFlag(PeepholeOptimizationExprBase):
 
     NAME = "Remove id, ac and d flags"
     expr_classes = (BinaryOp,)  # all expressions are allowed
+    expr_ops = (BinaryOpKind.Or,)
 
     def optimize(self, expr: BinaryOp, *, block=None, block_defs: BlockDefs | None = None, **kwargs):
         # amd64g_calculate_rflags_all(...) | (reg << N & MASK)  =>  amd64g_calculate_rflags_all(...)

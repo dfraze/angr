@@ -16,6 +16,7 @@ class SignedRemainderFixup(PeepholeOptimizationExprBase):
 
     NAME = "-(~(x - 1) & (2^k - 1)) => ((x - 1) | ~(2^k - 1)) + 1"
     expr_classes = (UnaryOp,)
+    expr_ops = (UnaryOpKind.Neg,)
 
     def optimize(self, expr: UnaryOp, **kwargs):
         if expr.op != UnaryOpKind.Neg or not isinstance(expr.operand, BinaryOp) or expr.operand.op != BinaryOpKind.And:

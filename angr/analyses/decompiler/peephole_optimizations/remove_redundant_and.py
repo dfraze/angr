@@ -19,6 +19,7 @@ class RemoveRedundantAnds(PeepholeOptimizationExprBase):
 
     NAME = "Remove redundant Ands"
     expr_classes = (BinaryOp,)  # all expressions are allowed
+    expr_ops = (BinaryOpKind.And,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         # And(a,a) => a

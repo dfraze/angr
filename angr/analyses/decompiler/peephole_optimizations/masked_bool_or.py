@@ -35,6 +35,7 @@ class MaskedBoolOrCmpZero(PeepholeOptimizationExprBase):
 
     NAME = "(OR of scaled booleans & M) cmp 0 => OR of the selected booleans"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):

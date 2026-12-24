@@ -104,6 +104,7 @@ class BoolScaledMask(PeepholeOptimizationExprBase):
 
     NAME = "(zext(b) << k) & (1 << k) => zext(b) << k; (zext(b) << k) != 0 => b"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And, BinaryOpKind.Shr, BinaryOpKind.CmpEQ, BinaryOpKind.CmpNE)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op in FLOAT_OPS:

@@ -10,6 +10,7 @@ class RemoveRedundantNegations(PeepholeOptimizationExprBase):
 
     NAME = "Remove redundant Negations"
     expr_classes = (UnaryOp,)  # all expressions are allowed
+    expr_ops = (UnaryOpKind.BitwiseNeg,)
 
     @staticmethod
     def _complement_without_new_negation(expr, bits):

@@ -28,6 +28,14 @@ class ShiftedCmpZero(PeepholeOptimizationExprBase):
 
     NAME = "(x >> k) cmp 0 => x cmp 0 for known-zero low bits"
     expr_classes = (BinaryOp,)
+    expr_ops = (
+        BinaryOpKind.CmpEQ,
+        BinaryOpKind.CmpNE,
+        BinaryOpKind.CmpLT,
+        BinaryOpKind.CmpLE,
+        BinaryOpKind.CmpGT,
+        BinaryOpKind.CmpGE,
+    )
 
     def optimize(self, expr: BinaryOp, *, block_defs=None, block=None, stmt_idx=None, **kwargs):
         if expr.op not in _UNSIGNED_OK or expr.op in FLOAT_OPS:

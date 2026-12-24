@@ -228,6 +228,13 @@ class SignOverflowCompare(PeepholeOptimizationExprBase):
 
     NAME = "SF != OF => signed comparison"
     expr_classes = (BinaryOp,)
+    expr_ops = (
+        BinaryOpKind.CmpNE,
+        BinaryOpKind.CmpEQ,
+        BinaryOpKind.Xor,
+        BinaryOpKind.LogicalAnd,
+        BinaryOpKind.LogicalOr,
+    )
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):
@@ -369,6 +376,7 @@ class OrderedOrEqual(PeepholeOptimizationExprBase):
 
     NAME = "(a < b) || (a == b) => a <= b"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.LogicalAnd, BinaryOpKind.LogicalOr)
 
     _RULES = {
         BinaryOpKind.LogicalOr: (
@@ -417,6 +425,7 @@ class ComplementCompare(PeepholeOptimizationExprBase):
 
     NAME = "~a < ~b => b < a"
     expr_classes = (BinaryOp,)
+    expr_ops = tuple(_MIRROR)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):

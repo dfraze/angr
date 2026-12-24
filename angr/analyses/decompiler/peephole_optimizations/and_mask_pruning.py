@@ -127,6 +127,7 @@ class AndMaskPruning(PeepholeOptimizationExprBase):
 
     NAME = "Push constant And-masks into Or trees"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And,)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         split = _const_operand(expr)

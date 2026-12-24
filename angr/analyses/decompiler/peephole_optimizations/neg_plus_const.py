@@ -40,6 +40,7 @@ class NegPlusConstToSub(PeepholeOptimizationExprBase):
 
     NAME = "-(x) + C => C - x"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add, BinaryOpKind.Sub)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if expr.op not in (BinaryOpKind.Add, BinaryOpKind.Sub) or len(expr.operands) != 2:

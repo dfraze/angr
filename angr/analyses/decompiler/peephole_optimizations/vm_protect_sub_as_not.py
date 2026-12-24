@@ -10,6 +10,7 @@ class VMPSubAsNot(PeepholeOptimizationExprBase):
 
     NAME = "Remove redundant Ands"
     expr_classes = (UnaryOp,)  # all expressions are allowed
+    expr_ops = (UnaryOpKind.BitwiseNeg,)
 
     def optimize(self, expr: UnaryOp, **kwargs):
         # not(not(rsp)+0x18) == rsp-0x18 an

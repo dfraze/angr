@@ -15,6 +15,7 @@ pub mod block;
 pub mod const_value;
 pub mod convert_vex;
 pub mod enums;
+mod known_bits;
 pub mod manager;
 pub mod ops;
 pub mod replace_and_build;

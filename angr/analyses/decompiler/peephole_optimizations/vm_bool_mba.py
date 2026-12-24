@@ -82,6 +82,7 @@ class XorFromAndOr(_Base):
 
     NAME = "(a | b) & (~a | ~b) => a ^ b"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And, BinaryOpKind.Or)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):
@@ -125,6 +126,7 @@ class XorAbsorb(_Base):
 
     NAME = "(a ^ b) & b => ~a & b"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.And, BinaryOpKind.Or)
 
     @skip_side_effects
     def optimize(self, expr: BinaryOp, **kwargs):

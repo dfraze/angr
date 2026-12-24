@@ -11,18 +11,21 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
 
     NAME = "Canonicalize associative binary operations"
     expr_classes = (BinaryOp,)
+    expr_ops = (BinaryOpKind.Add, BinaryOpKind.Sub, BinaryOpKind.Xor)
 
     def optimize(self, expr: BinaryOp, **kwargs):
         if not self._can_reassociate(expr):
             return None
-        if expr.op == BinaryOpKind.Xor:
+        op = expr.op
+        if op == BinaryOpKind.Xor:
             return self._optimize_xor(expr)
-        if expr.op in {BinaryOpKind.Add, BinaryOpKind.Sub}:
-            if expr.op == BinaryOpKind.Add:
-                r = self._optimize_add_of_disjoint_ands(expr)
+        if op == BinaryOpKind.Add or op == BinaryOpKind.Sub:
+            left, right = expr.operands
+            if op == BinaryOpKind.Add:
+                r = self._optimize_add_of_disjoint_ands(expr, left, right)
                 if r is not None:
                     return r
-            return self._optimize_add_sub(expr)
+            return self._optimize_add_sub(expr, left, right, op)
         return None
 
     def _new_idx(self) -> int:
@@ -114,11 +117,13 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
                 and BinaryOpCanonicalization._can_reassociate(item)
             ):
                 flattened = True
-                return collect(item.operands[0]) and collect(item.operands[1])
+                left, right = item.operands
+                return collect(left) and collect(right)
             operands.append(item)
             return True
 
-        if not (collect(expr.operands[0]) and collect(expr.operands[1])):
+        left, right = expr.operands
+        if not (collect(left) and collect(right)):
             return None
 
         terms = []
@@ -146,8 +151,7 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
         return None if new_expr.likes(expr) else self._with_root_idx(new_expr, expr, built)
 
     @staticmethod
-    def _optimize_add_of_disjoint_ands(expr: BinaryOp):
-        operand_0, operand_1 = expr.operands
+    def _optimize_add_of_disjoint_ands(expr: BinaryOp, operand_0, operand_1):
         if not (
             isinstance(operand_0, BinaryOp)
             and isinstance(operand_1, BinaryOp)
@@ -169,7 +173,7 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
 
         return None
 
-    def _optimize_add_sub(self, expr: BinaryOp):
+    def _optimize_add_sub(self, expr: BinaryOp, left, right, op: BinaryOpKind):
         positive = []
         negative = []
         const_sum = 0
@@ -182,13 +186,11 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
                 return False
             if (
                 isinstance(item, BinaryOp)
-                and item.op in {BinaryOpKind.Add, BinaryOpKind.Sub}
-                and item.bits == expr.bits
+                and (inner_op := item.op) in (BinaryOpKind.Add, BinaryOpKind.Sub)
                 and BinaryOpCanonicalization._can_reassociate(item)
             ):
-                return collect(item.operands[0], sign) and collect(
-                    item.operands[1], sign if item.op == BinaryOpKind.Add else -sign
-                )
+                a, b = item.operands
+                return collect(a, sign) and collect(b, sign if inner_op == BinaryOpKind.Add else -sign)
             if isinstance(item, Const):
                 const_sum += sign * item.value
                 const_count += 1
@@ -209,7 +211,7 @@ class BinaryOpCanonicalization(PeepholeOptimizationExprBase):
             negative.append(item)
             return True
 
-        if not (collect(expr.operands[0], 1) and collect(expr.operands[1], 1 if expr.op == BinaryOpKind.Add else -1)):
+        if not (collect(left, 1) and collect(right, 1 if op == BinaryOpKind.Add else -1)):
             return None
 
         if expr.bits is not None:
