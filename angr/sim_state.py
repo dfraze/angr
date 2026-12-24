@@ -367,7 +367,12 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
             # this is done to both keep compatibility and make access to .options fast.
             self._set_options(value)
             return
-        super().__setattr__(key, value)
+        # Plugin registration sets an attribute per plugin on every copy.
+        # On a plain state the next setter is object.__setattr__.
+        if type(self) is SimState:
+            object.__setattr__(self, key, value)
+        else:
+            super().__setattr__(key, value)
 
     def _set_options(self, v):
         if isinstance(v, (set, list)):
@@ -515,6 +520,8 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
         if self._is_java_jni_project:
             # In case of the JavaVM with JNI support, also check for toggled plugins.
             return super().has_plugin(name) or super().has_plugin(name + "_soot")
+        if type(self) is SimState:
+            return name in self._active_plugins
         return super().has_plugin(name)
 
     def register_plugin(self, name, plugin, inhibit_init=False):  # pylint: disable=arguments-differ

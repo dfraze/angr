@@ -19,6 +19,38 @@ test_location = os.path.join(bin_location, "tests")
 
 
 class TestState(unittest.TestCase):
+    def test_state_attribute_and_plugin_dispatch(self):
+        project = minimal_project("AMD64")
+        state = project.factory.blank_state()
+        options = state.options
+        state.options = {angr.options.ZERO_FILL_UNCONSTRAINED_REGISTERS}
+        assert isinstance(state.options, type(options))
+        assert angr.options.ZERO_FILL_UNCONSTRAINED_REGISTERS in state.options
+        state.options = options
+        assert state.options is options
+        assert not state.has_plugin("probe")
+        state.register_plugin("probe", angr.SimStatePlugin())
+        replacement = angr.SimStatePlugin()
+        state.register_plugin("probe", replacement)
+        assert state.has_plugin("probe") and state.probe is replacement
+        state.release_plugin("probe")
+        assert not state.has_plugin("probe")
+
+        assignments = []
+
+        class Hook:
+            def __setattr__(self, key, value):
+                if key == "probe":
+                    assignments.append(value)
+                super().__setattr__(key, value)
+
+        class CustomState(SimState, Hook):
+            pass
+
+        custom = CustomState(project=project, mode="symbolic")
+        custom.register_plugin("probe", replacement)
+        assert assignments == [replacement] and custom.has_plugin("probe")
+
     def test_copy_preserves_plugin_aliases(self):
         class Leaf(angr.SimStatePlugin):
             @angr.SimStatePlugin.memo
