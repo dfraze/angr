@@ -7,6 +7,26 @@ from angr import claripy
 
 
 class TestBVOperations(unittest.TestCase):
+    def test_bvv_byte_inputs(self):
+        for size in (0, 1, 4, 7, 8, 9, 16, 17, 32, 129, 512):
+            data = bytes(i % 256 for i in range(size))
+            expected = int.from_bytes(data, "big")
+            for seq in (data, memoryview(data), bytearray(data), list(data)):
+                with self.subTest(size=size, kind=type(seq).__name__):
+                    value = claripy.BVV(seq)
+                    assert len(value) == size * 8
+                    assert value.concrete_value == expected
+                    # A size supplied with raw bytes is intentionally ignored.
+                    assert len(claripy.BVV(seq, 13)) == size * 8
+                    if size:
+                        lhs = claripy.BVV(11, 8 * size)
+                        assert (lhs ^ seq).concrete_value == 11 ^ expected
+        for text in ("hello", "zero\x00byte", "λ雪🦊"):
+            raw = text.encode()
+            value = claripy.BVV(text)
+            assert len(value) == 8 * len(raw)
+            assert value.concrete_value == int.from_bytes(raw, "big")
+
     def test_bvv_word_boundaries(self):
         values = (
             -(1 << 4096) + 9,

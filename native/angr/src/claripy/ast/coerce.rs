@@ -1,7 +1,7 @@
 use std::{cmp::max, str};
 
-use num_bigint::{BigInt, BigUint};
-use pyo3::types::{PyFloat, PyInt};
+use num_bigint::BigInt;
+use pyo3::types::{PyBytes, PyFloat, PyInt};
 
 use crate::claripy::prelude::*;
 
@@ -134,9 +134,7 @@ impl CoerceBV {
 
 /// Build a BV from raw bytes, read as a big-endian value of `bytes.len() * 8` bits.
 fn bytes_to_bv(bytes: &[u8]) -> Result<CoerceBV, ClaripyError> {
-    let length = bytes.len() as u32 * 8;
-    let words = BigUint::from_bytes_be(bytes).iter_u64_digits().collect();
-    let bv = BitVec::new(words, length).expect("BitVec::new is infallible");
+    let bv = BitVec::from_be_bytes(bytes)?;
     Ok(CoerceBV::BV(GLOBAL_CONTEXT.bvv(bv)?))
 }
 
@@ -150,6 +148,8 @@ impl<'py> FromPyObject<'_, 'py> for CoerceBV {
             Ok(CoerceBV::Int(int_val.extract::<BigInt>()?))
         } else if let Ok(bool_val) = val.cast::<Bool>() {
             Ok(CoerceBV::Bool(bool_val.get().inner.clone()))
+        } else if let Ok(raw) = val.cast_exact::<PyBytes>() {
+            Ok(bytes_to_bv(raw.as_bytes())?)
         } else if let Ok(bytes_val) = val.extract::<Vec<u8>>() {
             // Interpret the raw bytes as a big-endian bitvector of len(bytes) * 8 bits.
             Ok(bytes_to_bv(&bytes_val)?)

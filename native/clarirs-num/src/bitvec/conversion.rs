@@ -4,6 +4,30 @@ use smallvec::SmallVec;
 
 use super::{BitVec, BitVecError};
 
+impl BitVec {
+    /// Read a big-endian byte string, including leading zero bytes in the width.
+    pub fn from_be_bytes(bytes: &[u8]) -> Result<Self, BitVecError> {
+        let length = u32::try_from(bytes.len())
+            .ok()
+            .and_then(|size| size.checked_mul(8))
+            .ok_or(BitVecError::ConversionError)?;
+        // Consume the least significant word first. Only the highest word
+        // may need left padding.
+        let mut chunks = bytes.rchunks_exact(8);
+        let mut words = SmallVec::with_capacity(bytes.len().div_ceil(8));
+        for chunk in &mut chunks {
+            words.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+        }
+        let high = chunks.remainder();
+        if !high.is_empty() {
+            let mut word = [0; 8];
+            word[8 - high.len()..].copy_from_slice(high);
+            words.push(u64::from_be_bytes(word));
+        }
+        Self::new(words, length)
+    }
+}
+
 impl From<(u64, u32)> for BitVec {
     /// Builds a `BitVec` of `length` bits from `value`, truncating to the low
     /// `length` bits.
@@ -67,6 +91,19 @@ mod tests {
 
     use super::*;
     use num_traits::Zero;
+
+    #[test]
+    fn reference_big_endian_bytes() -> Result<(), BitVecError> {
+        let input: Vec<u8> = (0..=255).chain(0..=255).collect();
+        for len in 0..=input.len() {
+            for bytes in [&input[..len], &input[input.len() - len..]] {
+                let bits = BitVec::from_be_bytes(bytes)?;
+                assert_eq!(bits.len() as usize, len * 8);
+                assert_eq!(bits.to_biguint(), BigUint::from_bytes_be(bytes));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_to_biguint() {

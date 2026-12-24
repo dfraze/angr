@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clarirs_num::bitvec::BitVecError;
 use num_bigint::{BigInt, BigUint, Sign};
-use num_traits::Euclid;
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::types::{PyInt, PySlice};
+use pyo3::types::{PyBytes, PyInt, PySlice};
 
 use crate::claripy::ast::fp::{PyFSort, PyRM};
 use crate::claripy::ast::{and, not, or, xor};
@@ -1107,63 +1106,52 @@ pub fn BVV<'py>(
             .map_err(ClaripyError::from)?;
         return Ok(BV::new(py, &a)?);
     }
+    if let Ok(bytes) = value.cast_exact::<PyBytes>() {
+        return bvv_bytes(py, bytes.as_bytes(), size, false);
+    }
     if let Ok(int_val) = value.extract::<BigUint>() {
-        if let Some(size) = size {
-            let a = GLOBAL_CONTEXT
-                .bvv(BitVec::from((int_val, size)))
-                .map_err(ClaripyError::from)?;
-            return Ok(BV::new(py, &a)?);
-        } else {
-            return Err(PyErr::new::<PyValueError, _>("size must be specified"));
-        }
+        let size = size.ok_or_else(|| PyValueError::new_err("size must be specified"))?;
+        let a = GLOBAL_CONTEXT
+            .bvv(BitVec::from((int_val, size)))
+            .map_err(ClaripyError::from)?;
+        return Ok(BV::new(py, &a)?);
     }
     if let Ok(int_val) = value.extract::<BigInt>() {
-        if let Some(size) = size {
-            let uint_value = int_val.to_biguint().unwrap_or(
-                int_val
-                    .rem_euclid(&(BigInt::from(1) << size))
-                    .to_biguint()
-                    .ok_or_else(|| PyErr::new::<PyValueError, _>("BigInt to BigUInt failed"))?,
-            );
-            let a = GLOBAL_CONTEXT
-                .bvv(BitVec::from((uint_value, size)))
-                .map_err(ClaripyError::from)?;
-            return Ok(BV::new(py, &a)?);
-        } else {
-            return Err(PyErr::new::<PyValueError, _>("size must be specified"));
-        }
+        let size = size.ok_or_else(|| PyValueError::new_err("size must be specified"))?;
+        let a = GLOBAL_CONTEXT
+            .bvv(BitVec::from((int_val, size)))
+            .map_err(ClaripyError::from)?;
+        return Ok(BV::new(py, &a)?);
     }
-    // TODO: deduplicate bytes/str
-    if let Ok(bytes_val) = value.extract::<Vec<u8>>() {
-        let int_val = BigUint::from_bytes_be(&bytes_val);
-        log::warn!("bytes value passed to BVV, assuming big-endian");
-        if size.is_some() {
-            log::warn!("BVV size specified with bytes, value will be ignored");
-        }
-        return Ok(BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .bvv(BitVec::from((int_val, bytes_val.len() as u32 * 8)))
-                .map_err(ClaripyError::from)?,
-        )?);
+    if let Ok(bytes) = value.extract::<Vec<u8>>() {
+        return bvv_bytes(py, &bytes, size, false);
     }
-    if let Ok(str_val) = value.extract::<String>() {
-        log::warn!("string value passed to BVV, assuming utf-8/big-endian");
-        let bytes_val = str_val.as_bytes();
-        let int_val = BigUint::from_bytes_be(bytes_val);
-        if size.is_some() {
-            log::warn!("BVV size specified with string, value will be ignored");
-        }
-        return Ok(BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .bvv(BitVec::from((int_val, bytes_val.len() as u32 * 8)))
-                .map_err(ClaripyError::from)?,
-        )?);
+    if let Ok(text) = value.extract::<&str>() {
+        return bvv_bytes(py, text.as_bytes(), size, true);
     }
     Err(PyErr::new::<PyTypeError, _>(
         "BVV value must be a int, bytes, or str",
     ))
+}
+
+fn bvv_bytes<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+    size: Option<u32>,
+    string: bool,
+) -> PyResult<Bound<'py, BV>> {
+    if string {
+        log::warn!("string value passed to BVV, assuming utf-8/big-endian");
+    } else {
+        log::warn!("bytes value passed to BVV, assuming big-endian");
+    }
+    if size.is_some() {
+        let kind = if string { "string" } else { "bytes" };
+        log::warn!("BVV size specified with {kind}, value will be ignored");
+    }
+    let value = BitVec::from_be_bytes(bytes).map_err(ClaripyError::from)?;
+    let ast = GLOBAL_CONTEXT.bvv(value).map_err(ClaripyError::from)?;
+    Ok(BV::new(py, &ast)?)
 }
 
 macro_rules! binop {
