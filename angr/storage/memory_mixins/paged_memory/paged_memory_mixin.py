@@ -10,6 +10,7 @@ import cffi
 
 from angr import claripy
 from angr.errors import SimMemoryError
+from angr.rustylib import _SharedPageTable
 from angr.state_plugins.sim_action_object import SimActionObject
 from angr.storage.memory_mixins.memory_mixin import MemoryMixin, SupportsSubsumes
 from angr.storage.memory_mixins.paged_memory.pages import ListPage, MVListPage, PageBase, UltraPage
@@ -23,6 +24,9 @@ l = logging.getLogger(__name__)
 _CONCRETIZE_UNSEEN = object()  # the AST is not decided yet in this pass
 _CONCRETIZE_SKIP = object()  # the AST must stay symbolic
 _DEFAULT_EVENTS = object()
+
+# Below this size, copying a dict is cheaper than splitting it on the first fork.
+_MIN_SHARED_PAGES = 64
 
 
 @cache
@@ -68,7 +72,30 @@ class PagedMemoryMixin[PageType: PageBase](
 
         self._permissions_map = permissions_map if permissions_map is not None else {}
         self._default_permissions = default_permissions
-        self._pages: dict[int, PageType | None] = {}
+        self._page_table: dict[int, PageType | None] | _SharedPageTable[PageType] = {}
+
+    @property
+    def _pages(self) -> dict[int, PageType | None]:
+        """Materialize a normal mutable dictionary for callers that inspect the full mapping."""
+        pages = self._page_table
+        if type(pages) is _SharedPageTable:
+            self._page_table = pages = pages.materialize()
+        return pages
+
+    @_pages.setter
+    def _pages(self, pages: dict[int, PageType | None]):
+        self._page_table = pages
+
+    def __getstate__(self):
+        # Keep the original pickle layout without flattening the live table.
+        state = super().__getstate__()
+        table = state.pop("_page_table")
+        state["_pages"] = table.materialize() if type(table) is _SharedPageTable else table
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._page_table = self.__dict__.pop("_pages")
 
     @MemoryMixin.memo
     def copy(self, memo):
@@ -79,20 +106,30 @@ class PagedMemoryMixin[PageType: PageBase](
 
         o._default_permissions = self._default_permissions
         o._permissions_map = self._permissions_map
-        o._pages = dict(self._pages)
+        pages = self._page_table
+        if type(pages) is _SharedPageTable:
+            o._page_table = pages.fork(UltraPage)
+        elif type(pages) is dict and len(pages) >= _MIN_SHARED_PAGES and getattr(self, "PAGE_TYPE", None) is UltraPage:
+            snapshot = _SharedPageTable.from_pages(pages, UltraPage)
+            o._page_table = snapshot if snapshot is not None else pages.copy()
+        else:
+            o._page_table = pages.copy() if type(pages) is dict else dict(pages)
 
         # A loader-backed UltraPage never becomes writable in place.
         # Keep the ownership hooks of subclasses and other page types.
-        for page in o._pages.values():
+        pages = o._page_table
+        for page in pages.private_values() if type(pages) is _SharedPageTable else pages.values():
             if page is not None and (type(page) is not UltraPage or page.refcount is not None):
                 page.acquire_shared()
 
         return o
 
     def __del__(self):
-        # a thought: we could support mapping pages in multiple places in memory if here we just kept a set of released
-        # page ids and never released any page more than once
-        for page in self._pages.values():
+        try:
+            pages = self._page_table
+        except AttributeError:  # partially initialized or unpickled
+            return
+        for page in pages.private_values() if type(pages) is _SharedPageTable else pages.values():
             if page is not None and (type(page) is not UltraPage or page.refcount is not None):
                 page.release_shared()
 
@@ -101,18 +138,18 @@ class PagedMemoryMixin[PageType: PageBase](
         # force_default means don't consult any "backers"
         # if None is stored explicitly in _pages, it means it was unmapped explicitly, so don't consult backers
         try:
-            page = self._pages[pageno]
+            page = self._page_table[pageno]
         except KeyError:
             page = None
             force_default = False
 
         if page is None:
             page = self._initialize_page(pageno, force_default=force_default, **kwargs)
-            self._pages[pageno] = page
+            self._page_table[pageno] = page
 
         if writing:
             page = page.acquire_unique()
-            self._pages[pageno] = page
+            self._page_table[pageno] = page
         return page
 
     def _page_for_access(self, pageno: int, writing: bool, kwargs) -> PageType:
@@ -123,11 +160,11 @@ class PagedMemoryMixin[PageType: PageBase](
             self.id == "reg"
             and type(self) in _stock_register_files()
             and "_get_page" not in self.__dict__
-            and (page := self._pages.get(pageno)) is not None
+            and (page := self._page_table.get(pageno)) is not None
         ):
             if writing:
                 page = page.acquire_unique()
-                self._pages[pageno] = page
+                self._page_table[pageno] = page
             return page
         return self._get_page(pageno, writing, **kwargs)
 
@@ -143,7 +180,7 @@ class PagedMemoryMixin[PageType: PageBase](
             and "_divide_addr" not in self.__dict__
             and "_get_page" not in self.__dict__
         ):
-            return self._pages.get(0)
+            return self._page_table.get(0)
         return None
 
     def _read_register(self, addr: int, size: int, inspect=True, events=_DEFAULT_EVENTS):
@@ -189,7 +226,7 @@ class PagedMemoryMixin[PageType: PageBase](
         else:
             item = SimMemoryObject(data, addr, endness, length=size)
         page = page.acquire_unique()
-        self._pages[0] = page
+        self._page_table[0] = page
         page.store(addr, item, size, endness, self, page_addr=0, cooperate=True)
         return None
 
@@ -626,7 +663,7 @@ class PagedMemoryMixin[PageType: PageBase](
             raise SimMemoryError("Page is already mapped", pageno * self.page_size)
 
         page = self._initialize_default_page(pageno, permissions=permissions, **kwargs)
-        self._pages[pageno] = page
+        self._page_table[pageno] = page
         if init_zero:
             page.store(
                 0,
@@ -640,9 +677,9 @@ class PagedMemoryMixin[PageType: PageBase](
 
     def _unmap_page(self, pageno, **kwargs):  # pylint:disable=unused-argument
         try:
-            if self._pages[pageno] is not None:
-                self._pages[pageno].release_shared()
-                self._pages[pageno] = None
+            if self._page_table[pageno] is not None:
+                self._page_table[pageno].release_shared()
+                self._page_table[pageno] = None
         except KeyError:
             pass
 

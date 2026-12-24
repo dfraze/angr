@@ -22,6 +22,7 @@ pub mod icicle;
 pub mod ijr;
 pub mod memory_data;
 pub mod ordered_map;
+mod page_table;
 pub mod recovery_functions;
 pub mod segmentlist;
 pub mod shared_borrow;
@@ -184,5 +185,6 @@ fn rustylib(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<segmentlist::Segment>()?;
     m.add_class::<segmentlist::SegmentList>()?;
+    m.add_class::<page_table::SharedPageTable>()?;
     Ok(())
 }

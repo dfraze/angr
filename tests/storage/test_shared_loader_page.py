@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import gc
 import pickle
+import weakref
 from unittest.mock import MagicMock, patch
 
 import angr
 from angr.misc import PicklableLock
+from angr.rustylib import _SharedPageTable
 from angr.storage.memory_mixins.paged_memory.pages import UltraPage
 
 
@@ -105,3 +107,114 @@ def test_private_page_lock_round_trip_and_hooks():
     page.release_shared()
     assert page.acquire_unique() is page
     assert counts == [1, 2, 1]
+
+
+def _loaded_state(count=64):
+    project = angr.load_shellcode(b"A" * (96 * 0x1000), arch="X86", load_address=0x400000)
+    state = project.factory.blank_state()
+    for i in range(count):
+        assert state.memory.load(0x400000 + 0x1000 * i, 1).concrete_value == 65
+    return state
+
+
+def test_page_table_forks_preserve_ownership_and_unmaps():
+    parent = _loaded_state()
+    parent.memory.store(0x800000, b"B")
+    shared = parent.memory._pages[0x400]
+    private = parent.memory._pages[0x800]
+    child = parent.copy()
+    assert isinstance(child.memory._page_table, _SharedPageTable)
+    assert child.memory._get_page(0x400, False) is shared and shared.refcount is None
+    assert child.memory._get_page(0x800, False) is private and private.refcount == 2
+    child.memory.unmap_region(0x401000, 0x1000)
+    child.memory.unmap_region(0x800000, 0x1000)
+    assert private.refcount == 1
+    grandchild = child.copy()
+    assert grandchild.memory._page_table[0x401] is None
+    assert 0x401000 not in grandchild.memory and 0x800000 not in grandchild.memory
+    assert grandchild.memory.load(0x444000, 1).concrete_value == 65  # absent, still consult the loader
+    grandchild.memory.map_region(0x401000, 0x1000, 3, init_zero=True)
+    grandchild.memory.store(0x400000, b"C")
+    assert grandchild.memory.load(0x401000, 1).concrete_value == 0
+    assert grandchild.memory.load(0x400000, 1).concrete_value == 67
+    assert child.memory._get_page(0x400, False) is shared
+    assert child.memory._page_table[0x401] is None
+    assert parent.memory.load(0x401000, 1).concrete_value == 65
+    assert parent.memory.load(0x800000, 1).concrete_value == 66
+
+
+def test_page_table_growth_preserves_key_order_and_dictionary_aliases():
+    parent = _loaded_state()
+    original = parent.memory._pages
+    original[0x401] = None
+    child = parent.copy()
+    original.pop(0x400)
+    assert child.memory._get_page(0x400, False).refcount is None
+    child.memory.store(0x402000, b"X")
+    for number in range(0x44F, 0x43F, -1):
+        child.memory.load(number * 0x1000, 1)
+    # This fork can fold the newly loaded read-only pages into its backing.
+    grandchild = child.copy()
+    table = grandchild.memory._page_table
+    assert isinstance(table, _SharedPageTable)
+    assert table.private_values() == [None, child.memory._get_page(0x402, False)]
+    pages = grandchild.memory._pages
+    assert type(pages) is dict and pages is grandchild.memory._pages
+    assert list(pages) == [*range(0x400, 0x440), *range(0x44F, 0x43F, -1)]
+    assert pages[0x401] is None and pages[0x402].refcount == 2
+    del pages[0x401]
+    assert grandchild.memory.load(0x401000, 1).concrete_value == 65
+    grandchild.memory.store(0x402000, b"Y")
+    assert pages[0x402] is grandchild.memory._get_page(0x402, False)
+    assert child.memory._page_table[0x401] is None
+    assert child.memory.load(0x402000, 1).concrete_value == 88
+    assert child.memory._get_page(0x402, False).refcount == 1
+
+
+def test_page_table_serializes_as_a_plain_dictionary():
+    state = _loaded_state().copy()
+    state.memory.store(0x420000, b"X")
+    state.memory.unmap_region(0x410000, 0x1000)
+    snapshot = state.memory.__getstate__()
+    assert "_page_table" not in snapshot and type(snapshot["_pages"]) is dict
+    assert snapshot["_pages"][0x410] is None
+    restored = pickle.loads(pickle.dumps(state))
+    assert isinstance(state.memory._page_table, _SharedPageTable)
+    assert type(restored.memory._page_table) is dict
+    assert 0x410000 not in restored.memory
+    assert restored.memory.load(0x420000, 1).concrete_value == 88
+    assert restored.memory.load(0x400000, 1).concrete_value == 65
+    assert isinstance(restored.copy().memory._page_table, _SharedPageTable)
+
+
+def test_page_table_keeps_custom_pages_and_small_or_private_maps_on_dict_path():
+    class CustomPage(UltraPage):
+        def acquire_shared(self):
+            acquired.append(self)
+            super().acquire_shared()
+
+    acquired = []
+    state = _loaded_state(63)
+    assert type(state.memory.copy({})._page_table) is dict
+    custom = CustomPage.new_from_shared(bytes(0x1000), memory=state.memory)
+    state.memory._pages[0x800] = custom
+    clone = state.memory.copy({})
+    assert type(clone._page_table) is dict and acquired == [custom]
+    for i in range(63):
+        state.memory.store(0x400000 + i * 0x1000, b"B")
+    assert type(state.memory.copy({})._page_table) is dict
+    assert acquired == [custom, custom]
+
+
+def test_page_table_cycle_collection_preserves_live_siblings():
+    state = _loaded_state().copy()
+    memory = state.memory.copy({})
+    memory.set_state(state)
+    page = memory._get_page(0x400, True)
+    page.owner = memory
+    owner = weakref.ref(memory)
+    assert gc.is_tracked(memory._page_table)
+    del memory, page
+    gc.collect()
+    assert owner() is None
+    assert state.memory.load(0x400000, 1).concrete_value == 65
