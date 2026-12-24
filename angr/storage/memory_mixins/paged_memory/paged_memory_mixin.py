@@ -119,7 +119,7 @@ class PagedMemoryMixin[PageType: PageBase](
         # Keep the ownership hooks of subclasses and other page types.
         pages = o._page_table
         for page in pages.private_values() if type(pages) is _SharedPageTable else pages.values():
-            if page is not None and (type(page) is not UltraPage or page.refcount is not None):
+            if page is not None and (type(page) is not UltraPage or page._owners is not None):
                 page.acquire_shared()
 
         return o
@@ -130,7 +130,7 @@ class PagedMemoryMixin[PageType: PageBase](
         except AttributeError:  # partially initialized or unpickled
             return
         for page in pages.private_values() if type(pages) is _SharedPageTable else pages.values():
-            if page is not None and (type(page) is not UltraPage or page.refcount is not None):
+            if page is not None and (type(page) is not UltraPage or page._owners is not None):
                 page.release_shared()
 
     def _get_page(self, pageno: int, writing: bool, **kwargs) -> PageType:

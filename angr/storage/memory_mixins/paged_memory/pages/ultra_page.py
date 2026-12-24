@@ -60,7 +60,7 @@ class UltraPage(MemoryObjectMixin, PageBase):
         self._symbolic_data = data
 
     def __setstate__(self, state):
-        self.__dict__.update(state)
+        super().__setstate__(state)
         if "symbolic_data" in state:
             # A page serialized before the index became copy-on-write.
             self.symbolic_data = self.__dict__.pop("symbolic_data")

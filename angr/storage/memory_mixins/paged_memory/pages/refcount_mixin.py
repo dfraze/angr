@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from angr.misc import PicklableLock
+from angr.rustylib import _PageOwners
 from angr.storage.memory_mixins.memory_mixin import MemoryMixin
 
 
@@ -20,10 +21,63 @@ class RefcountMixin(MemoryMixin):
         self._init()
 
     def _init(self):
-        # None marks a permanently shared backing. Set it only before publishing a page.
-        # Copies have private storage and start counting references normally.
-        self.refcount: int | None = 1
-        self.lock = PicklableLock()
+        # A permanent loader page sets this to None before publication.
+        self._owners: _PageOwners | None = _PageOwners()
+
+    @property
+    def refcount(self) -> int | None:
+        owners = self._owners
+        return None if owners is None else owners.value
+
+    @refcount.setter
+    def refcount(self, value: int | None) -> None:
+        if value is None:
+            self._owners = None
+        elif self._owners is not None:
+            self._owners.value = value
+        else:
+            owners = _PageOwners(value)
+            if "lock" in self.__dict__:
+                owners.use_external_lock()
+            self._owners = owners
+
+    @property
+    def lock(self):
+        # Publish a single compatible lock before telling other threads to
+        # use it. Ordinary page copies never materialize a Python lock.
+        fields = self.__dict__
+        if "lock" not in fields:
+            fields.setdefault("lock", PicklableLock())
+        if self._owners is not None:
+            self._owners.use_external_lock()
+        return fields["lock"]
+
+    @lock.setter
+    def lock(self, lock):
+        self.__dict__["lock"] = lock
+        if self._owners is not None:
+            self._owners.use_external_lock()
+
+    @lock.deleter
+    def lock(self):
+        del self.__dict__["lock"]
+
+    def __getstate__(self):
+        # Keep the existing refcount/lock pickle format. A fresh lock for the
+        # serialized copy leaves the original on its native path.
+        state = super().__getstate__()
+        state.pop("_owners", None)
+        if "lock" not in state:
+            state["lock"] = PicklableLock()
+        state["refcount"] = self.refcount
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        value = self.__dict__.pop("refcount", 1)
+        self._owners = None if value is None else _PageOwners(value)
+        if self._owners is not None and "lock" in state:
+            self._owners.use_external_lock()
 
     def copy(self, memo):
         o = super().copy(memo)
@@ -36,31 +90,33 @@ class RefcountMixin(MemoryMixin):
         be the same object as before. If you use this you must immediately replace the shared reference you previously
         had with the new unique copy.
         """
-        if self.refcount is None:
-            return self.copy({})
-        with _page_lock(self.lock):
-            if self.refcount == 1:
+        owners = self._owners
+        if owners is not None:
+            unique = owners.try_unique()
+            if unique:
                 return self
-            self.refcount -= 1
-        return self.copy(
-            {}
-        )  # TODO: evaluate if it's worth making the lock a reentrant lock (RLock) so this can go in the else arm
+            if unique is None:
+                with _page_lock(self.lock):
+                    if owners.value == 1:
+                        return self
+                    owners.value -= 1
+        return self.copy({})
 
     def acquire_shared(self) -> None:
         """
         Call this function to indicate that this page has had a reference added to it and must be copied before it can
         be acquired uniquely again. Creating the object implicitly starts it with one shared reference.
         """
-        if self.refcount is None:
-            return
-        with _page_lock(self.lock):
-            self.refcount += 1
+        owners = self._owners
+        if owners is not None and not owners.try_share():
+            with _page_lock(self.lock):
+                owners.value += 1
 
     def release_shared(self) -> None:
         """
         Call this function to indicate that this page has had a shared reference to it released
         """
-        if self.refcount is None:
-            return
-        with _page_lock(self.lock):
-            self.refcount -= 1
+        owners = self._owners
+        if owners is not None and not owners.try_release():
+            with _page_lock(self.lock):
+                owners.value -= 1

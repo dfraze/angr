@@ -3,7 +3,11 @@ from __future__ import annotations
 import gc
 import pickle
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import angr
 from angr.misc import PicklableLock
@@ -218,3 +222,64 @@ def test_page_table_cycle_collection_preserves_live_siblings():
     gc.collect()
     assert owner() is None
     assert state.memory.load(0x400000, 1).concrete_value == 65
+
+
+def test_page_ownership_pickle_uses_original_fields_without_publishing_a_lock():
+    state = _loaded_state(1)
+    state.memory.store(0x800000, b"X")
+    for page in state.memory._pages.values():
+        assert "lock" not in vars(page)
+        snapshot = page.__getstate__()
+        assert snapshot["refcount"] == page.refcount
+        assert type(snapshot["lock"]) is PicklableLock
+        assert "_owners" not in snapshot
+        restored = pickle.loads(pickle.dumps(page))
+        assert restored.refcount == page.refcount
+        assert "lock" not in vars(page)
+        assert not restored.lock.locked()
+        with restored.lock, pytest.raises(TypeError, match="locked lock"):
+            pickle.dumps(restored)
+
+    original = state.memory._pages[0x800]
+    original.acquire_shared()
+    assert original.refcount == 2 and "lock" not in vars(original)
+    detached = original.acquire_unique()
+    assert original.refcount == detached.refcount == 1
+    assert original is not detached and "lock" not in vars(detached)
+
+
+def test_reading_page_lock_switches_all_owners_to_one_public_lock():
+    state = _loaded_state(0)
+    state.memory.store(0x800000, b"X")
+    page = state.memory._pages[0x800]
+    rendezvous = Barrier(8)
+
+    def get_lock(_):
+        page.acquire_shared()
+        rendezvous.wait(timeout=10)
+        lock = page.lock
+        page.release_shared()
+        return lock
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        locks = list(workers.map(get_lock, range(8)))
+    assert all(lock is page.lock for lock in locks)
+    assert page.refcount == 1
+
+    entered = Event()
+
+    class ObservedLock(PicklableLock):
+        def __enter__(self):
+            entered.set()
+            return super().__enter__()
+
+    page.lock = ObservedLock()
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with page.lock._lock:
+            future = workers.submit(page.acquire_shared)
+            assert entered.wait(timeout=10)
+            assert page.refcount == 1 and not future.done()
+        future.result(timeout=10)
+    assert page.refcount == 2
+    page.release_shared()
+    assert page.acquire_unique() is page

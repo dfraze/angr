@@ -35,7 +35,7 @@ impl SharedPageTable {
                 if !value.get_type().is(page_type) {
                     return Ok(None);
                 }
-                if value.getattr(intern!(py, "refcount"))?.is_none() {
+                if value.getattr(intern!(py, "_owners"))?.is_none() {
                     continue;
                 }
             }
