@@ -1,0 +1,993 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index fb304ef97b1b7070bd44fc5801884b0bfd3652f4..45401837fd59ca91393b1bf3c13ed620d28ff32e 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -29,7 +29,11 @@ jobs:
+       - name: Setup uv
+         uses: astral-sh/setup-uv@445689ea25e0de0a23313031f5fe577c74ae45a1 # v6
+       - name: Sync dependencies
++        env:
++          CMAKE_ARGS: -DPYVEX_BUILD_TESTS=ON
+         run: uv sync -p 3.12
++      - name: Test concurrent native lifts
++        run: ctest --test-dir scikit_build -C Release --output-on-failure --no-tests=error
+       - name: Run tests
+         run: uv run pytest tests
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 98e2bccdd9df48a394cd09cc1dab951059863f02..e878a86b3b50f98ea5c2df477c2b97520d78bae4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -24,9 +24,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+ # Include directories
+ include_directories(
+-    ${CMAKE_SOURCE_DIR}/pyvex/include
+     ${CMAKE_SOURCE_DIR}/pyvex_c
+     ${CMAKE_SOURCE_DIR}/vex/pub
++    ${CMAKE_SOURCE_DIR}/pyvex/include
+ )
+ 
+ # Source files for the pyvex C library
+@@ -107,6 +107,13 @@ set(VEX_SRC
+ 	vex/priv/objdump/s390-opc.c
+ )
+ 
++# Give each translating OS thread independent decoder state and an arena.
++# The single-threaded Emscripten build keeps the freestanding allocator.
++if (NOT EMSCRIPTEN)
++    add_compile_definitions(VEX_ENABLE_THREADS)
++    list(APPEND PYVEX_SRC pyvex_c/thread_storage.cpp)
++endif()
++
+ # Build the VEX static library
+ add_library(vex STATIC ${VEX_SRC})
+ target_compile_definitions(vex PRIVATE PYVEX)
+@@ -132,6 +139,19 @@ target_include_directories(pyvex PRIVATE pyvex_c)
+ 
+ target_link_libraries(pyvex PRIVATE vex)
+ 
++# Exercise native concurrent translation without Python or the GIL.
++option(PYVEX_BUILD_TESTS "Build native pyvex tests" OFF)
++if (PYVEX_BUILD_TESTS AND NOT EMSCRIPTEN)
++    enable_testing()
++    find_package(Threads REQUIRED)
++    add_executable(test_threaded_lift tests/test_threaded_lift.cpp)
++    target_link_libraries(test_threaded_lift PRIVATE pyvex Threads::Threads)
++    if (WIN32)
++        set_target_properties(test_threaded_lift PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:pyvex>)
++    endif()
++    add_test(NAME threaded_lift COMMAND test_threaded_lift)
++endif()
++
+ # Install the built library to the Python package
+ # It is installed twice to handle both editable and non-editable installs
+ if (NOT EMSCRIPTEN)
+diff --git a/README.md b/README.md
+index 2e38e5efe04d21be1758bd022a98b8dda5d6d001..6af74140ad3b41f8cced4d259638df606975a4ee 100644
+--- a/README.md
++++ b/README.md
+@@ -77,6 +77,34 @@ print(irsb.tyenv.types[0])
+ 
+ Keep in mind that this is a *syntactic* representation of a basic block. That is, it'll tell you what the block means, but you don't have any context to say, for example, what *actual* data is written by a store instruction.
+ 
++## Concurrent native lifts
++
++Native builds enable thread-local libVEX state. `vex_lift` initializes a thread on
++first use. Native callers that invoke other VEX routines first should call `vex_init()`
++on that thread. The single-threaded WebAssembly build retains serialized operation.
++
++Each thread has its own log, read-only regions, data reference windows and initial
++registers. Register them on the thread performing the lift. When reusing a worker,
++clear registrations before handing it another image. C callers must keep region
++buffers alive and immutable until deregistration. Python bindings pin those buffers
++until the thread clears its regions or exits.
++
++The raw C result and its IR views are borrowed until the next lift on that thread or
++until thread exit. Copy results before passing them to another thread. Same-thread
++recursive translation is unsupported. Python's high-level `pyvex.lift` guards the
++copy on the current thread. The binding releases the GIL during translation for
++immutable `bytes` inputs without loads from registered regions. Buffer views,
++mutable inputs and loads from registered regions keep the GIL.
++
++Native extensions can use the `pyvex._pyvex._vex_api_v1` capsule and the table in
++`pyvex_c/pyvex.h`. Check the version and sizes before calling it. Older libraries
++without this capsule require serialization. Code that previously accessed exported
++logging variables directly should use `get_log`, `clear_log` and `set_log_level`.
++
++Set `CMAKE_ARGS=-DPYVEX_BUILD_TESTS=ON` when building from a checkout to compile
++the native concurrency test. Run `ctest --test-dir scikit_build -C Release --output-on-failure`
++to compare simultaneous translations with serial results from the same shared library.
++
+ ## VEX Intermediate Representation
+ 
+ To deal with widely diverse architectures, it is useful to carry out analyses on an intermediate representation.
+diff --git a/pyvex/lifting/libvex.py b/pyvex/lifting/libvex.py
+index f8330a5f01d791338e5eb5ac33b5d580a7e1507f..eabbb8db2be8b5718eb458dd1848b42b6dcbd17c 100644
+--- a/pyvex/lifting/libvex.py
++++ b/pyvex/lifting/libvex.py
+@@ -10,7 +10,37 @@ from .lift_function import Lifter
+ 
+ log = logging.getLogger("pyvex.lifting.libvex")
+ 
+-_libvex_lock = threading.Lock()
++
++class _ThreadLiftGuard(threading.local):
++    """Keep each thread's borrowed IR alive until the caller finishes copying it."""
++
++    _active = False
++
++    def acquire(self, blocking=True):
++        if self._active:
++            if not blocking:
++                return False
++            raise RuntimeError("recursive libVEX translation on the same thread")
++        self._active = True
++        return True
++
++    def release(self):
++        if not self._active:
++            raise RuntimeError("release of an inactive lift guard")
++        self._active = False
++
++    def locked(self):
++        return self._active
++
++    def __enter__(self):
++        return self.acquire()
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        self.release()
++
++
++# angr also uses the acquire/release interface while it reads native results.
++_libvex_lock = _ThreadLiftGuard() if hasattr(pvc, "_vex_api_v1") else threading.Lock()
+ 
+ LIBVEX_SUPPORTED_ARCHES = {
+     "X86",
+@@ -56,9 +86,7 @@ class LibVEXLifter(Lifter):
+         if TYPE_CHECKING:
+             assert isinstance(self.irsb.arch, LibvexArch)
+         vex_archinfo = self.vex_archinfo if self.vex_archinfo is not None else self.irsb.arch.vex_archinfo
+-        try:
+-            _libvex_lock.acquire()
+-
++        with _libvex_lock:
+             pvc.set_log_level(log.getEffectiveLevel())
+             vex_arch = getattr(pvc, self.irsb.arch.vex_arch, None)
+             assert vex_arch is not None
+@@ -113,5 +141,3 @@ class LibVEXLifter(Lifter):
+             if self.irsb.size == 0:
+                 log.debug("raising lifting exception")
+                 raise LiftingException("libvex: could not decode any instructions @ 0x%x" % self.addr)
+-        finally:
+-            _libvex_lock.release()
+diff --git a/pyvex_c/analysis.c b/pyvex_c/analysis.c
+index cbfec7dee606c125b6f6fa12b9f22f1048b2c0af..9db0edd14766bb5ddac1f589427677154ff31a01 100644
+--- a/pyvex_c/analysis.c
++++ b/pyvex_c/analysis.c
+@@ -323,8 +323,8 @@ typedef struct {
+ 
+ #define MAX_WINDOW_COUNT 1024
+ // Sorted by address. No two windows overlap or touch.
+-static Window windows[MAX_WINDOW_COUNT];
+-static int window_count = 0;
++static VEX_THREAD_LOCAL Window windows[MAX_WINDOW_COUNT];
++static VEX_THREAD_LOCAL int window_count = 0;
+ 
+ Bool register_data_ref_window(ULong start, ULong end)
+ {
+@@ -383,7 +383,7 @@ static Bool in_data_ref_window(Addr addr)
+ // The number of data references that execute_irsb found in the current block, which includes the data references
+ // outside the data reference windows. MAX_DATA_REFS limits this number, so the windows do not change which data
+ // references of a block are past the limit.
+-static Int found_data_ref_count = 0;
++static VEX_THREAD_LOCAL Int found_data_ref_count = 0;
+ 
+ void record_data_reference(
+ 	VEXLiftResult *lift_r,
+@@ -468,9 +468,9 @@ typedef struct {
+ 	unsigned char* content;
+ } Region;
+ 
+-int next_unused_region_id = 0;
++static VEX_THREAD_LOCAL int next_unused_region_id = 0;
+ #define MAX_REGION_COUNT 1024
+-Region regions[MAX_REGION_COUNT] = {0};
++static VEX_THREAD_LOCAL Region regions[MAX_REGION_COUNT] = {0};
+ 
+ static int find_region(ULong start)
+ {
+@@ -618,8 +618,8 @@ typedef struct _InitialReg {
+ 	UInt size;
+ 	ULong value;
+ } InitialReg;
+-UInt initial_reg_count = 0;
+-InitialReg initial_regs[1024];
++static VEX_THREAD_LOCAL UInt initial_reg_count = 0;
++static VEX_THREAD_LOCAL InitialReg initial_regs[1024];
+ 
+ 
+ Bool register_initial_register_value(UInt offset, UInt size, ULong value)
+diff --git a/pyvex_c/logging.c b/pyvex_c/logging.c
+index c39cfbbefb333746e12bc2847833f4c26f4861ea..f3be87b2b5bb95555f42a47d0a7fd49cade4c4b0 100644
+--- a/pyvex_c/logging.c
++++ b/pyvex_c/logging.c
+@@ -4,9 +4,14 @@
+ #include <stdlib.h>
+ #include <stdarg.h>
+ 
++#include <libvex_basictypes.h>
+ #include "logging.h"
+ 
+-int log_level = 50;
++static VEX_THREAD_LOCAL int log_level = 50;
++
++void set_log_level(int level) {
++	log_level = level;
++}
+ 
+ void pyvex_debug(const char *fmt, ...)
+ {
+diff --git a/pyvex_c/logging.h b/pyvex_c/logging.h
+index e61620c7a3e5952c737147724db8a27ec660f21a..bf7628a5d6220cd895131d207316b235755a5cc8 100644
+--- a/pyvex_c/logging.h
++++ b/pyvex_c/logging.h
+@@ -3,7 +3,7 @@
+ #ifndef __COMMON_H
+ #define __COMMON_H
+ 
+-extern int log_level;
++void set_log_level(int level);
+ 
+ void pyvex_debug(const char *, ...);
+ void pyvex_info(const char *, ...);
+diff --git a/pyvex_c/pyvex.c b/pyvex_c/pyvex.c
+index 84152bfe2986f46476eab107605e9383bae94d03..372cde94c0052944f99d533d119ce87b9fd210ae 100644
+--- a/pyvex_c/pyvex.c
++++ b/pyvex_c/pyvex.c
+@@ -30,23 +30,29 @@ web site at: http://bitblaze.cs.berkeley.edu/
+ 
+ //======================================================================
+ //
+-// Globals
++// Per-thread translation state
+ //
+ //======================================================================
+ 
++#ifdef VEX_ENABLE_THREADS
++int pyvex_init_thread_storage(void);
++#endif
++
++static VEX_THREAD_LOCAL int initialized;
++
+ // Some info required for translation
+-VexArchInfo         vai_host;
+-VexGuestExtents     vge;
+-VexTranslateArgs    vta;
+-VexTranslateResult  vtr;
+-VexAbiInfo	        vbi;
+-VexControl          vc;
++static VEX_THREAD_LOCAL VexArchInfo         vai_host;
++static VEX_THREAD_LOCAL VexGuestExtents     vge;
++static VEX_THREAD_LOCAL VexTranslateArgs    vta;
++static VEX_THREAD_LOCAL VexTranslateResult  vtr;
++static VEX_THREAD_LOCAL VexAbiInfo	        vbi;
++static VEX_THREAD_LOCAL VexControl          vc;
+ 
+ // Log message buffer, from vex itself
+-char *msg_buffer = NULL;
+-size_t msg_capacity = 0, msg_current_size = 0;
++static VEX_THREAD_LOCAL char *msg_buffer = NULL;
++static VEX_THREAD_LOCAL size_t msg_capacity = 0, msg_current_size = 0;
+ 
+-jmp_buf jumpout;
++static VEX_THREAD_LOCAL jmp_buf jumpout;
+ 
+ //======================================================================
+ //
+@@ -93,10 +99,6 @@ const char *get_log(size_t *size) {
+ 	return msg_buffer;
+ }
+ 
+-void set_log_level(int level) {
+-	log_level = level;
+-}
+-
+ static Bool chase_into_ok(void *closureV, Addr addr64) {
+ 	return False;
+ }
+@@ -114,15 +116,17 @@ static void *dispatch(void) {
+ // Initializes VEX
+ // It must be called before using VEX for translation to Valgrind IR
+ //----------------------------------------------------------------------
+-int vex_init() {
+-	static int initialized = 0;
++int vex_init(void) {
+ 	pyvex_debug("Initializing VEX.\n");
+ 
+ 	if (initialized) {
+ 		pyvex_debug("VEX already initialized.\n");
+ 		return 1;
+ 	}
+-	initialized = 1;
++#ifdef VEX_ENABLE_THREADS
++	if (!pyvex_init_thread_storage())
++		return 0;
++#endif
+ 
+ 	// Initialize VEX
+ 	LibVEX_default_VexControl(&vc);
+@@ -230,7 +234,8 @@ int vex_init() {
+ 	// doesn't exist? vta.do_self_check       = False;
+ 	vta.traceflags          = 0;                // Debug verbosity
+ 	//vta.traceflags          = -1;                // Debug verbosity
+-    return 1;
++	initialized = 1;
++	return 1;
+ }
+ 
+ // Prepare the VexArchInfo struct
+@@ -325,11 +330,13 @@ static void vex_prepare_vbi(VexArch arch, VexAbiInfo *vbi) {
+ 			vbi->guest_stack_redzone_size = 288;
+ 			break;
+ 		default:
++			// A pool thread can serve different guest architectures.
++			vbi->guest_stack_redzone_size = 0;
+ 			break;
+ 	}
+ }
+ 
+-VEXLiftResult _lift_r;
++static VEX_THREAD_LOCAL VEXLiftResult _lift_r;
+ 
+ //----------------------------------------------------------------------
+ // Main entry point. Do a lift.
+@@ -350,6 +357,9 @@ VEXLiftResult *vex_lift(
+ 		int const_prop,
+ 		VexRegisterUpdates px_control,
+ 		unsigned int lookback) {
++	if (!initialized && !vex_init())
++		return NULL;
++
+ 	VexRegisterUpdates pxControl = px_control;
+ 
+ 	vex_prepare_vai(guest, &archinfo);
+diff --git a/pyvex_c/pyvex.def b/pyvex_c/pyvex.def
+index 66ac8062552a640e8163f1ce00d4a3cb31724d00..add4da012e3fd4848480e0387785de69c651cdfe 100644
+--- a/pyvex_c/pyvex.def
++++ b/pyvex_c/pyvex.def
+@@ -29,7 +29,6 @@ EXPORTS
+   IRExpr_VECRET
+   emptyIRSB
+   emptyIRTypeEnv
+-  log_level
+   mkIRCallee
+   mkIRExprVec_0
+   mkIRExprVec_1
+@@ -41,8 +40,6 @@ EXPORTS
+   mkIRExprVec_7
+   mkIRExprVec_8
+   mkIRRegArray
+-  msg_buffer
+-  msg_current_size
+   newIRTemp
+   typeOfIRExpr
+   typeOfIRLoadGOp
+@@ -53,6 +50,7 @@ EXPORTS
+   LibVEX_ShowAllocStats
+   vex_lift
+   vex_init
++  pyvex_thread_api_v1
+   register_readonly_region
+   deregister_all_readonly_regions
+   register_data_ref_window
+diff --git a/pyvex_c/pyvex.h b/pyvex_c/pyvex.h
+index 2a2a0273e2890580001ac8572c81be8db084e5ea..3f4456817d18aea7cb160ae4f40fb545c06adefc 100644
+--- a/pyvex_c/pyvex.h
++++ b/pyvex_c/pyvex.h
+@@ -6,20 +6,16 @@
+ #include <stddef.h>
+ #include <libvex.h>
+ 
+-// Some info required for translation
+-extern int log_level;
+-extern VexTranslateArgs    vta;
+-
+-extern char *msg_buffer;
+-extern size_t msg_current_size;
++// Logging, registered regions and initial register values belong to the
++// calling thread. get_log returns NULL when this thread's log is empty.
+ void clear_log(void);
+-// Accessors for the above. get_log returns NULL when the log is empty.
+ const char *get_log(size_t *size);
+ void set_log_level(int level);
+ 
+ //
+-// Initializes VEX. This function must be called before vex_lift
+-// can be used.
++// Initialise the current thread. vex_lift does this on first use.
++// The returned IR and VEXLiftResult are borrowed until the next lift on
++// this same thread or until the thread exits. Do not lift recursively.
+ //
+ int vex_init(void);
+ 
+@@ -95,12 +91,34 @@ VEXLiftResult *vex_lift(
+ 		unsigned int lookback_amount);
+ 
+ Bool register_readonly_region(ULong start, ULong size, unsigned char* content);
+-void deregister_all_readonly_regions();
++void deregister_all_readonly_regions(void);
+ // Register the data reference window [start, end). With windows registered, a lift only records a data reference
+ // of an unknown size if its address is inside a window.
+ Bool register_data_ref_window(ULong start, ULong end);
+-void deregister_all_data_ref_windows();
++void deregister_all_data_ref_windows(void);
+ Bool register_initial_register_value(UInt offset, UInt size, ULong value);
+-Bool reset_initial_register_values();
++Bool reset_initial_register_values(void);
++
++#ifdef VEX_ENABLE_THREADS
++// The versioned capsule shared with native consumers. Match both the name
++// and the sizes before using it. Its function pointers remain valid while
++// the extension is loaded. A change to any ABI here requires a new version.
++#define PYVEX_THREAD_API_NAME "pyvex._pyvex._vex_api_v1"
++#ifdef __cplusplus
++struct PyVexThreadApiV1 {
++    size_t size, arch_info_size, result_size, irsb_size;
++    decltype(&vex_init) init;
++    decltype(&vex_lift) lift;
++    decltype(&typeOfPrimop) type_of_primop;
++    decltype(&register_readonly_region) register_ro;
++    decltype(&deregister_all_readonly_regions) clear_ro;
++    decltype(&register_data_ref_window) register_window;
++    decltype(&deregister_all_data_ref_windows) clear_windows;
++    decltype(&register_initial_register_value) register_initial;
++    decltype(&reset_initial_register_values) reset_initial;
++};
++const PyVexThreadApiV1 *pyvex_thread_api_v1(void);
++#endif
++#endif
+ 
+ #endif
+diff --git a/pyvex_c/pyvex_python.cpp b/pyvex_c/pyvex_python.cpp
+index d3f085667a7fc5480765d1fb9d90530e5c123334..b25d91f63f9f46e229392ab44ccdfc833df54145 100644
+--- a/pyvex_c/pyvex_python.cpp
++++ b/pyvex_c/pyvex_python.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <memory>
++#include <stdexcept>
+ #include <type_traits>
+ #include <vector>
+ 
+@@ -165,37 +167,87 @@ VEXLiftResult *lift(int guest, nb::dict archinfo, nb::handle data, size_t bytes_
+         PyBuffer_Release(&buf);
+         throw nb::value_error("bytes_offset is past the end of data");
+     }
+-    VEXLiftResult *result =
+-        vex_lift((VexArch) guest, info, (unsigned char *) buf.buf + bytes_offset, insn_addr, max_insns, max_bytes,
+-                 opt_level, traceflags, allow_arch_optimizations, strict_block_end, collect_data_refs,
+-                 load_from_ro_regions, const_prop, (VexRegisterUpdates) px_control, (unsigned int) bytes_offset);
++    auto translate = [&]() {
++        return vex_lift((VexArch) guest, info, (unsigned char *) buf.buf + bytes_offset, insn_addr, max_insns,
++                        max_bytes, opt_level, traceflags, allow_arch_optimizations, strict_block_end, collect_data_refs,
++                        load_from_ro_regions, const_prop, (VexRegisterUpdates) px_control, (unsigned int) bytes_offset);
++    };
++    VEXLiftResult *result;
++#ifdef VEX_ENABLE_THREADS
++    // A buffer export pins the address, not its contents. Only let another
++    // Python thread run while our decoder reads exclusively immutable bytes.
++    if (PyBytes_CheckExact(data.ptr()) && !load_from_ro_regions) {
++        nb::gil_scoped_release release;
++        result = translate();
++    } else
++#endif
++    {
++        result = translate();
++    }
+     PyBuffer_Release(&buf);
+     return result;
+ }
+ 
+-// The C library keeps pointers into the regions, so their buffers are held.
+-std::vector<Py_buffer> ro_region_buffers;
++// The C library borrows these buffers for the calling thread. Anchor
++// ownership in the Python thread state, whose teardown can release buffers
++// under the GIL (a C++ thread_local destructor cannot call Python safely).
++struct ReadonlyBuffers {
++    std::vector<Py_buffer> buffers;
++    void clear() {
++        deregister_all_readonly_regions();
++        // Releasing a buffer can call Python and register new buffers.
++        std::vector<Py_buffer> old;
++        old.swap(buffers);
++        for (auto &buf : old)
++            PyBuffer_Release(&buf);
++    }
++    ~ReadonlyBuffers() { clear(); }
++};
++
++ReadonlyBuffers &thread_buffers() {
++    constexpr auto key = "pyvex._pyvex.readonly_buffers";
++    PyObject *dict = PyThreadState_GetDict();
++    if (!dict)
++        throw std::runtime_error("missing Python thread state");
++    if (PyObject *owner = PyDict_GetItemString(dict, key)) {
++        void *ptr = PyCapsule_GetPointer(owner, key);
++        if (!ptr)
++            throw nb::python_error();
++        return *static_cast<ReadonlyBuffers *>(ptr);
++    }
++    auto buffers = std::make_unique<ReadonlyBuffers>();
++    nb::capsule owner(buffers.get(), key, [](void *p) noexcept { delete static_cast<ReadonlyBuffers *>(p); });
++    auto *ptr = buffers.release();
++    if (PyDict_SetItemString(dict, key, owner.ptr()) != 0)
++        throw nb::python_error();
++    return *ptr;
++}
+ 
+ bool register_ro_region(unsigned long long start, unsigned long long size, nb::handle content) {
++    auto &buffers = thread_buffers().buffers;
+     Py_buffer buf;
+     if (PyObject_GetBuffer(content.ptr(), &buf, PyBUF_SIMPLE) != 0)
+         throw nb::python_error();
++    // Take ownership before handing the pointer to native code.
++    try {
++        buffers.push_back(buf);
++    } catch (...) {
++        PyBuffer_Release(&buf);
++        throw;
++    }
+     bool fits = size <= (unsigned long long) buf.len;
+     if (!fits || !register_readonly_region(start, size, (unsigned char *) buf.buf)) {
++        buffers.pop_back();
+         PyBuffer_Release(&buf);
+         if (!fits)
+             throw nb::value_error("size is larger than content");
+         return false;
+     }
+-    ro_region_buffers.push_back(buf);
+     return true;
+ }
+ 
+ void deregister_ro_regions() {
+-    deregister_all_readonly_regions();
+-    for (Py_buffer &buf : ro_region_buffers)
+-        PyBuffer_Release(&buf);
+-    ro_region_buffers.clear();
++    thread_buffers().clear();
+ }
+ 
+ using IntTuple = nb::typed<nb::tuple, int, nb::ellipsis>;
+@@ -224,7 +276,12 @@ void bind_functions(nb::module_ &m) {
+     }, nb::sig("def get_log() -> bytes | None"));
+     m.def("clear_log", &clear_log);
+     m.def("set_log_level", &set_log_level, nb::arg("level"));
+-    m.def("LibVEX_ShowAllocStats", &LibVEX_ShowAllocStats);
++    m.def("LibVEX_ShowAllocStats", [] {
++        // A new thread can request stats before its first translation.
++        if (!vex_init())
++            throw std::runtime_error("libvex failed to initialize");
++        LibVEX_ShowAllocStats();
++    });
+ 
+     // Both return (result type, argument types...), Ity_INVALID for unused arguments.
+     m.def("typeOfPrimop", [](int op) {
+@@ -262,6 +319,9 @@ void bind_tables(nb::module_ &m) {
+ NB_MODULE(_pyvex, m) {
+     if (!vex_init())
+         throw nb::import_error("libvex failed to initialize");
++#ifdef VEX_ENABLE_THREADS
++    m.attr("_vex_api_v1") = nb::capsule(pyvex_thread_api_v1(), PYVEX_THREAD_API_NAME);
++#endif
+     bind_tables(m);
+     bind_views(m);
+     bind_functions(m);
+diff --git a/pyvex_c/thread_storage.cpp b/pyvex_c/thread_storage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a69af2cde3956d594fa7ae7ca4f1450d3b14881
+--- /dev/null
++++ b/pyvex_c/thread_storage.cpp
+@@ -0,0 +1,41 @@
++// Keep VEX free of OS-specific thread destructors and allocator dependencies.
++#include <cstdlib>
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wpragmas" // the VEX headers name C-only warnings
++#endif
++extern "C" {
++#include "pyvex.h"
++}
++
++namespace {
++struct Arena {
++    void *storage = nullptr;
++    ~Arena() {
++        clear_log();
++        std::free(storage);
++    }
++};
++} // namespace
++
++extern "C" int pyvex_init_thread_storage() {
++    // The arena can be large on AVX-512 builds. Reserve it only when this
++    // thread actually lifts and let the OS back the pages as they are used.
++    thread_local Arena arena;
++    SizeT bytes = LibVEX_ThreadStorageSize();
++    if (!arena.storage)
++        arena.storage = std::calloc(1, bytes);
++    return LibVEX_SetThreadStorage(arena.storage, bytes);
++}
++
++// Publish this table from the C library itself so a mismatched, older
++// library cannot silently opt native callers into concurrent translation.
++extern "C" const PyVexThreadApiV1 *pyvex_thread_api_v1() {
++    static const PyVexThreadApiV1 api = {
++        sizeof(PyVexThreadApiV1), sizeof(VexArchInfo), sizeof(VEXLiftResult), sizeof(IRSB),
++        vex_init, vex_lift, typeOfPrimop,
++        register_readonly_region, deregister_all_readonly_regions,
++        register_data_ref_window, deregister_all_data_ref_windows,
++        register_initial_register_value, reset_initial_register_values,
++    };
++    return &api;
++}
+diff --git a/tests/test_threaded_lift.cpp b/tests/test_threaded_lift.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1239adbf74875e0492bc139a20a8c3427a0d534
+--- /dev/null
++++ b/tests/test_threaded_lift.cpp
+@@ -0,0 +1,226 @@
++// Build and run the test_threaded_lift target in a native CMake build.
++#include <array>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wpragmas"
++#endif
++extern "C" {
++#include "pyvex.h"
++#include <libvex_guest_amd64.h>
++}
++
++namespace {
++constexpr unsigned workers = 6;
++constexpr unsigned rounds = 10000;
++
++void check(bool ok) {
++    if (!ok) {
++        std::fprintf(stderr, "Inconsistent threaded VEX lift\n");
++        std::abort();
++    }
++}
++
++class Barrier {
++    std::mutex lock;
++    std::condition_variable changed;
++    unsigned waiting = 0, generation = 0;
++public:
++    void wait() {
++        std::unique_lock guard(lock);
++        unsigned current = generation;
++        if (++waiting == workers) {
++            waiting = 0;
++            ++generation;
++            changed.notify_all();
++        } else {
++            changed.wait(guard, [&] { return current != generation; });
++        }
++    }
++};
++
++using Digest = std::array<ULong, 8>;
++
++struct Fixture {
++    ULong value;
++    ULong reg;
++    unsigned char data[8];
++    // mov (%rip + 0xff9), %rax; add %rdi, %rax; call *%rax
++    // Supply readable padding for decoder lookahead.
++    unsigned char code[256] = {0x48, 0x8b, 0x05, 0xf9, 0x0f, 0, 0, 0x48, 0x01, 0xf8, 0xff, 0xd0};
++
++    explicit Fixture(unsigned id) : value(0x300000 + 32 * id), reg(0x100 * (id + 1)) {
++        // Every worker registers the same guest address with different bytes.
++        for (int i = 0; i < 8; ++i)
++            data[i] = static_cast<unsigned char>(value >> (8 * i));
++        check(register_readonly_region(0x401000, sizeof(data), data));
++        check(register_initial_register_value(offsetof(VexGuestAMD64State, guest_RDI), 8, reg));
++        check(register_data_ref_window(value, value + 16));
++    }
++
++    ~Fixture() {
++        deregister_all_readonly_regions();
++        deregister_all_data_ref_windows();
++        check(reset_initial_register_values());
++    }
++
++    VEXLiftResult *lift(int opt, VexEndness endness = VexEndnessLE) {
++        VexArchInfo info{};
++        info.endness = endness;
++        return vex_lift(VexArchAMD64, info, code, 0x400000, 99, 12, opt, 0, 1, 1, 1, 1, 1,
++                        VexRegUpdLdAllregsAtEachInsn, 0);
++    }
++
++    Digest read(VEXLiftResult *result) {
++        check(result && result->irsb && result->size == 12 && result->insts == 3);
++        ULong constants = 0;
++        bool found = false, found_reg = false;
++        for (int i = 0; i < result->const_val_count; ++i) {
++            ULong v = result->const_vals[i].value;
++            found |= v == value;
++            found_reg |= v == reg || v == value + reg;
++            constants = constants * 31 + v;
++        }
++        check(found && found_reg);
++        IRSB *ir = result->irsb;
++        return {ULong(ir->stmts_used), ULong(ir->stmts[0]->tag), ULong(ir->jumpkind),
++                result->inst_addrs[2], ULong(result->data_ref_count), ULong(result->exit_count),
++                ULong(result->const_val_count), constants};
++    }
++};
++
++// Switch guest architectures on the same native threads. Include a MIPS
++// delay slot, EVEX state and both byte orders. Input bytes are never run.
++struct Block {
++    VexArch arch;
++    VexEndness endness;
++    unsigned size;
++    unsigned char code[256];
++};
++
++Block blocks[] = {
++    {VexArchX86, VexEndnessLE, 4, {0x83, 0xc0, 0x03, 0xc3}},
++    {VexArchARM, VexEndnessLE, 4, {0x1e, 0xff, 0x2f, 0xe1}},
++    {VexArchARM64, VexEndnessLE, 4, {0xc0, 0x03, 0x5f, 0xd6}},
++    {VexArchMIPS32, VexEndnessBE, 8, {0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0}},
++    {VexArchPPC32, VexEndnessBE, 4, {0x4e, 0x80, 0x00, 0x20}},
++    {VexArchRISCV64, VexEndnessLE, 4, {0x67, 0x80, 0, 0}},
++    {VexArchS390X, VexEndnessBE, 2, {0x07, 0xfe}},
++#ifdef AVX_512
++    {VexArchAMD64, VexEndnessLE, 7, {0x62, 0xf1, 0x7d, 0x48, 0xef, 0xc0, 0xc3}},
++#endif
++};
++
++Digest translate(Block &block, ULong addr) {
++    VexArchInfo info{};
++    info.endness = block.endness;
++    auto *r = vex_lift(block.arch, info, block.code, addr, 99, block.size, 1, 0, 1, 1, 1, 0, 1,
++                       VexRegUpdLdAllregsAtEachInsn, 0);
++    if (!r || !r->irsb || r->size != int(block.size) || r->insts < 1) {
++        std::fprintf(stderr, "Unexpected translation for guest %d at %#llx\n", int(block.arch),
++                     (unsigned long long) addr);
++        std::abort();
++    }
++    IRSB *ir = r->irsb;
++    return {ULong(ir->stmts_used), ULong(ir->tyenv->types_used), ULong(ir->jumpkind), ULong(ir->next->tag),
++            r->inst_addrs[0], r->inst_addrs[r->insts - 1], ULong(r->insts), ULong(r->exit_count)};
++}
++
++std::array<std::array<Digest, std::size(blocks)>, workers> references;
++std::array<Digest, workers> expected;
++Barrier barrier;
++
++// Keep synchronization and failure injection separate from the timing runs.
++std::array<VEXLiftResult *, workers> results;
++std::array<IRSB *, workers> arenas;
++
++void hold_result(unsigned id) {
++    Fixture fixture(id);
++    barrier.wait();
++    VEXLiftResult *r = fixture.lift(1);
++    check(r && r->irsb);
++    results[id] = r;
++    arenas[id] = r->irsb;
++    barrier.wait();
++    for (unsigned other = 0; other < workers; ++other) {
++        if (other != id) {
++            check(results[id] != results[other]);
++            check(arenas[id] != arenas[other]);
++        }
++    }
++    for (unsigned turn = 0; turn < workers; ++turn) {
++        barrier.wait();
++        if (id == turn) {
++            // Wrong endianness takes VEX's assertion/longjmp path. No
++            // other worker should see this thread's log or lose its IR.
++            check(!fixture.lift(1, VexEndnessBE));
++        }
++        barrier.wait();
++        size_t len = 0;
++        const char *log = get_log(&len);
++        if (id == turn) {
++            check(log && len > 0);
++            r = fixture.lift(1);
++        } else {
++            check(!log && len == 0);
++        }
++        check(fixture.read(r) == expected[id]);
++    }
++    barrier.wait();
++}
++
++void run(unsigned id) {
++    Fixture fixture(id);
++    for (unsigned i = 0; i < rounds; ++i)
++        check(fixture.read(fixture.lift(1)) == expected[id]);
++}
++
++void mixed(unsigned id) {
++    for (unsigned i = 0; i < rounds; ++i) {
++        auto index = (id + i) % std::size(blocks);
++        check(translate(blocks[index], 0x400000 + id * 0x1000) == references[id][index]);
++    }
++}
++
++void parallel(void (*run_case)(unsigned)) {
++    std::vector<std::thread> threads;
++    for (unsigned i = 0; i < workers; ++i)
++        threads.emplace_back(run_case, i);
++    for (auto &thread : threads)
++        thread.join();
++}
++
++void measure(const char *label, void (*run_case)(unsigned)) {
++    using clock = std::chrono::steady_clock;
++    using seconds = std::chrono::duration<double>;
++    auto start = clock::now();
++    for (unsigned i = 0; i < workers; ++i)
++        run_case(i);
++    auto mid = clock::now();
++    parallel(run_case);
++    auto end = clock::now();
++    std::printf("%s: %u lifts per run: serial %.6fs, %u workers %.6fs\n",
++                label, workers * rounds, seconds(mid - start).count(), workers, seconds(end - mid).count());
++}
++} // namespace
++
++int main() {
++    for (unsigned i = 0; i < workers; ++i)
++        for (unsigned b = 0; b < std::size(blocks); ++b)
++            references[i][b] = translate(blocks[b], 0x400000 + i * 0x1000);
++    for (unsigned i = 0; i < workers; ++i) {
++        Fixture fixture(i);
++        expected[i] = fixture.read(fixture.lift(1));
++        check(i == 0 || expected[i] != expected[i - 1]);
++    }
++    parallel(hold_result);
++    measure("AMD64", run);
++    measure("Mixed guests", mixed);
++}
+diff --git a/tests/test_threaded_lift.py b/tests/test_threaded_lift.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fbf36b13547a670d3b029a1ff3804e38702cf88
+--- /dev/null
++++ b/tests/test_threaded_lift.py
+@@ -0,0 +1,120 @@
++"""Thread-local registrations, Python buffer pinning and thread teardown."""
++
++import struct
++import threading
++from concurrent.futures import ThreadPoolExecutor
++
++import pytest
++
++import pyvex
++from pyvex.native import pvc
++
++pytestmark = pytest.mark.skipif(not hasattr(pvc, "_vex_api_v1"), reason="requires a threaded VEX build")
++
++
++def test_region_pins_are_thread_local():
++    # Two lifters register different bytes at the very same address. Clearing
++    # one table cannot unpin the other, even if the threads run serially.
++    barrier = threading.Barrier(2, timeout=20)
++    regions = [bytearray(struct.pack("<Q", value)) for value in (0x140F00020, 0x140A00010)]
++
++    def lift(index):
++        data = regions[index]
++        assert pvc.register_readonly_region(0x140001100, len(data), data)
++        barrier.wait()
++        if index == 0:
++            pvc.deregister_all_readonly_regions()
++        barrier.wait()
++        if index == 0:
++            data.append(0)
++            return
++        with pytest.raises(BufferError):
++            data.append(0)
++        block = pyvex.lift(
++            bytes.fromhex("ff15fa000000"),
++            0x140001000,
++            pyvex.ARCH_AMD64,
++            const_prop=True,
++            collect_data_refs=True,
++            load_from_ro_regions=True,
++        )
++        assert isinstance(block.next, pyvex.expr.RdTmp)
++        assert {cv.tmp: cv.value for cv in block.const_vals or []}[block.next.tmp] == 0x140A00010
++        # Leave the registration live until this Python thread exits.
++
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        list(pool.map(lift, range(2)))
++    regions[1].append(0)
++
++
++def test_data_ref_windows_are_thread_local():
++    barrier = threading.Barrier(2, timeout=20)
++
++    def lift(index):
++        start = 0x400714 + index
++        assert pvc.register_data_ref_window(start, start + 1)
++        try:
++            barrier.wait()
++            block = pyvex.lift(
++                bytes.fromhex("48c7c7140740008b05f40f2000c3"),
++                0x400000,
++                pyvex.ARCH_AMD64,
++                opt_level=1,
++                cross_insn_opt=False,
++                collect_data_refs=True,
++            )
++            return {ref.data_addr for ref in block.data_refs or []}
++        finally:
++            pvc.deregister_all_data_ref_windows()
++
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        first, second = pool.map(lift, range(2))
++    assert 0x400714 in first and 0x400714 not in second
++    assert 0x601001 in first & second
++
++
++def test_diagnostics_before_first_lift():
++    def stats():
++        pvc.LibVEX_ShowAllocStats()
++        return pvc.get_log()
++
++    pvc.clear_log()
++    with ThreadPoolExecutor(max_workers=1) as pool:
++        assert b"vex storage" in pool.submit(stats).result()
++    assert pvc.get_log() is None
++
++
++def test_concurrent_python_result_copies(monkeypatch):
++    # Deliberately pause each caller with live native views. A process-wide
++    # lock would strand the first caller at the barrier. Shared result storage
++    # would replace at least one of the two blocks before it can be copied.
++    barrier = threading.Barrier(2, timeout=10)
++    original = pyvex.IRSB._from_c
++
++    def copy(self, result, skip_stmts=False):
++        barrier.wait()
++        original(self, result, skip_stmts=skip_stmts)
++        barrier.wait()
++
++    monkeypatch.setattr(pyvex.IRSB, "_from_c", copy)
++
++    def lift(index):
++        addr = 0x400000 + index * 0x1000
++        for iteration in range(32):
++            displacement = 1 + index + iteration
++            block = pyvex.lift(bytes([0xEB, displacement]), addr, pyvex.ARCH_AMD64)
++            assert tuple(block.instruction_addresses) == (addr,)
++            assert block.constant_jump_targets == {addr + 2 + displacement}
++
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        list(pool.map(lift, range(2)))
++
++
++def test_recursive_lift_does_not_invalidate_result():
++    from pyvex.lifting.libvex import _libvex_lock
++
++    with _libvex_lock:
++        with pytest.raises(RuntimeError, match="recursive libVEX"):
++            pyvex.lift(b"\xc3", 0x400000, pyvex.ARCH_AMD64)
++        assert _libvex_lock.locked()
++    assert pyvex.lift(b"\xc3", 0x400000, pyvex.ARCH_AMD64).size == 1
