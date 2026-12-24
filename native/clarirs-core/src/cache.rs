@@ -1,5 +1,6 @@
 use ahash::HashMap;
 use std::{
+    collections::hash_map::Entry,
     hash::Hash,
     sync::{Arc, RwLock, Weak},
 };
@@ -100,23 +101,14 @@ impl<'c> AstCache<'c> {
     /// - Another thread can re-intern the same hash between our strong count
     ///   reaching zero and this call taking the lock.
     ///
-    /// The hot path (entry still live, e.g. the throwaway-duplicate drop) is
-    /// served with only the read lock; the write lock is taken just when the
-    /// entry actually looks dead, and the check is repeated under it.
+    /// Most drops remove the last reference. Probe once under the shard's
+    /// write lock, checking liveness before removing the entry in place.
     pub(crate) fn remove_if_expired(&self, key: u64) {
-        let shard = self.shard(key);
+        let mut inner = self.shard(key).write().unwrap();
+        if let Entry::Occupied(entry) = inner.entry(key)
+            && entry.get().strong_count() == 0
         {
-            let inner = shard.read().unwrap();
-            match inner.get(&key) {
-                Some(weak) if weak.strong_count() == 0 => {}
-                _ => return,
-            }
-        }
-        let mut inner = shard.write().unwrap();
-        if let Some(weak) = inner.get(&key)
-            && weak.strong_count() == 0
-        {
-            inner.remove(&key);
+            entry.remove();
         }
     }
 
@@ -159,10 +151,17 @@ impl<'c> Cache<u64, AstRef<'c>> for AstCache<'c> {
         // lock is released: its `Drop` takes the lock.
         let built = value_cv()?;
         let mut inner = self.shard(key).write().unwrap();
-        if let Some(live) = inner.get(&key).and_then(Weak::upgrade) {
-            return Ok(live);
+        match inner.entry(key) {
+            Entry::Occupied(mut entry) => {
+                if let Some(live) = entry.get().upgrade() {
+                    return Ok(live);
+                }
+                entry.insert(Arc::downgrade(&built));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::downgrade(&built));
+            }
         }
-        inner.insert(key, Arc::downgrade(&built));
         Ok(built)
     }
 }
