@@ -71,8 +71,23 @@ impl BV {
         fold: impl FnOnce(BitVec, BitVec) -> Result<BitVec, BitVecError>,
         build: impl FnOnce(&AstRef<'static>, &AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        let lhs = &self.inner;
-        let rhs = other.unpack_like(lhs)?;
+        Self::binary_terms(
+            py,
+            &self.inner,
+            &other.unpack_like(&self.inner)?,
+            fold,
+            build,
+        )
+    }
+
+    #[inline]
+    fn binary_terms<'py>(
+        py: Python<'py>,
+        lhs: &AstRef<'static>,
+        rhs: &AstRef<'static>,
+        fold: impl FnOnce(BitVec, BitVec) -> Result<BitVec, BitVecError>,
+        build: impl FnOnce(&AstRef<'static>, &AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
         let result = if let (AstOp::BVV(x), AstOp::BVV(y)) = (lhs.op(), rhs.op())
             && x.len() > 0
             && lhs.annotations().is_empty()
@@ -80,7 +95,25 @@ impl BV {
         {
             GLOBAL_CONTEXT.bvv(fold(x.clone(), y.clone())?)?
         } else {
-            build(lhs, &rhs)?.simplify_ext(true, true)?
+            build(lhs, rhs)?.simplify_ext(true, true)?
+        };
+        BV::new(py, &result)
+    }
+
+    #[inline]
+    fn unary_op<'py>(
+        &self,
+        py: Python<'py>,
+        fold: impl FnOnce(BitVec) -> Result<BitVec, BitVecError>,
+        build: impl FnOnce(&AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
+        let result = if let AstOp::BVV(x) = self.inner.op()
+            && x.len() > 0
+            && self.inner.annotations().is_empty()
+        {
+            GLOBAL_CONTEXT.bvv(fold(x.clone())?)?
+        } else {
+            build(&self.inner)?.simplify_ext(true, true)?
         };
         BV::new(py, &result)
     }
@@ -570,11 +603,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .shl(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
+            other,
+            |x, y| x << y.to_shift_amount(),
+            |a, b| GLOBAL_CONTEXT.shl(a, b),
         )
     }
 
@@ -583,11 +616,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .shl(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
+            other,
+            |y, x| x << y.to_shift_amount(),
+            |a, b| GLOBAL_CONTEXT.shl(b, a),
         )
     }
 
@@ -596,11 +629,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .ashr(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
+            other,
+            |x, y| x.arithmetic_shr(y.to_shift_amount()),
+            |a, b| GLOBAL_CONTEXT.ashr(a, b),
         )
     }
 
@@ -609,11 +642,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .ashr(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
+            other,
+            |y, x| x.arithmetic_shr(y.to_shift_amount()),
+            |a, b| GLOBAL_CONTEXT.ashr(b, a),
         )
     }
 
@@ -622,26 +655,20 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .lshr(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
+            other,
+            |x, y| x >> y.to_shift_amount(),
+            |a, b| GLOBAL_CONTEXT.lshr(a, b),
         )
     }
 
     pub fn __neg__<'py>(&self, py: Python<'py>) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT.neg(&self.inner)?.simplify_ext(true, true)?,
-        )
+        self.unary_op(py, |x| -x, |a| GLOBAL_CONTEXT.neg(a))
     }
 
     pub fn __invert__<'py>(&self, py: Python<'py>) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT.not(&self.inner)?.simplify_ext(true, true)?,
-        )
+        self.unary_op(py, |x| !x, |a| GLOBAL_CONTEXT.not(a))
     }
 
     pub fn __pos__(self_: Bound<BV>) -> Result<Bound<BV>, ClaripyError> {
@@ -1205,9 +1232,27 @@ binop!(UDiv, udiv, BV);
 binop!(SDiv, sdiv, BV);
 binop!(UMod, urem, BV);
 binop!(SMod, srem, BV);
-binop!(ShL, shl, BV);
-binop!(LShR, lshr, BV);
-binop!(AShR, ashr, BV);
+// As for the operators, but resolve both arguments together so the
+// module functions retain their integer coercions and width errors.
+macro_rules! shift_op {
+    ($name:ident, $method:ident, $fold:expr) => {
+        #[pyfunction]
+        pub fn $name<'py>(
+            py: Python<'py>,
+            lhs: CoerceBV,
+            rhs: CoerceBV,
+        ) -> Result<Bound<'py, BV>, ClaripyError> {
+            let (value, amount) = CoerceBV::unpack_pair(&lhs, &rhs)?;
+            BV::binary_terms(py, &value, &amount, $fold, |a, b| {
+                GLOBAL_CONTEXT.$method(a, b)
+            })
+        }
+    };
+}
+
+shift_op!(ShL, shl, |x, y| x << y.to_shift_amount());
+shift_op!(LShR, lshr, |x, y| x >> y.to_shift_amount());
+shift_op!(AShR, ashr, |x, y| x.arithmetic_shr(y.to_shift_amount()));
 binop!(RotateLeft, rotate_left, BV);
 binop!(RotateRight, rotate_right, BV);
 

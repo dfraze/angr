@@ -62,6 +62,45 @@ class TestBVOperations(unittest.TestCase):
                         assert fn(left, b).concrete_value == fn(a, b) & mask
                         assert fn(a, right).concrete_value == fn(a, b) & mask
 
+    def test_literal_shifts_and_unary_ops(self):
+        for bits in (1, 7, 8, 16, 32, 63, 64, 65, 127, 128, 193):
+            mask = (1 << bits) - 1
+            for number in (0, 1, mask // 3, 1 << (bits - 1), mask):
+                word = claripy.BVV(number, bits)
+                signed = number if number <= mask // 2 else number - (1 << bits)
+                self.assertEqual(-number & mask, (-word).concrete_value)
+                self.assertEqual(~number & mask, (~word).concrete_value)
+                for count in (0, 1, bits - 1, bits, bits + 1, 63, 64, 65, mask):
+                    shift = claripy.BVV(count, bits)
+                    n = min(count & mask, bits)
+                    left = claripy.BVV((number << n) & mask, bits)
+                    logical = claripy.BVV(number >> n, bits)
+                    arithmetic = claripy.BVV((signed >> n) & mask, bits)
+                    for result in (word << shift, number << shift, word << count, claripy.ShL(word, shift)):
+                        self.assertTrue(result.identical(left))
+                    for result in (word >> shift, number >> shift, word >> count, claripy.AShR(word, shift)):
+                        self.assertTrue(result.identical(arithmetic))
+                    for result in (word.LShR(shift), claripy.LShR(word, shift), claripy.LShR(word, count)):
+                        self.assertTrue(result.identical(logical))
+
+    def test_shifts_keep_annotated_inputs(self):
+        from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
+
+        # A non-relocatable marker must remain on the original operand.
+        marker = SimplificationAvoidanceAnnotation()
+        left = claripy.BVV(0x9A, 8).annotate(marker)
+        right = claripy.BVV(2, 8).annotate(marker)
+        for result in (left << 2, left >> 2, claripy.LShR(left, 2), ~left, -left):
+            self.assertIs(result.args[0], left)
+        self.assertIs((claripy.BVV(8, 8) << right).args[1], right)
+
+        # Relocatable markers move to the folded value.
+        movable = UninitializedAnnotation()
+        left = claripy.BVV(0x9A, 8).annotate(movable)
+        for result in (left << 2, left >> 2, claripy.LShR(left, 2), ~left, -left):
+            self.assertEqual(result.op, "BVV")
+            self.assertIn(movable, result.annotations)
+
     def setUp(self):
         """Set up common test values and solvers."""
         # Create some common BVs for testing
