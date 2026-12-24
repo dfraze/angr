@@ -12,10 +12,10 @@ import pyvex
 from archinfo.arch_soot import SootAddressDescriptor
 from pyvex.enums import VEXObject
 
+from angr import rustylib
 from angr.codenode import BlockNode, HookNode, SyscallNode
 from angr.engines.successors import SimSuccessors
 from angr.protos import cfg_pb2
-from angr.rustylib import _IRCloner
 from angr.rustylib.cfg_graph import BYTES_LOADER, BYTES_MANUAL, BYTES_NONE, CfgGraph
 from angr.serializable import Serializable
 from angr.utils.ins_addr_list import InsAddrList
@@ -164,7 +164,7 @@ def _clone_ir(obj, memo: dict):
 
 
 @cache
-def _ir_cloner() -> _IRCloner:
+def _ir_cloner() -> rustylib._IRCloner:
     """Register only ordinary pyvex slots. Keep custom attribute and copy hooks in Python."""
     layouts: dict[type, tuple[str, ...]] = {}
     for module in (pyvex, pyvex.const, pyvex.stmt, pyvex.expr):
@@ -180,7 +180,7 @@ def _ir_cloner() -> _IRCloner:
                 and all(isinstance(getattr(cls, field, None), MemberDescriptorType) for field in fields)
             ):
                 layouts[cls] = fields
-    return _IRCloner(list(layouts.items()))
+    return rustylib._IRCloner(list(layouts.items()))
 
 
 def clone_irsb(irsb):
