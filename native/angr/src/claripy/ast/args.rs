@@ -64,7 +64,7 @@ impl ExtractPyArgs for AstRef<'static> {
                 size.into_bound_py_any(py)?,
             ],
             AstOp::BVV(bit_vec) => vec![
-                bit_vec.to_biguint().into_bound_py_any(py)?,
+                super::bv::bitvec_to_int(py, bit_vec)?,
                 bit_vec.len().into_bound_py_any(py)?,
             ],
             AstOp::FPS(name, fsort) => vec![

@@ -6,6 +6,40 @@ from angr import claripy
 
 
 class TestBatchEval(unittest.TestCase):
+    def test_scalar_and_ast_values(self):
+        solver = claripy.Solver()
+        values = (
+            (claripy.BoolV(True), True),
+            (claripy.FPV(2.5, claripy.FSORT_DOUBLE), 2.5),
+            (claripy.StringV("value"), "value"),
+            (claripy.BVV(-1, 64), (1 << 64) - 1),
+            (claripy.BVV(-1, 65), (1 << 65) - 1),
+            (claripy.BVV((1 << 256) | 3, 257), (1 << 256) | 3),
+        )
+        for expr, expected in values:
+            with self.subTest(op=expr.op, value=expected):
+                (value,) = solver.eval(expr, 1)
+                self.assertIs(type(value), type(expected))
+                self.assertEqual(value, expected)
+                (result,) = solver.eval_to_ast(expr, 1)
+                self.assertTrue(result.identical(expr))
+                self.assertEqual(result.concrete_value, expected)
+                if expr.op == "BVV":
+                    self.assertEqual(result.args, (expected, len(expr)))
+        self.assertEqual(solver.batch_eval([expr for expr, _ in values], 1), [tuple(v for _, v in values)])
+
+    def test_scalar_extra_constraints(self):
+        x = claripy.BVS("scalar", 128)
+        solver = claripy.Solver()
+        target = (1 << 121) + 5
+        self.assertIsNone(x.concrete_value)
+        self.assertEqual(solver.eval(x, 2, extra_constraints=[x == target]), [target])
+        solver.add(x == target)
+        self.assertEqual(solver.eval_unique(x), [target])
+        self.assertEqual(solver.eval_for_cardinality(x, 3), [target])
+        self.assertEqual(solver.eval(x, 2, extra_constraints=[x != target]), [])
+        self.assertEqual(solver.eval(x, 1), [target])
+
     def test_batch_eval_joint_model(self):
         # Each tuple must be drawn from a single model: x + y == 10 has to hold
         # for every returned (x, y) pair, which evaluating the expressions

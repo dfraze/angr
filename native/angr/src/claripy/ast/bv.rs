@@ -33,7 +33,32 @@ ast_wrapper!(BV, PY_BV_CACHE, |base, inner| {
         .add_subclass(BV { inner })
 });
 
+/// Expose unsigned machine words without allocating an intermediate BigUint.
+pub(crate) fn bitvec_to_int<'py>(py: Python<'py>, value: &BitVec) -> PyResult<Bound<'py, PyAny>> {
+    match value.to_u64() {
+        Some(n) => n.into_bound_py_any(py),
+        None => value.to_biguint().into_bound_py_any(py),
+    }
+}
+
 impl BV {
+    fn map_concrete<T>(
+        &self,
+        convert: impl FnOnce(&BitVec) -> T,
+    ) -> Result<Option<T>, ClaripyError> {
+        if let AstOp::BVV(value) = self.inner.op() {
+            return Ok(Some(convert(value)));
+        }
+        Ok(match self.inner.simplify_ext(false, false)?.op() {
+            AstOp::BVV(value) => Some(convert(value)),
+            _ => None,
+        })
+    }
+
+    pub fn concrete_value(&self) -> Result<Option<BigUint>, ClaripyError> {
+        self.map_concrete(|bv| bv.to_biguint())
+    }
+
     /// Python operators immediately simplify their result. For two plain
     /// literals, use the same fixed-width operations as the simplifier without
     /// interning a temporary operator node. Keep coercion and annotations on
@@ -213,12 +238,9 @@ impl BV {
         self.size()
     }
 
-    #[getter]
-    pub fn concrete_value(&self) -> Result<Option<BigUint>, ClaripyError> {
-        Ok(match self.inner.simplify_ext(false, false)?.op() {
-            AstOp::BVV(bv) => Some(bv.to_biguint()),
-            _ => None,
-        })
+    #[getter(concrete_value)]
+    fn py_concrete_value<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.map_concrete(|bv| bitvec_to_int(py, bv))?.transpose()
     }
 
     pub fn __getitem__<'py>(

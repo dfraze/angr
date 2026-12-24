@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::claripy::ast::{and, or};
+use crate::claripy::ast::{and, bv::bitvec_to_int, or};
 use crate::claripy::{dynsolver::DynSolver, prelude::*};
 use clarirs_core::solver::HybridSolver;
 use clarirs_core::solver_mixins::{
@@ -163,27 +163,22 @@ impl PySolver {
 }
 
 impl PySolver {
-    fn eval_ast_impl<'py>(
+    fn eval_raw<'py>(
         &mut self,
-        py: Python<'py>,
         expr: Bound<'py, Base>,
         n: u32,
         cardinality_only: bool,
         extra_constraints: Option<Vec<Bool>>,
         exact: Option<Bound<'py, PyAny>>,
-    ) -> Result<Vec<Bound<'py, Base>>, ClaripyError> {
+    ) -> Result<Vec<AstRef<'static>>, ClaripyError> {
         let exact = Self::extract_exact(exact);
         let ast = expr.get().ast();
         self.with_extra_constraints(extra_constraints, exact, |solver| {
-            let solutions = match (cardinality_only, n) {
+            Ok(match (cardinality_only, n) {
                 (true, 2) => solver.eval_unique(&ast)?,
                 (true, _) => solver.eval_for_cardinality(&ast, n)?,
                 (false, _) => solver.eval_n(&ast, n)?,
-            };
-            solutions
-                .into_iter()
-                .map(|sol| Base::from_ast(py, sol))
-                .collect()
+            })
         })
     }
 
@@ -196,42 +191,19 @@ impl PySolver {
         extra_constraints: Option<Vec<Bool>>,
         exact: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        match self.eval_ast_impl(py, expr, n, cardinality_only, extra_constraints, exact) {
+        match self.eval_raw(expr, n, cardinality_only, extra_constraints, exact) {
+            // The Python API returns scalars. Convert each constant directly,
+            // preserving the existing filtering of non-constant results.
             Ok(results) => results
-                .into_iter()
-                .filter_map(|r| {
-                    if let Ok(bv_value) = r.cast::<BV>() {
-                        if let AstOp::BVV(bv) = bv_value.get().inner.op() {
-                            Some(bv.to_biguint().into_bound_py_any(py))
-                        } else {
-                            None
-                        }
-                    } else if let Ok(bool_value) = r.cast::<Bool>() {
-                        if let AstOp::BoolV(b) = bool_value.get().inner.op() {
-                            Some(b.into_bound_py_any(py))
-                        } else {
-                            None
-                        }
-                    } else if let Ok(fp_value) = r.cast::<FP>() {
-                        if let AstOp::FPV(fp) = fp_value.get().inner.op() {
-                            fp.to_f64().map(|f| f.into_bound_py_any(py))
-                        } else {
-                            None
-                        }
-                    } else if let Ok(string_value) = r.cast::<PyAstString>() {
-                        if let AstOp::StringV(s) = string_value.get().inner.op() {
-                            Some(s.into_bound_py_any(py))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(Err(ClaripyError::UnsupportedOperation(
-                            "eval: Unsupported type".to_string(),
-                        )
-                        .into()))
-                    }
+                .iter()
+                .filter_map(|solution| match solution.op() {
+                    AstOp::BVV(value) => Some(bitvec_to_int(py, value)),
+                    AstOp::BoolV(value) => Some(value.into_bound_py_any(py)),
+                    AstOp::FPV(value) => value.to_f64().map(|f| f.into_bound_py_any(py)),
+                    AstOp::StringV(value) => Some(value.into_bound_py_any(py)),
+                    _ => None,
                 })
-                .collect::<Result<Vec<Bound<PyAny>>, pyo3::PyErr>>(),
+                .collect(),
             Err(e) => {
                 if e.to_string().contains("UNSAT") {
                     Ok(vec![]) // Return empty list on UNSAT
@@ -241,7 +213,6 @@ impl PySolver {
             }
         }
     }
-
 }
 
 #[pymethods]
@@ -542,7 +513,10 @@ impl PySolver {
         extra_constraints: Option<Vec<Bool>>,
         exact: Option<Bound<'py, PyAny>>,
     ) -> Result<Vec<Bound<'py, Base>>, ClaripyError> {
-        self.eval_ast_impl(py, expr, n, false, extra_constraints, exact)
+        self.eval_raw(expr, n, false, extra_constraints, exact)?
+            .into_iter()
+            .map(|solution| Base::from_ast(py, solution))
+            .collect()
     }
 
     #[pyo3(signature = (expr, n, extra_constraints = None, exact = None))]
@@ -613,7 +587,7 @@ impl PySolver {
 
         let to_py = |ast: &AstRef<'static>| -> PyResult<Bound<'py, PyAny>> {
             Ok(match ast.op() {
-                AstOp::BVV(bv) => bv.to_biguint().into_bound_py_any(py)?,
+                AstOp::BVV(bv) => bitvec_to_int(py, bv)?,
                 AstOp::BoolV(b) => b.into_bound_py_any(py)?,
                 AstOp::FPV(fp) => fp
                     .to_f64()
