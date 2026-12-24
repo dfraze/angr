@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from .state_plugins.callstack import CallStack
     from .state_plugins.filesystem import SimFilesystem
+    from .state_plugins.globals import SimStateGlobals
     from .state_plugins.heap.heap_base import SimHeapBase
     from .state_plugins.history import SimStateHistory
     from .state_plugins.inspect import SimInspector
@@ -97,6 +98,7 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
     solver: SimSolver
     posix: SimSystemPosix
     fs: SimFilesystem
+    globals: SimStateGlobals
     libc: SimStateLibc
     registers: DefaultMemory
     regs: SimRegNameView
