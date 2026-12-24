@@ -30,6 +30,7 @@ from angr.ailment.expression import (
 from angr.ailment.manager import Manager
 from angr.ailment.statement import Assignment, ConditionalJump, IncompleteSwitchCaseHeadStatement, Return, Store
 from angr.analyses.decompiler.ail_simplifier import AILSimplifier
+from angr.analyses.decompiler.block_walkers import PURE_INTRINSIC_CALLS
 from angr.analyses.decompiler.clinic import Clinic
 from angr.analyses.s_reaching_definitions.s_rda_model import SRDAModel, populate_model
 from angr.code_location import AILCodeLocation
@@ -121,6 +122,33 @@ class TestFindDeadStatements(unittest.TestCase):
         assert to_remove == {0, 1}
         assert to_keep == {2}
         assert dead_vvar_ids == {1, 2}
+
+    def test_dead_pure_intrinsics_release_their_arguments(self):
+        # The Python walk and the native def-use scan must make the same decision.
+        assert {"__fxam", "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64"} <= PURE_INTRINSIC_CALLS
+        for name in sorted(PURE_INTRINSIC_CALLS):
+            with self.subTest(name=name):
+                statements = [
+                    Assignment(0, _vvar(1), _vvar(0), ins_addr=BLOCK_ADDR),
+                    Assignment(1, _vvar(2), Call(100, name, args=[_vvar(1)], bits=32), ins_addr=BLOCK_ADDR + 1),
+                    Return(2, [], ins_addr=BLOCK_ADDR + 2),
+                ]
+                to_remove, to_keep, dead_vvars = _find_dead_statements(statements)
+                assert to_remove == {0, 1}
+                assert not to_keep
+                assert dead_vvars == {0, 1, 2}
+
+    def test_pure_intrinsic_with_an_effectful_argument(self):
+        arg = Call(99, "observed_call", args=[_vvar(1)], bits=32)
+        statements = [
+            Assignment(0, _vvar(1), _vvar(0), ins_addr=BLOCK_ADDR),
+            Assignment(1, _vvar(2), Call(100, "__builtin_bswap32", args=[arg], bits=32), ins_addr=BLOCK_ADDR + 1),
+            Return(2, [], ins_addr=BLOCK_ADDR + 2),
+        ]
+        to_remove, to_keep, dead_vvars = _find_dead_statements(statements)
+        assert to_remove == {1}
+        assert to_keep == {0}
+        assert dead_vvars == {2}
 
     def test_call_with_a_dead_return_value_keeps_its_arguments(self):
         statements = [

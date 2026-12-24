@@ -157,6 +157,7 @@ class TestSRDAModelViews(unittest.TestCase):
 
         assert set(model.extern_vvar_ids()) == {varid for varid, loc in definitions.items() if loc.is_extern}
         for varid in self.VARIDS:
+            assert model.get_vvar_use_count(varid) == len(uses.get(varid, ()))
             assert model.is_phi_vvar_id(varid) == (varid in phis)
             assert model.get_vvar_use_locs(varid) == [loc for _, loc in uses.get(varid, [])]
             assert model.get_vvar_uses(_vv(0, varid)) == {loc for _, loc in uses.get(varid, [])}

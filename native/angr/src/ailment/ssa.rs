@@ -164,8 +164,14 @@ struct Raw {
     tmp_uses: Vec<TmpSite>,
 }
 
-/// ``angr.analyses.decompiler.block_walkers.PURE_INTRINSIC_CALLS``
-const PURE_INTRINSIC_CALLS: [&str; 1] = ["__fxam"];
+/// Synthesized intrinsics with no effects beyond evaluating their arguments.
+/// Also exposed to Python's HasCallExprWalker.
+pub(super) const PURE_INTRINSIC_CALLS: [&str; 4] = [
+    "__fxam",
+    "__builtin_bswap16",
+    "__builtin_bswap32",
+    "__builtin_bswap64",
+];
 
 /// Port of ``HasCallExprWalker.walk_statement``.
 pub(crate) fn stmt_has_call(stmt: &AilStatement) -> bool {
@@ -224,7 +230,7 @@ pub(crate) fn stmt_has_call(stmt: &AilStatement) -> bool {
 }
 
 /// Port of ``HasCallExprWalker.walk_expression``: the default viewer traversal, stopping at the first call.
-fn expr_has_call(e: &AilExpression) -> bool {
+pub(super) fn expr_has_call(e: &AilExpression) -> bool {
     match &e.inner {
         ExprInner::Call { target, args, .. } => {
             match target {
@@ -2031,6 +2037,11 @@ impl UsesDefs {
 
     fn has_vvar_uses(&self, varid: i64) -> bool {
         self.uses.contains_key(&varid)
+    }
+
+    /// Count explicit uses without materializing the Python expressions and locations.
+    fn vvar_use_count(&self, varid: i64) -> usize {
+        self.uses.get(&varid).map_or(0, Vec::len)
     }
 
     fn has_vvar_def(&self, varid: i64) -> bool {

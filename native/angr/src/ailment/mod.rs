@@ -31,7 +31,7 @@ pub mod vexop_names;
 use std::hash::{Hash, Hasher};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyDict, PyFrozenSet, PyModule};
 use pyo3::wrap_pyfunction;
 use rustc_hash::FxHasher;
 
@@ -94,6 +94,10 @@ pub fn ailment(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ssa::block_fp_source_stmts, m)?)?;
     m.add_function(wrap_pyfunction!(ssa::expr_has_fp_source, m)?)?;
     m.add_class::<ssa::UsesDefs>()?;
+    m.add(
+        "PURE_INTRINSIC_CALLS",
+        PyFrozenSet::new(m.py(), ssa::PURE_INTRINSIC_CALLS)?,
+    )?;
     m.add_function(wrap_pyfunction!(spropagator::spropagator_run, m)?)?;
     m.add_function(wrap_pyfunction!(replace_and_build::replace_and_build, m)?)?;
 

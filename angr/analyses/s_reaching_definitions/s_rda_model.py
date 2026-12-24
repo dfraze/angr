@@ -217,6 +217,12 @@ class SRDAModel:
             vvar_ids += [vvar_id for vvar_id in self._implicit_use_locs if vvar_id not in explicit]
         return vvar_ids
 
+    def get_vvar_use_count(self, varid: int) -> int:
+        """Count uses, including implicit ones, without constructing expression and location pairs."""
+        sites = self.current_sites
+        count = sites.vvar_use_count(varid) if self._shows_explicit_uses(sites, varid) else 0
+        return count + len(self._implicit_use_locs.get(varid, ()))
+
     def get_vvar_uses_and_exprs(self, varid: int) -> Sequence[tuple[VirtualVariable | None, AILCodeLocation]]:
         """
         The uses of a vvar, each with the vvar expression at the use. An implicit use does not have an expression.

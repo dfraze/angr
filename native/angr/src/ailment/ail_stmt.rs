@@ -1774,6 +1774,11 @@ impl Statement {
 
     // --- Equality / hash ---------------------------------------------
 
+    /// Use the same side-effect test as the native def-use scan.
+    fn _has_call(&self) -> bool {
+        super::ssa::stmt_has_call(&self.stmt)
+    }
+
     fn __hash__(&self) -> i64 {
         self.stmt.cached_hash_or_compute()
     }

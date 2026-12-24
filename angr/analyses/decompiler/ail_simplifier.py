@@ -81,7 +81,6 @@ from angr.utils.timing import timethis
 
 from .ailgraph_walker import AILGraphWalker
 from .block_simplifier import BlockSimplifier
-from .block_walkers import HasCallExprWalker, HasCallNotification
 from .ccall_rewriters import CCALL_REWRITERS
 from .counters.expression_counters import SingleExpressionCounter
 from .dead_global_stores import CallGlobalReads, find_dead_global_stores
@@ -159,9 +158,6 @@ class HasVVarNotification(Exception):
     """
     Notifies the existence of a VirtualVariable.
     """
-
-
-_HAS_CALL_EXPRS_WALKER = HasCallExprWalker()
 
 
 def _is_int_convert(expr: Convert) -> bool:
@@ -1835,7 +1831,7 @@ class AILSimplifier(Analysis):
             elif isinstance(base, VirtualVariable) and base.varid in movable and base.varid not in folded:
                 if rda is None:
                     rda = self._compute_reaching_definitions()
-                if len(rda.all_vvar_uses[base.varid]) != 1:
+                if rda.get_vvar_use_count(base.varid) != 1:
                     continue
                 merged = self._merge_inserts(movable[base.varid], outer)
                 if merged is not None:
@@ -3040,23 +3036,27 @@ class AILSimplifier(Analysis):
         frame_reads = self._implicit_frame_reads(blocks)
         # The versions of stack variables that a call may read before the call writes them through an escaped
         # address. No vvar use records these reads.
-        call_reads = {
-            varid
-            for block in blocks.values()
-            for stmt in block.statements
-            for tag in ("clobber_stack_reads", "clobber_stack_kept")
-            for varid in stmt.tags.get(tag) or ()
-        }
-        for vvar_id, codeloc in rd.all_vvar_definitions.items():
+        call_reads = set()
+        for block in blocks.values():
+            for stmt in block.statements:
+                tags = stmt.tags
+                call_reads.update(tags.get("clobber_stack_reads") or ())
+                call_reads.update(tags.get("clobber_stack_kept") or ())
+
+        # Collect all definitions at a site before filtering. Some statements have multiple destinations.
+        vvars_by_defloc: dict[AILCodeLocation, list[int]] = defaultdict(list)
+        definitions = rd.all_vvar_definitions
+        variables = rd.varid_to_vvar
+        for vvar_id, codeloc in definitions.items():
+            if not codeloc.is_extern:
+                vvars_by_defloc[codeloc].append(vvar_id)
             if vvar_id in dead_vvar_ids or vvar_id in frame_reads or vvar_id in call_reads:
                 continue
-            uses = None
             if vvar_id in self._propagator_dead_vvar_ids:
-                # we are definitely removing this variable if it has no uses
-                uses = rd.all_vvar_uses[vvar_id]
-
-            if uses is None:
-                vvar = rd.varid_to_vvar[vvar_id]
+                # We are definitely removing this variable if it has no uses.
+                count = rd.get_vvar_use_count(vvar_id)
+            else:
+                vvar = variables[vvar_id]
                 if codeloc.is_extern:
                     def_stmt = None
                 else:
@@ -3066,7 +3066,7 @@ class AILSimplifier(Analysis):
                     # a store at an unresolved frame offset may write this version, and we do not remove the store
                     continue
                 if is_vvar_eliminatable(vvar, def_stmt):
-                    uses = rd.all_vvar_uses[vvar_id]
+                    count = rd.get_vvar_use_count(vvar_id)
                 elif vvar.was_stack:
                     if not self._remove_dead_memdefs:
                         if rd.is_phi_vvar_id(vvar_id):
@@ -3084,18 +3084,13 @@ class AILSimplifier(Analysis):
                                 continue
                         else:
                             continue
-                    uses = rd.all_vvar_uses[vvar_id]
+                    count = rd.get_vvar_use_count(vvar_id)
 
                 else:
-                    uses = set()
+                    count = 0
 
-            live_use_counts[vvar_id] = len(uses)
+            live_use_counts[vvar_id] = count
 
-        # All vvars defined at each site. A site with extra_defs or multiple return values defines several vvars.
-        vvars_by_defloc: dict[AILCodeLocation, list[int]] = defaultdict(list)
-        for vvar_id, codeloc in rd.all_vvar_definitions.items():
-            if not codeloc.is_extern:
-                vvars_by_defloc[codeloc].append(vvar_id)
         self._dead_dst_carriers = {}
 
         # retire every vvar without live uses. retiring a vvar kills its definition site, which in turn discounts the
@@ -3106,16 +3101,17 @@ class AILSimplifier(Analysis):
             if vvar_id in dead_vvar_ids:
                 continue
             dead_vvar_ids.add(vvar_id)
-            codeloc = rd.all_vvar_definitions[vvar_id]
+            codeloc = definitions[vvar_id]
             if codeloc.is_extern:
                 continue
             block_key = codeloc.block_addr, codeloc.block_idx
             stmts_to_remove_per_block[block_key].add(codeloc.stmt_idx)
             stmt = blocks[block_key].statements[codeloc.stmt_idx]
-            if any(other in live_use_counts and other not in dead_vvar_ids for other in vvars_by_defloc[codeloc]):
+            defined = vvars_by_defloc[codeloc]
+            if len(defined) > 1 and any(other in live_use_counts and other not in dead_vvar_ids for other in defined):
                 # the site also defines another live candidate, so we keep the site and its uses still count
                 stmts_to_keep_per_block[block_key].add(codeloc.stmt_idx)
-                carrier = self._extra_def_carrier(stmt, vvar_id, vvars_by_defloc[codeloc])
+                carrier = self._extra_def_carrier(stmt, vvar_id, defined)
                 if carrier is None:
                     continue
                 # the site only has to keep the extra definition, so we discount its uses
@@ -3145,7 +3141,7 @@ class AILSimplifier(Analysis):
         for vvar_id in live_use_counts:
             if vvar_id in dead_vvar_ids:
                 continue
-            codeloc = rd.all_vvar_definitions[vvar_id]
+            codeloc = definitions[vvar_id]
             if not codeloc.is_extern:
                 stmts_to_keep_per_block[(codeloc.block_addr, codeloc.block_idx)].add(codeloc.stmt_idx)
 
@@ -3920,19 +3916,11 @@ class AILSimplifier(Analysis):
 
     @staticmethod
     def _statement_has_call_exprs(stmt: Statement) -> bool:
-        try:
-            _HAS_CALL_EXPRS_WALKER.walk_statement(stmt)
-        except HasCallNotification:
-            return True
-        return False
+        return stmt._has_call()
 
     @staticmethod
     def _expression_has_call_exprs(expr: Expression) -> bool:
-        try:
-            _HAS_CALL_EXPRS_WALKER.walk_expression(expr)
-        except HasCallNotification:
-            return True
-        return False
+        return expr._has_call()
 
     @staticmethod
     def _exprs_contain_vvar(exprs: Iterable[Expression], vvar_ids: set[int]) -> bool:

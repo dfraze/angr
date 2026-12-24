@@ -4616,6 +4616,11 @@ impl Expression {
 
     // --- Equality / hash ---------------------------------------------
 
+    /// Use the same side-effect test as the native def-use scan.
+    fn _has_call(&self) -> bool {
+        super::ssa::expr_has_call(&self.expr)
+    }
+
     fn __hash__(&self) -> i64 {
         self.expr.cached_hash_or_compute()
     }
