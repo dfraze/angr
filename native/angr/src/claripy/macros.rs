@@ -12,9 +12,15 @@ macro_rules! add_pyfunctions {
 #[macro_export]
 macro_rules! ast_wrapper {
     ($ty:ident, $cache:ident, $init:expr) => {
+        // The key is already a structural hash. Only the lookup inside this
+        // map needs a mix, and it only ever receives a single u64.
         static $cache: ::std::sync::LazyLock<
-            ::dashmap::DashMap<u64, Py<::pyo3::types::PyWeakrefReference>>,
-        > = ::std::sync::LazyLock::new(::dashmap::DashMap::new);
+            ::dashmap::DashMap<
+                u64,
+                Py<::pyo3::types::PyWeakrefReference>,
+                ::rustc_hash::FxBuildHasher,
+            >,
+        > = ::std::sync::LazyLock::new(::dashmap::DashMap::default);
 
         impl $ty {
             pub fn new<'py>(

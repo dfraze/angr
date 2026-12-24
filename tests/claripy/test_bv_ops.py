@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gc
 import operator
 import unittest
+import weakref
 from array import array
 
 from angr import claripy
@@ -9,6 +11,20 @@ from angr.claripy.annotation import SimplificationAvoidanceAnnotation, Uninitial
 
 
 class TestBVOperations(unittest.TestCase):
+    def test_wrapper_cache_is_weak(self):
+        word = claripy.BVV(0xBAD731, 32)
+        symbol = claripy.BVS("wrapper", 32)
+        for make in (lambda: symbol + word, lambda: symbol == word):
+            expr = make()
+            assert make() is expr
+            expr_hash = expr.hash()
+            old = weakref.ref(expr)
+            del expr
+            gc.collect()
+            assert old() is None
+            again = make()
+            assert again.hash() == expr_hash and make() is again
+
     def test_unannotated_bvv(self):
         for value, width in ((0, 0), (0, 8), (255, 8), (2**64 - 1, 64), (42, 128), (2**127 + 3, 128)):
             with self.subTest(value=value, width=width):
