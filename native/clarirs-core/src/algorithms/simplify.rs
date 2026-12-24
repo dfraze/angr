@@ -124,12 +124,10 @@ impl<'c> SimplifyState<'c> {
 
     /// Get the best available child: if we have a simplified version, return that,
     /// otherwise return the original child.
-    fn get_child_available(&self, index: usize) -> AstRef<'c> {
-        if let Some(child) = &self.children[index] {
-            child.clone()
-        } else {
-            self.expr.get_child(index).unwrap()
-        }
+    fn get_child_available(&self, index: usize) -> &AstRef<'c> {
+        self.children[index]
+            .as_ref()
+            .unwrap_or_else(|| self.expr.op().child_ref(index).unwrap())
     }
 
     /// Reapply the current operation to its simplified operands. When the

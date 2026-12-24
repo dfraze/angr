@@ -203,8 +203,8 @@ pub(crate) fn simplify_bool<'c>(
                     (AstOp::BoolV(true), _) => Ok(state.get_child_simplified(1)?),
                     (_, AstOp::BoolV(true)) => Ok(state.get_child_simplified(0)?),
                     // x == false -> !x; rerun so the produced Not canonicalizes.
-                    (AstOp::BoolV(false), _) => state.rerun(ctx.not(&early_rhs)?),
-                    (_, AstOp::BoolV(false)) => state.rerun(ctx.not(&early_lhs)?),
+                    (AstOp::BoolV(false), _) => state.rerun(ctx.not(early_rhs)?),
+                    (_, AstOp::BoolV(false)) => state.rerun(ctx.not(early_lhs)?),
                     // a == a -> true. Even when floats are involved, this is a boolean
                     // identity: both sides are the same expression and evaluate to the same
                     // value (NaN only affects fp== itself, not bool== of two equal booleans).
@@ -250,7 +250,7 @@ pub(crate) fn simplify_bool<'c>(
                     // consumer that expects the constant on the right (angr's C codegen
                     // renders `x == 0` as `!x`, peepholes match on `operands[1]`) misses.
                     // The arm above consumed the BVV/BVV case, so this cannot loop.
-                    (AstOp::BVV(_), _) => state.rerun(ctx.eq_(&early_rhs, &early_lhs)?),
+                    (AstOp::BVV(_), _) => state.rerun(ctx.eq_(early_rhs, early_lhs)?),
 
                     // If on one side there is an AND where one of the operands is a mask, and on the
                     // other side, there is a BVV which matches the masked part of the AND, we can
@@ -365,8 +365,8 @@ pub(crate) fn simplify_bool<'c>(
                 match (early_lhs.op(), early_rhs.op()) {
                     (AstOp::BoolV(lhs), AstOp::BoolV(rhs)) => Ok(ctx.boolv(lhs != rhs)?),
                     // x != true -> !x; rerun so the produced Not canonicalizes.
-                    (AstOp::BoolV(true), _) => state.rerun(ctx.not(&early_rhs)?),
-                    (_, AstOp::BoolV(true)) => state.rerun(ctx.not(&early_lhs)?),
+                    (AstOp::BoolV(true), _) => state.rerun(ctx.not(early_rhs)?),
+                    (_, AstOp::BoolV(true)) => state.rerun(ctx.not(early_lhs)?),
                     (AstOp::BoolV(false), _) => Ok(state.get_child_simplified(1)?),
                     (_, AstOp::BoolV(false)) => Ok(state.get_child_simplified(0)?),
                     // a != a -> false. Even when floats are involved, this is a boolean
@@ -414,7 +414,7 @@ pub(crate) fn simplify_bool<'c>(
                     // consumer that expects the constant on the right (angr's C codegen
                     // renders `x != 0` as bare `x`, peepholes match on `operands[1]`) misses.
                     // The arm above consumed the BVV/BVV case, so this cannot loop.
-                    (AstOp::BVV(_), _) => state.rerun(ctx.neq(&early_rhs, &early_lhs)?),
+                    (AstOp::BVV(_), _) => state.rerun(ctx.neq(early_rhs, early_lhs)?),
 
                     // If on one side there is an AND where one of the operands is a mask, and on the
                     // other side, there is a BVV which matches the masked part of the AND, we can

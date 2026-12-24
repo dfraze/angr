@@ -180,20 +180,24 @@ macro_rules! ast_op_arity {
 
             /// Returns the child AST at the given index, or `None` if out of range.
             pub fn get_child(&self, index: usize) -> Option<AstRef<'c>> {
+                self.child_ref(index).cloned()
+            }
+
+            pub(crate) fn child_ref(&self, index: usize) -> Option<&AstRef<'c>> {
                 match self {
                     $(AstOp::$leaf(..))|* => None,
                     // N-ary operations index directly into their Vec (O(1))
-                    $(AstOp::$nary(v))|* => v.get(index).cloned(),
-                    $(AstOp::$un(a, ..))|* => (index == 0).then(|| a.clone()),
+                    $(AstOp::$nary(v))|* => v.get(index),
+                    $(AstOp::$un(a, ..))|* => (index == 0).then_some(a),
                     $(AstOp::$bin(a, b, ..))|* => match index {
-                        0 => Some(a.clone()),
-                        1 => Some(b.clone()),
+                        0 => Some(a),
+                        1 => Some(b),
                         _ => None,
                     },
                     $(AstOp::$ter(a, b, c, ..))|* => match index {
-                        0 => Some(a.clone()),
-                        1 => Some(b.clone()),
-                        2 => Some(c.clone()),
+                        0 => Some(a),
+                        1 => Some(b),
+                        2 => Some(c),
                         _ => None,
                     },
                 }
