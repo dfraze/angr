@@ -10,6 +10,7 @@ from angr import claripy, sim_options
 from angr.engines.engine import SimEngine
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 from angr.utils.constants import DEFAULT_STATEMENT
+from angr.utils.solver_values import eval_for_cardinality
 
 # cached results of `_calc_entropy`, with the content as the key
 _ENTROPY_CACHE: dict = {}
@@ -3702,16 +3703,7 @@ class VEXMixin(SimEngine):
                 cache.clear()
             # find_vip only inspects the solutions of one- and two-valued
             # registers. Any three different witnesses rule the register out.
-            from angr.state_plugins.solver import SimSolver
-
-            if (
-                n == 3
-                and getattr(solver.eval_upto, "__func__", None) is SimSolver.eval_upto
-                and getattr(solver._eval, "__func__", None) is SimSolver._eval
-            ):
-                result = solver.eval_upto(reg_val, n, _cardinality_only=True)
-            else:
-                result = solver.eval_upto(reg_val, n)
+            result = eval_for_cardinality(solver, reg_val, n) if n == 3 else solver.eval_upto(reg_val, n)
             cache[key] = result
         return result
 

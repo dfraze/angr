@@ -13,6 +13,7 @@ from angr.engines.vex.lifter import VEXLifter
 from angr.engines.vex.light import VEXMixin
 from angr.storage.memory_mixins.fast_register_store import NO_FAST_LOAD, fast_register_load, fast_register_store
 from angr.utils.constants import DEFAULT_STATEMENT
+from angr.utils.solver_values import eval_for_cardinality
 
 from . import dirty
 
@@ -97,7 +98,7 @@ class SimStateStorageMixin(VEXMixin):
             pass
 
         try:
-            addrs = solver.eval_upto(addr, 3)
+            addrs = eval_for_cardinality(solver, addr, 3)
         except Exception:  # pylint:disable=broad-except
             return addr
         if len(addrs) != 2:

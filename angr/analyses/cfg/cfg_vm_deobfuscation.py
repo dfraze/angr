@@ -21,6 +21,7 @@ from angr.state_plugins.inspect import BP, BP_AFTER, BP_BEFORE
 from angr.utils.graph import GraphUtils, as_networkx
 from angr.utils.pushan_artifacts import store_for as artifact_store_for
 from angr.utils.solver_errors import SOLVER_EVAL_ERRORS
+from angr.utils.solver_values import eval_for_cardinality
 
 from ...engines.failure import SimEngineFailure
 from ...engines.hook import HooksMixin
@@ -3211,7 +3212,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         if not vip.symbolic:
             return vip.concrete_value
         try:
-            values = state.partial_symbolic_constraint_solver.eval_upto(vip, 2)
+            values = eval_for_cardinality(state.partial_symbolic_constraint_solver, vip, 2)
         except Exception:  # pylint:disable=broad-except
             return None
         return values[0] if len(values) == 1 else None

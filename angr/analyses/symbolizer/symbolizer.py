@@ -16,6 +16,7 @@ from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.graph import GraphUtils, as_networkx
 from angr.utils.solver_errors import SOLVER_EVAL_ERRORS
+from angr.utils.solver_values import eval_for_cardinality
 
 from ...code_location import CodeLocation
 from ...engines import HeavyVEXMixin
@@ -28,6 +29,7 @@ from ...engines.unicorn import SimEngineUnicorn
 from ...engines.vex import HeavyResilienceMixin, SimInspectMixin, SuperFastpathMixin
 from ...errors import SimMemoryError, SimSolverError, SimUnsatError, SimValueError
 from ...storage import SimMemoryObject
+from ...storage.memory_mixins.paged_memory.pages.list_page import ListPage
 from .. import register_analysis
 from ..analysis import Analysis
 from ..forward_analysis import ForwardAnalysis
@@ -340,7 +342,9 @@ class PropagatorEmulatedEngine(
                 return result
 
         try:
-            choices = self.state.partial_symbolic_constraint_solver.eval_upto(simplified_addr, 3)
+            # Only two-way reads consume these addresses. The switch case
+            # uses a separate batch query to recover its ordered table.
+            choices = eval_for_cardinality(self.state.partial_symbolic_constraint_solver, simplified_addr, 3)
         except SOLVER_EVAL_ERRORS:
             return result
 
@@ -1485,17 +1489,8 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         addr: int,
         size: int,
     ):  # pylint:disable=unused-argument
-        # comparing bytes from two sets of memory objects
-        # we don't need to resort to byte-level comparison. object-level is good enough.
-        if PropagatorState.is_top(mo_self.object) and PropagatorState.is_top(mo_other.object):
-            return True
-
-        if not PropagatorState.is_top(mo_self.object) and not PropagatorState.is_top(mo_other.object):
-            # we do not need to actually compare here because, in top_merger_mixin, if the values are actually different
-            # they are merged to TOP, so if they are not both TOP, we can assume they both evaluate to same concrete value
-            return True
-
-        return False
+        # After the merge, non-TOP values are equivalent for convergence.
+        return PropagatorState.is_top(mo_self.object) == PropagatorState.is_top(mo_other.object)
 
     def _initial_abstract_state(self, node):
         if not node.input_state:
@@ -2280,18 +2275,32 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                 self._prev_input_states.pop(node.block_id, None)
 
     def compare_concrete_states(self, conc_state0, conc_state1):
-        changed = False
-
-        all_plugins = set(conc_state1.plugins.keys())
-        for p in all_plugins:
-            if p in ["memory", "registers"]:
-                plugin0 = conc_state0.plugins[p]
-                plugin1 = conc_state1.plugins[p]
-                changed_pages = self.changed_pages(plugin1, plugin0)
-                if len(changed_pages) != 0:
+        for name in ("memory", "registers"):
+            if name not in conc_state1.plugins:
+                continue
+            saved = conc_state1.plugins[name]
+            current = conc_state0.plugins[name]
+            if type(self) is not Symbolizer or self._mo_cmp is not Symbolizer._mo_cmp:
+                if self.changed_pages(saved, current):
                     return True
-
-        return changed
+                continue
+            if saved._pages.keys() != current._pages.keys():
+                return True
+            for number, left in saved._pages.items():
+                right = current._pages[number]
+                if left is right:
+                    continue
+                if left is None or right is None:
+                    return True
+                base = number * saved.page_size
+                # A convergence check needs one witness. Keep the full comparison
+                # for sinkholes, which can materialize previously implicit bytes.
+                if self._plain_pages(left, right):
+                    if next(self._different_offsets(left, right, base), None) is not None:
+                        return True
+                elif self.changed_bytes(left, right, page_addr=base):
+                    return True
+        return False
 
     def changed_pages(self, plugin0, plugin1):
         my_pages = set(plugin0._pages)
@@ -2315,23 +2324,56 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
 
         return changes
 
-    def changed_bytes(self, cur_page, other: ListPage, page_addr: int = None):
-        candidates = None
-        if candidates is None:
-            candidates = set()
-            if cur_page.sinkhole is None:
-                candidates |= cur_page.stored_offset
-            else:
-                for i in range(len(cur_page.content)):
-                    if cur_page._contains(i, page_addr):
-                        candidates.add(i)
+    def _plain_pages(self, left, right):
+        return (
+            type(left) is ListPage
+            and type(right) is ListPage
+            and left.sinkhole is None
+            and right.sinkhole is None
+            and self._mo_cmp is Symbolizer._mo_cmp
+        )
 
-            if other.sinkhole is None:
-                candidates |= other.stored_offset
-            else:
-                for i in range(len(other.content)):
-                    if other._contains(i, page_addr):
-                        candidates.add(i)
+    def _different_offsets(self, left: ListPage, right: ListPage, base: int):
+        # The two pages often still reference the same objects in most slots.
+        # A word may cover several offsets. The default comparison is independent
+        # of the byte address, so remember the result for the last object pair.
+        offsets = left.stored_offset
+        if offsets != right.stored_offset:
+            offsets = offsets | right.stored_offset
+        first, second = left.content, right.content
+        last_a = last_b = None
+        different = False
+        for offset in offsets:
+            a, b = first[offset], second[offset]
+            if a is b:
+                continue
+            if a is None or b is None:
+                yield offset
+                continue
+            if a is not last_a or b is not last_b:
+                different = a != b and not self._mo_cmp(a, b, base + offset, 1)
+                last_a, last_b = a, b
+            if different:
+                yield offset
+
+    def changed_bytes(self, cur_page: ListPage, other: ListPage, page_addr: int = 0):
+        if self._plain_pages(cur_page, other):
+            return set(self._different_offsets(cur_page, other, page_addr))
+
+        candidates = set()
+        if cur_page.sinkhole is None:
+            candidates |= cur_page.stored_offset
+        else:
+            for i in range(len(cur_page.content)):
+                if cur_page._contains(i, page_addr):
+                    candidates.add(i)
+
+        if other.sinkhole is None:
+            candidates |= other.stored_offset
+        else:
+            for i in range(len(other.content)):
+                if other._contains(i, page_addr):
+                    candidates.add(i)
 
         byte_width = 8  # TODO: Introduce self.state if we want to use self.state.arch.byte_width
         differences = set()

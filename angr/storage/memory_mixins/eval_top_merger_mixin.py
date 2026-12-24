@@ -8,6 +8,7 @@ from typing import Any
 from angr import claripy
 from angr.storage.memory_mixins.memory_mixin import MemoryMixin
 from angr.utils.solver_errors import SOLVER_EVAL_ERRORS
+from angr.utils.solver_values import eval_for_cardinality
 
 l = logging.getLogger(name=__name__)
 
@@ -154,7 +155,7 @@ class EvalTopMergerMixin(MemoryMixin):
         if not contains(known_addr):
             return False
         try:
-            choices = state.partial_symbolic_constraint_solver.eval_upto(value, 3)
+            choices = eval_for_cardinality(state.partial_symbolic_constraint_solver, value, 3)
         except SOLVER_EVAL_ERRORS:
             return False
         return len(choices) == 2 and known_addr in choices and all(map(contains, choices))
@@ -217,7 +218,7 @@ class EvalTopMergerMixin(MemoryMixin):
                     break
 
             if conc_addr1 is None and existing_state_split_var:
-                solns = state1.partial_symbolic_constraint_solver.eval_upto(value1, 3)
+                solns = eval_for_cardinality(state1.partial_symbolic_constraint_solver, value1, 3)
                 if len(solns) == 2:
                     return value1
 

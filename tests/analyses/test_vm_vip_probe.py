@@ -7,6 +7,7 @@ import angr
 from angr import claripy
 from angr.analyses.cfg.cfg_vm_deobfuscation import VMProgramCounterAnnotation
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import AndingSimSolver
+from angr.utils.solver_values import eval_for_cardinality
 
 
 def _engine(arch="X86"):
@@ -21,6 +22,32 @@ def _engine(arch="X86"):
 
 
 class TestVipProbe(unittest.TestCase):
+    def test_cardinality_only_at_the_limit(self):
+        engine = _engine()
+        solver = engine.state.partial_symbolic_constraint_solver
+        x = claripy.BVS("addr", 32)
+        assert eval_for_cardinality(solver, x ^ x, 2) == [0]
+        for limit in (2, 3):
+            witnesses = eval_for_cardinality(solver, x & 7, limit)
+            assert len(witnesses) == len(set(witnesses)) == limit
+            assert set(witnesses) <= set(range(8))
+        pair = x & 1
+        assert set(eval_for_cardinality(solver, pair, 3)) == {0, 1}
+        solver.add(x == 3)
+        assert eval_for_cardinality(solver, x, 2) == [3]
+        solver.add(x == 4)
+        with self.assertRaises(angr.errors.SimUnsatError):
+            eval_for_cardinality(solver, x, 2)
+
+    def test_custom_bounded_evaluations_receive_public_arguments(self):
+        engine = _engine()
+        solver = engine.state.partial_symbolic_constraint_solver
+        probe = claripy.BVS("probe", 32)
+        for name in ("_eval", "eval_upto"):
+            with patch.object(solver, name, return_value=[2]) as hook:
+                assert eval_for_cardinality(solver, probe, 3) == [2]
+                hook.assert_called_once_with(probe, 3)
+
     def test_cardinality_probe_preserves_small_sets_and_solver_hooks(self):
         engine = _engine()
         solver = engine.state.partial_symbolic_constraint_solver
