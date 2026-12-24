@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import gc
+import pickle
 from unittest.mock import MagicMock, patch
 
 import angr
+from angr.misc import PicklableLock
 from angr.storage.memory_mixins.paged_memory.pages import UltraPage
 
 
@@ -60,3 +62,31 @@ def test_shared_page_subclasses_keep_ownership_hooks():
     del clone
     gc.collect()
     assert calls == ["acquire", "release"]
+
+
+def test_private_page_lock_round_trip_and_hooks():
+    project = angr.load_shellcode(b"X", arch="amd64")
+    state = project.factory.blank_state()
+    state.memory.store(0x2000, b"A")
+    page = state.memory._pages[2]
+    lock = pickle.loads(pickle.dumps(page.lock))
+    assert type(lock) is PicklableLock
+    page.lock = lock
+    page.acquire_shared()
+    assert page.refcount == 2
+    page.release_shared()
+    assert page.acquire_unique() is page
+    assert page.refcount == 1 and not lock.locked()
+
+    counts = []
+
+    class TrackedLock(PicklableLock):
+        def __enter__(self):
+            counts.append(page.refcount)
+            return super().__enter__()
+
+    page.lock = TrackedLock()
+    page.acquire_shared()
+    page.release_shared()
+    assert page.acquire_unique() is page
+    assert counts == [1, 2, 1]

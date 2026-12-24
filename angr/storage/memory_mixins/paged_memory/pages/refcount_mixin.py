@@ -4,6 +4,12 @@ from angr.misc import PicklableLock
 from angr.storage.memory_mixins.memory_mixin import MemoryMixin
 
 
+def _page_lock(lock):
+    # Use the same native lock without two Python context-manager calls for
+    # each ownership change. Other lock implementations keep their own hooks.
+    return lock._lock if type(lock) is PicklableLock else lock
+
+
 class RefcountMixin(MemoryMixin):
     """
     This mixin adds a locked reference counter and methods to manipulate it, to facilitate copy-on-write optimizations.
@@ -32,7 +38,7 @@ class RefcountMixin(MemoryMixin):
         """
         if self.refcount is None:
             return self.copy({})
-        with self.lock:
+        with _page_lock(self.lock):
             if self.refcount == 1:
                 return self
             self.refcount -= 1
@@ -47,7 +53,7 @@ class RefcountMixin(MemoryMixin):
         """
         if self.refcount is None:
             return
-        with self.lock:
+        with _page_lock(self.lock):
             self.refcount += 1
 
     def release_shared(self) -> None:
@@ -56,5 +62,5 @@ class RefcountMixin(MemoryMixin):
         """
         if self.refcount is None:
             return
-        with self.lock:
+        with _page_lock(self.lock):
             self.refcount -= 1
