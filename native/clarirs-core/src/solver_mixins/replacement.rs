@@ -27,29 +27,48 @@ pub struct ReplacementSolver<'c, S: Solver<'c>> {
     /// solver from `constraints()` must not pick up values substituted by the
     /// replacements.
     original_constraints: Vec<AstRef<'c>>,
-    /// The replacements with the ASTs that they replace. We only fill this map when `ignore_annotations` is off.
-    exact: Replacements<'c>,
+    /// Solver branches share the indexes until a mapping changes.
+    table: Arc<ReplacementTable<'c>>,
     /// Whether a replacement also applies to the expressions that only differ from its key in annotations.
     /// In this mode the solver matches whole nodes by hash, and a rebuilt node loses its annotations.
     ignore_annotations: bool,
-    /// The canonical set of replacements (hash → replacement AST). This map also holds an entry for the
-    /// annotation-free form of each key.
-    replacements: HashMap<u64, AstRef<'c>>,
-    /// Cache that includes derived replacements from sub-expression traversal.
-    replacement_cache: HashMap<u64, AstRef<'c>>,
     /// Whether to automatically extract replacements from `x == <concrete>` constraints.
     auto_replace: bool,
-    /// full hash -> annotation-free hash, for every replacement whose key carried
-    /// annotations. Lets `remove_replacements` drop both entries.
-    bare_aliases: HashMap<u64, u64>,
-    /// The running hash of `original_constraints`, which depends on the order, and of `replacements`, which
-    /// does not depend on the order. We update both hashes on every mutation.
+    /// The running hash of the original constraints in insertion order.
     constraints_hash: u64,
-    replacements_hash: u64,
-    /// The results of the replacement walk under `replacement_cache`, which we keep across queries.
+    /// The results of the replacement walk under `table`, which we keep across queries.
     /// Clones share the memo until one of the clones changes its map and starts a new memo.
     memo: Arc<Mutex<ReplaceMemo<'c>>>,
     _marker: std::marker::PhantomData<&'c ()>,
+}
+
+/// Keep all the indexes for a replacement together so a branch detaches
+/// them in one operation. Derived results live in the separate walk memo.
+#[derive(Clone, Debug, Default)]
+struct ReplacementTable<'c> {
+    /// Populated only when annotations participate in matching.
+    exact: Replacements<'c>,
+    /// Includes the annotation-free alias of each annotated key.
+    by_hash: HashMap<u64, AstRef<'c>>,
+    /// Full hash -> annotation-free hash, for removal.
+    bare_aliases: HashMap<u64, u64>,
+    /// Order-independent part of the solver signature.
+    hash: u64,
+}
+
+impl<'c> ReplacementTable<'c> {
+    fn insert(&mut self, key: u64, new: AstRef<'c>) {
+        self.hash = self.hash.wrapping_add(entry_hash(key, &new));
+        if let Some(old) = self.by_hash.insert(key, new) {
+            self.hash = self.hash.wrapping_sub(entry_hash(key, &old));
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some(old) = self.by_hash.remove(&key) {
+            self.hash = self.hash.wrapping_sub(entry_hash(key, &old));
+        }
+    }
 }
 
 /// The splitmix64 finalizer.
@@ -72,14 +91,10 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
         Self {
             inner,
             original_constraints: Vec::new(),
-            exact: Replacements::new(),
+            table: Arc::default(),
             ignore_annotations: false,
-            replacements: HashMap::new(),
-            replacement_cache: HashMap::new(),
             auto_replace,
-            bare_aliases: HashMap::new(),
             constraints_hash: 0,
-            replacements_hash: 0,
             memo: Arc::default(),
             _marker: std::marker::PhantomData,
         }
@@ -88,23 +103,13 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
     /// The hash of the constraint sequence and the hash of the replacement map.
     /// Equal signatures mean equal solver content.
     pub fn signature(&self) -> (u64, u64) {
-        (self.constraints_hash, self.replacements_hash)
+        (self.constraints_hash, self.table.hash)
     }
 
-    fn set_replacement(&mut self, key: u64, new: AstRef<'c>) {
+    /// Invalidate the walk memo once per update, including a bulk import.
+    fn table_mut(&mut self) -> &mut ReplacementTable<'c> {
         self.memo = Arc::default();
-        if let Some(old) = self.replacements.insert(key, new.clone()) {
-            self.replacements_hash = self.replacements_hash.wrapping_sub(entry_hash(key, &old));
-        }
-        self.replacements_hash = self.replacements_hash.wrapping_add(entry_hash(key, &new));
-        self.replacement_cache.insert(key, new);
-    }
-
-    fn unset_replacement(&mut self, key: u64) {
-        self.memo = Arc::default();
-        if let Some(old) = self.replacements.remove(&key) {
-            self.replacements_hash = self.replacements_hash.wrapping_sub(entry_hash(key, &old));
-        }
+        Arc::make_mut(&mut self.table)
     }
 
     pub fn inner(&self) -> &S {
@@ -131,13 +136,12 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
         if ignore_annotations == self.ignore_annotations {
             return Ok(());
         }
-        if !ignore_annotations && !self.replacements.is_empty() {
+        if !ignore_annotations && !self.table.by_hash.is_empty() {
             return Err(ClarirsError::UnsupportedOperation(
                 "ignore_annotations cannot be turned off on a solver with replacements".to_string(),
             ));
         }
-        self.exact.clear();
-        self.memo = Arc::default();
+        self.table_mut().exact.clear();
         self.ignore_annotations = ignore_annotations;
         Ok(())
     }
@@ -145,61 +149,76 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
     /// Add an explicit replacement mapping: occurrences of `old` will be
     /// replaced with `new` in all future queries.
     pub fn add_replacement(&mut self, old: AstRef<'c>, new: AstRef<'c>) {
-        if !self.ignore_annotations {
-            self.exact.insert(old.clone(), new.clone());
+        let exact = !self.ignore_annotations;
+        let table = self.table_mut();
+        if exact {
+            table.exact.insert(old.clone(), new.clone());
         }
         let hash = old.hash();
-        self.set_replacement(hash, new.clone());
-        // Annotations are metadata, not identity: register the bare form too, so a
-        // replacement learned for an annotated `x` fires on plain `x` (lookups on an
-        // annotated key are handled by `replace_many_loose`).
         let bare = old.hash_without_annotations();
         if bare != hash {
-            self.set_replacement(bare, new);
-            self.bare_aliases.insert(hash, bare);
+            table.insert(bare, new.clone());
+            table.bare_aliases.insert(hash, bare);
         }
+        table.insert(hash, new);
     }
 
     /// Remove specific replacements by their hashes.
     pub fn remove_replacements(&mut self, hashes: &[u64]) {
-        self.exact
-            .retain(|old, _| !hashes.contains(&old.hash()));
+        if hashes.is_empty() {
+            return;
+        }
+        let table = self.table_mut();
+        table.exact.retain(|old, _| !hashes.contains(&old.hash()));
         for hash in hashes {
-            self.unset_replacement(*hash);
-            if let Some(bare) = self.bare_aliases.remove(hash) {
-                self.unset_replacement(bare);
+            table.remove(*hash);
+            if let Some(bare) = table.bare_aliases.remove(hash) {
+                table.remove(bare);
             }
         }
-        // Rebuild cache from canonical replacements
-        self.replacement_cache = self.replacements.clone();
-        self.memo = Arc::default();
     }
 
     /// Clear all replacements.
     pub fn clear_replacements(&mut self) {
-        self.exact.clear();
-        self.replacements.clear();
-        self.replacement_cache.clear();
-        self.bare_aliases.clear();
+        self.table = Arc::default();
         self.memo = Arc::default();
-        self.replacements_hash = 0;
     }
 
     /// Copy every replacement of `other` into this solver. A solver that matches exactly cannot import
     /// from a solver that ignores annotations.
     pub fn import_replacements(&mut self, other: &Self) -> Result<(), ClarirsError> {
-        if !self.ignore_annotations {
-            if other.ignore_annotations && !other.replacements.is_empty() {
-                return Err(ClarirsError::UnsupportedOperation(
-                    "cannot import replacements from a solver that ignores annotations".to_string(),
-                ));
-            }
-            for (old, new) in other.exact.iter() {
-                self.exact.insert(old.clone(), new.clone());
+        if Arc::ptr_eq(&self.table, &other.table)
+            || (other.table.by_hash.is_empty() && other.table.exact.is_empty())
+        {
+            return Ok(());
+        }
+        let exact = !self.ignore_annotations;
+        if exact && other.ignore_annotations {
+            return Err(ClarirsError::UnsupportedOperation(
+                "cannot import replacements from a solver that ignores annotations".to_string(),
+            ));
+        }
+        // Merges usually start by importing one parent into an empty solver.
+        // Reuse its indexes when import is identical to a branch. An ordinary
+        // import does not transfer the source's annotation-removal aliases.
+        if self.ignore_annotations == other.ignore_annotations
+            && self.table.by_hash.is_empty()
+            && self.table.exact.is_empty()
+            && self.table.bare_aliases.is_empty()
+            && other.table.bare_aliases.is_empty()
+        {
+            self.table = Arc::clone(&other.table);
+            self.memo = Arc::clone(&other.memo);
+            return Ok(());
+        }
+        let table = self.table_mut();
+        if exact {
+            for (old, new) in other.table.exact.iter() {
+                table.exact.insert(old.clone(), new.clone());
             }
         }
-        for (hash, new) in &other.replacements {
-            self.set_replacement(*hash, new.clone());
+        for (hash, new) in &other.table.by_hash {
+            table.insert(*hash, new.clone());
         }
         Ok(())
     }
@@ -207,17 +226,18 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
     /// The replacement registered for `ast`, if any.
     pub fn get_replacement(&self, ast: &AstRef<'c>) -> Option<AstRef<'c>> {
         if !self.ignore_annotations {
-            return self.exact.get(ast).cloned();
+            return self.table.exact.get(ast).cloned();
         }
-        self.replacement_cache
+        self.table
+            .by_hash
             .get(&ast.hash())
-            .or_else(|| self.replacement_cache.get(&ast.hash_without_annotations()))
+            .or_else(|| self.table.by_hash.get(&ast.hash_without_annotations()))
             .cloned()
     }
 
     /// Get the current replacement map (hash → AstRef).
     pub fn replacements(&self) -> &HashMap<u64, AstRef<'c>> {
-        &self.replacements
+        &self.table.by_hash
     }
 
     /// Apply known replacements to an AstRef.
@@ -225,7 +245,7 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
         if self.ignore_annotations {
             self.apply_replacements_loose(ast)
         } else {
-            ast.replace_many(&self.exact)
+            ast.replace_many(&self.table.exact)
         }
     }
 
@@ -235,6 +255,9 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
     /// node inside `Add[a, b, c]`. Mirror what they meant: when the first two operands
     /// of the top-level sum have a replacement, apply it and keep the rest.
     fn apply_replacements_loose(&self, ast: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
+        if self.table.by_hash.is_empty() {
+            return Ok(ast.clone());
+        }
         let ast = if let AstOp::Add(args) = ast.op()
             && args.len() > 2
         {
@@ -251,14 +274,11 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
         } else {
             ast.clone()
         };
-        if self.replacement_cache.is_empty() {
-            return Ok(ast);
-        }
         let mut memo = self.memo.lock().unwrap();
         if memo.len() > REPLACE_MEMO_MAX {
             memo.clear();
         }
-        ast.replace_many_memo(&self.replacement_cache, &mut memo, true)
+        ast.replace_many_memo(&self.table.by_hash, &mut memo, true)
     }
 
     /// Try to extract a replacement from an equality constraint like `sym == concrete`.
@@ -468,6 +488,55 @@ mod tests {
         let replaced = solver.apply_replacements(&sum)?;
         assert!(replaced.variables().is_disjoint(x.variables()));
         assert!(replaced.variables().is_superset(z.variables()));
+        Ok(())
+    }
+
+    #[test]
+    fn first_import_shares_the_map_but_not_constraints() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let one = ctx.bvv(BitVec::from((1, 8)))?;
+        let two = ctx.bvv(BitVec::from((2, 8)))?;
+        for loose in [false, true] {
+            let mut src = ReplacementSolver::new(ConcreteSolver::new(&ctx));
+            let mut dst = ReplacementSolver::new(ConcreteSolver::new(&ctx));
+            src.set_ignore_annotations(loose)?;
+            dst.set_ignore_annotations(loose)?;
+            src.add(&ctx.true_()?)?;
+            src.add_replacement(x.clone(), one.clone());
+            assert_eq!(src.apply_replacements(&x)?, one);
+            dst.import_replacements(&src)?;
+            dst.remove_replacements(&[]);
+            assert!(Arc::ptr_eq(&src.table, &dst.table));
+            assert_eq!(src.constraints()?.len(), 1);
+            assert!(dst.constraints()?.is_empty());
+            assert_eq!(dst.apply_replacements(&x)?, one);
+            src.add_replacement(x.clone(), two.clone());
+            assert!(!Arc::ptr_eq(&src.table, &dst.table));
+            assert_eq!(dst.apply_replacements(&x)?, one);
+            assert_eq!(src.apply_replacements(&x)?, two);
+            dst.remove_replacements(&[x.hash()]);
+            assert_eq!(dst.apply_replacements(&x)?, x);
+            assert_eq!(src.apply_replacements(&x)?, two);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_import_preserves_the_receivers_annotation_mode() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut src = ReplacementSolver::new(ConcreteSolver::new(&ctx));
+        let mut dst = ReplacementSolver::new(ConcreteSolver::new(&ctx));
+        let x = ctx.bvs("x", 8)?;
+        let tagged = x.clone().annotate([anno()])?;
+        let one = ctx.bvv(BitVec::from((1, 8)))?;
+        src.add_replacement(tagged.clone(), one.clone());
+        dst.set_ignore_annotations(true)?;
+        dst.import_replacements(&src)?;
+        assert!(!Arc::ptr_eq(&src.table, &dst.table));
+        assert_eq!(dst.apply_replacements(&x)?, one);
+        assert_eq!(src.apply_replacements(&x)?, x);
+        assert_eq!(src.apply_replacements(&tagged)?, one);
         Ok(())
     }
 
@@ -704,9 +773,67 @@ mod tests {
         solver.add_replacement(ctx.bvs("z4", 32)?, ctx.bvs("w", 32)?);
         let exprs = chain(&ctx, 24)?;
         for e in exprs.iter().chain(exprs.iter().rev()) {
-            let fresh = e.replace_many_loose(&solver.replacement_cache)?;
+            let fresh = e.replace_many_loose(solver.replacements())?;
             assert_eq!(solver.apply_replacements(e)?.hash(), fresh.hash());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn branches_share_tables_until_a_write() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 32)?;
+        let y = ctx.bvs("y", 32)?;
+        let three = ctx.bvv(BitVec::from((3, 32)))?;
+        let five = ctx.bvv(BitVec::from((5, 32)))?;
+        for loose in [false, true] {
+            let mut parent = ReplacementSolver::new_with_options(ConcreteSolver::new(&ctx), false);
+            parent.set_ignore_annotations(loose)?;
+            parent.add_replacement(x.clone(), three.clone());
+            let mut branch = parent.clone();
+            let mut sibling = parent.clone();
+            assert!(Arc::ptr_eq(&parent.table, &branch.table));
+            assert_eq!(branch.apply_replacements(&x)?, three);
+            assert!(Arc::ptr_eq(&parent.table, &branch.table));
+
+            // Importing also invalidates results memoized before the fork.
+            let mut other = ReplacementSolver::new_with_options(ConcreteSolver::new(&ctx), false);
+            other.set_ignore_annotations(loose)?;
+            other.add_replacement(x.clone(), five.clone());
+            other.add_replacement(y.clone(), three.clone());
+            branch.import_replacements(&other)?;
+            assert!(!Arc::ptr_eq(&parent.table, &branch.table));
+            assert_eq!(branch.signature(), other.signature());
+            assert_eq!(branch.apply_replacements(&x)?, five);
+            assert_eq!(parent.apply_replacements(&x)?, three);
+            assert_eq!(parent.apply_replacements(&y)?, y);
+
+            parent.remove_replacements(&[x.hash()]);
+            assert!(parent.replacements().is_empty());
+            assert_eq!(sibling.apply_replacements(&x)?, three);
+            sibling.clear_replacements();
+            assert_eq!(sibling.signature(), parent.signature());
+            assert_eq!(branch.apply_replacements(&y)?, three);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_annotation_mode_is_local_to_one_branch() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let tagged = x.clone().annotate(std::iter::once(anno()))?;
+        let five = ctx.bvv(BitVec::from((5, 8)))?;
+        let mut parent = ReplacementSolver::new_with_options(ConcreteSolver::new(&ctx), false);
+        parent.add_replacement(tagged.clone(), five.clone());
+        let mut branch = parent.clone();
+        branch.set_ignore_annotations(true)?;
+        assert_eq!(branch.get_replacement(&x), Some(five.clone()));
+        assert_eq!(parent.get_replacement(&x), None);
+        assert_eq!(parent.get_replacement(&tagged), Some(five.clone()));
+        branch.remove_replacements(&[tagged.hash()]);
+        assert!(branch.replacements().is_empty());
+        assert_eq!(parent.get_replacement(&tagged), Some(five));
         Ok(())
     }
 
@@ -728,7 +855,7 @@ mod tests {
         assert_eq!(b.eval(&e)?, ctx.bvv(BitVec::from((42, 32)))?);
         assert_eq!(a.apply_replacements(&e)?.hash(), before.hash());
         a.remove_replacements(&[x.hash()]);
-        assert_eq!(a.apply_replacements(&e)?.hash(), e.replace_many_loose(&a.replacement_cache)?.hash());
+        assert_eq!(a.apply_replacements(&e)?.hash(), e.replace_many_loose(a.replacements())?.hash());
         a.clear_replacements();
         assert_eq!(a.apply_replacements(&e)?.hash(), e.hash());
         Ok(())
