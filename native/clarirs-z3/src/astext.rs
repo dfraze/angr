@@ -1,9 +1,14 @@
+use std::collections::HashMap;
 use std::ffi::CStr;
 
 use clarirs_core::{algorithms::walk, prelude::*};
 use regex::Regex;
 
-use crate::{Z3_AST_CACHE, Z3_CONTEXT, check_z3_error, rc::RcAst, require};
+use crate::{
+    Z3_AST_CACHE, Z3_CONTEXT, check_z3_error,
+    rc::{RcAst, RcParamSet},
+    require,
+};
 use z3_sys::*;
 
 #[cfg(test)]
@@ -103,14 +108,20 @@ fn decode_custom_unicode(input: &str) -> String {
 pub(crate) trait AstExtZ3<'c>: HasContext<'c> + Sized {
     fn to_z3(&self) -> Result<RcAst, ClarirsError>;
     fn from_z3(ctx: &'c Context<'c>, ast: impl Into<RcAst>) -> Result<Self, ClarirsError>;
-    fn simplify_z3(&self) -> Result<Self, ClarirsError>;
+    fn simplify_z3(&self) -> Result<Self, ClarirsError> {
+        self.simplify_z3_with(None)
+    }
+    fn simplify_z3_with(&self, params: Option<&RcParamSet>) -> Result<Self, ClarirsError>;
 }
 
 impl<'c> AstExtZ3<'c> for AstRef<'c> {
-    fn simplify_z3(&self) -> Result<Self, ClarirsError> {
+    fn simplify_z3_with(&self, params: Option<&RcParamSet>) -> Result<Self, ClarirsError> {
         let ast = self.simplify()?.to_z3()?;
         Z3_CONTEXT.with(|ctx| unsafe {
-            let simplified_ast = RcAst::try_from(Z3_simplify(*ctx, *ast))?;
+            let simplified_ast = RcAst::try_from(match params {
+                Some(params) => Z3_simplify_ex(*ctx, *ast, **params),
+                None => Z3_simplify(*ctx, *ast),
+            })?;
             Self::from_z3(self.context(), simplified_ast)
         })
     }
@@ -551,7 +562,71 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
     /// few kinds that span sorts (`Ite`, uninterpreted constants, numerals) pick
     /// the result sort from the Z3 sort kind.
     fn from_z3(ctx: &'c Context<'c>, ast: impl Into<RcAst>) -> Result<Self, ClarirsError> {
-        let ast = ast.into();
+        FromZ3 {
+            ctx,
+            built: HashMap::new(),
+        }
+        .convert(ast.into())
+    }
+}
+
+/// Scratch space for a single conversion. A Z3 expression is a DAG: a node
+/// such as the previous round of a calculation may be used many times.
+/// Keep the root alive while using its descendants' raw pointers as keys.
+struct FromZ3<'c> {
+    ctx: &'c Context<'c>,
+    built: HashMap<Z3_ast, AstRef<'c>>,
+}
+
+impl<'c> FromZ3<'c> {
+    fn convert(mut self, root: RcAst) -> Result<AstRef<'c>, ClarirsError> {
+        Z3_CONTEXT.with(|&z3_ctx| unsafe {
+            // Most model results are individual numerals.
+            if Z3_get_ast_kind(z3_ctx, *root) == AstKind::Numeral {
+                return self.build(root);
+            }
+            let mut stack = vec![(root.clone(), false)];
+            while let Some((node, ready)) = stack.pop() {
+                if self.built.contains_key(&*node) {
+                    continue;
+                }
+                if !ready && Z3_get_ast_kind(z3_ctx, *node) == AstKind::App {
+                    let app = require(Z3_to_app(z3_ctx, *node))?;
+                    let count = Z3_get_app_num_args(z3_ctx, app);
+                    if count > 0 {
+                        // Postorder, visiting arguments in their original order.
+                        stack.push((node, true));
+                        for i in (0..count).rev() {
+                            let arg = require(Z3_get_app_arg(z3_ctx, app, i))?;
+                            if self.built.contains_key(&arg) {
+                                continue;
+                            }
+                            // Integer wrappers for strings and FP rounding
+                            // modes are decoded by the parent, not standalone.
+                            let sort = require(Z3_get_sort(z3_ctx, arg))?;
+                            if !matches!(
+                                Z3_get_sort_kind(z3_ctx, sort),
+                                SortKind::Int | SortKind::RoundingMode
+                            ) {
+                                stack.push((RcAst::try_from(arg)?, false));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let key = *node;
+                let result = self.build(node)?;
+                if key == *root {
+                    return Ok(result);
+                }
+                self.built.insert(key, result);
+            }
+            Err(ClarirsError::EmptyTraversal)
+        })
+    }
+
+    fn build(&self, ast: RcAst) -> Result<AstRef<'c>, ClarirsError> {
+        let ctx = self.ctx;
         Z3_CONTEXT.with(|z3_ctx| unsafe {
             let z3_ctx = *z3_ctx;
             match Z3_get_ast_kind(z3_ctx, *ast) {
@@ -595,7 +670,14 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
                     let decl = require(Z3_get_app_decl(z3_ctx, app))?;
                     let decl_kind = Z3_get_decl_kind(z3_ctx, decl);
                     let arg_raw = |i| RcAst::try_from(Z3_get_app_arg(z3_ctx, app, i));
-                    let arg = |i| AstRef::from_z3(ctx, arg_raw(i)?);
+                    let arg = |i| {
+                        let raw = require(Z3_get_app_arg(z3_ctx, app, i))?;
+                        self.built.get(&raw).cloned().ok_or_else(|| {
+                            ClarirsError::ConversionError(format!(
+                                "missing argument {i} for {decl_kind:?}"
+                            ))
+                        })
+                    };
                     let rm = |i| parse_fprm_from_z3(z3_ctx, *arg_raw(i)?);
 
                     match decl_kind {
@@ -1004,6 +1086,53 @@ mod cache_tests {
 
     use super::AstExtZ3;
     use crate::Z3_AST_CACHE;
+
+    #[test]
+    fn from_z3_preserves_shared_rounds() -> Result<(), ClarirsError> {
+        let source = Context::new();
+        let shift = source.bvv(BitVec::from((13, 32)))?;
+        let mut word = source.bvs("seed", 32)?;
+        // Each round uses the previous round twice. Expanding this DAG as a
+        // tree would visit the seed 2^32 times.
+        for _ in 0..32 {
+            word = source.xor2(&word, source.lshr(&word, &shift)?)?;
+        }
+        let z3 = word.to_z3()?;
+        // A conversion into a different context cannot reuse source ASTs.
+        let dest = Context::new();
+        let mut rebuilt = AstRef::from_z3(&dest, &z3)?;
+        for _ in 0..32 {
+            let AstOp::Xor(args) = rebuilt.op() else {
+                panic!("expected xor")
+            };
+            let AstOp::LShR(previous, amount) = args[1].op() else {
+                panic!("expected shift")
+            };
+            assert!(std::sync::Arc::ptr_eq(&args[0], previous));
+            assert_eq!(amount, &dest.bvv(BitVec::from((13, 32)))?);
+            rebuilt = previous.clone();
+        }
+        assert_eq!(rebuilt, dest.bvs("seed", 32)?);
+        assert!(std::ptr::eq(rebuilt.context(), &dest));
+        Ok(())
+    }
+
+    #[test]
+    fn from_z3_handles_deep_expressions() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let step = ctx.bvv(BitVec::from((1, 32)))?;
+        let mut terms = vec![ctx.bvs("counter", 32)?];
+        for _ in 0..1024 {
+            terms.push(ctx.sub(terms.last().unwrap(), &step)?);
+        }
+        let root = terms.last().unwrap();
+        let rebuilt = AstRef::from_z3(&ctx, root.to_z3()?)?;
+        assert_eq!(&rebuilt, root);
+        // Release the test's own chain from the top as well.
+        drop(rebuilt);
+        while terms.pop().is_some() {}
+        Ok(())
+    }
 
     #[test]
     fn subterm_entries_live_while_root_is_held() -> Result<(), ClarirsError> {
