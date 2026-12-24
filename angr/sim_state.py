@@ -485,15 +485,15 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
         if self.supports_inspect:
             inspector = self.inspect
             if (
-                type(inspector) is _sim_inspector_cls()
+                type(inspector) is (_SIM_INSPECTOR_CLS or _sim_inspector_cls())
                 and event_type in inspector.event_types
                 and not inspector._breakpoints.get(event_type)
-                and _inspect_attributes.issuperset(kwargs)
+                and (not kwargs or _inspect_attributes.issuperset(kwargs))
             ):
                 # Publish validated event fields in bulk. Leave callbacks and invalid
                 # attributes to SimInspector.action, including its normal error path.
                 if kwargs:
-                    vars(inspector.attrs).update(kwargs)
+                    inspector.attrs.__dict__.update(kwargs)
                 if inspector.action_attrs_set:
                     object.__setattr__(inspector, "action_attrs_set", False)
             else:

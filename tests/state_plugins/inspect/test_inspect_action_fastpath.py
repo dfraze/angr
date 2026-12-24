@@ -29,6 +29,30 @@ class TestInspectActionFastPath(TestCase):
         with self.assertRaises(ValueError):
             s._inspect("expr", BP_BEFORE, not_an_attr=1)
 
+    def test_empty_events_and_inspector_subclasses(self):
+        state = self._state()
+        old = state.inspect.attrs
+        old.statement = 3
+        state.inspect.action_attrs_set = True
+        state._inspect("instruction", BP_AFTER)
+        assert state.inspect.attrs is old and old.statement == 3
+        assert not state.inspect.action_attrs_set
+        with self.assertRaises(KeyError):
+            state._inspect("missing_event", BP_BEFORE)
+
+        calls = []
+
+        class Recorder(SimInspector):
+            def action(self, event_type, when, **kwargs):
+                calls.append((event_type, when, kwargs))
+                return super().action(event_type, when, **kwargs)
+
+        state.register_plugin("inspect", Recorder())
+        state._inspect("instruction", BP_BEFORE)
+        state._inspect("statement", BP_AFTER, statement=5)
+        assert calls == [("instruction", BP_BEFORE, {}), ("statement", BP_AFTER, {"statement": 5})]
+        assert state.inspect.attrs.statement == 5
+
     def test_breakpoint_still_fires_and_can_override(self):
         s = self._state()
         hits = []
