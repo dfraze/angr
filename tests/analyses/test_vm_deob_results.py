@@ -17,6 +17,7 @@ from angr.analyses.cfg.cfg_vm_deobfuscation import CFGVMDeobfuscation
 from angr.analyses.cfg.vm_cfg_model import VMCFGModel
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
 from angr.analyses.cfg.vm_exploration_memo import ExplorationMemo
+from angr.analyses.vm_deobfuscation import vm_deobfuscation as vm
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation
 from angr.engines.successors import SimSuccessors
 from angr.knowledge_plugins.cfg.block_id import BlockID
@@ -46,6 +47,148 @@ def _deobfuscated_cfg(proj):
 
 
 class TestVMDeobfuscationResults(unittest.TestCase):
+    def test_exploration_gc_restores_caller_policy(self):
+        analysis = mock.Mock()
+        analysis.project.vm_deob_gc_freeze_passes = True
+        kwargs = {"exploration_memo": object()}
+        seen = []
+
+        def symbolify_exprs(_analysis, *, exploration_memo, fail=False):
+            seen.append(vm.gc.get_threshold())
+            if fail:
+                raise _Stop
+            return exploration_memo
+
+        with (
+            mock.patch.object(vm, "gc") as collector,
+            mock.patch.object(vm, "sys") as system,
+            mock.patch.object(vm.threading, "active_count") as threads,
+        ):
+            system.implementation.name = "cpython"
+            threads.return_value = 1
+            collector.get_freeze_count.return_value = 0
+            collector.isenabled.return_value = True
+            default = (700, 10, 10)
+            collector.get_threshold.return_value = default
+
+            def set_threshold(*levels):
+                collector.get_threshold.return_value = levels
+
+            collector.set_threshold.side_effect = set_threshold
+            result = vm._call_with_frozen_heap(symbolify_exprs, (analysis,), kwargs)
+            assert result is kwargs["exploration_memo"]
+            assert collector.get_threshold() == default
+            collector.get_freeze_count.return_value = 375
+            with self.assertRaises(_Stop):
+                vm._call_with_frozen_heap(symbolify_exprs, (analysis,), {**kwargs, "fail": True})
+            assert collector.get_threshold() == default
+            assert seen == [(7000, 10, 100)] * 2
+            collector.freeze.assert_not_called()
+            collector.unfreeze.assert_not_called()
+            collector.set_threshold.reset_mock()
+
+            vm._call_with_frozen_heap(symbolify_exprs, (analysis,), {"exploration_memo": None})
+            for custom, workers, enabled, opt_in in (
+                ((999, 9, 9), 1, True, True),
+                (default, 2, True, True),
+                (default, 1, False, True),
+                (default, 1, True, False),
+            ):
+                collector.get_threshold.return_value = custom
+                threads.return_value = workers
+                collector.isenabled.return_value = enabled
+                analysis.project.vm_deob_gc_freeze_passes = opt_in
+                vm._call_with_frozen_heap(symbolify_exprs, (analysis,), kwargs)
+                assert seen[-1] == custom
+            collector.set_threshold.assert_not_called()
+
+    def test_symbolizer_heap_lifetime(self):
+        def symbolizer(changing_policy=False):
+            assert vm.gc.get_threshold() == (7000, 10, 100)
+            if changing_policy:
+                vm.gc.set_threshold(1234, 5, 9)
+                return
+            raise _Stop
+
+        with (
+            mock.patch.object(vm, "gc") as collector,
+            mock.patch.object(vm, "sys") as system,
+            mock.patch.object(vm.threading, "active_count", return_value=1),
+        ):
+            system.implementation.name = "cpython"
+            collector.isenabled.return_value = True
+            default = (700, 10, 10)
+            collector.get_threshold.return_value = default
+
+            def set_threshold(*levels):
+                collector.get_threshold.return_value = levels
+
+            collector.set_threshold.side_effect = set_threshold
+            for frozen in (0, 375):
+                collector.get_freeze_count.return_value = frozen
+                with self.assertRaises(_Stop):
+                    vm._call_with_frozen_heap(symbolizer, (), {})
+                assert collector.get_threshold() == default
+            collector.freeze.assert_not_called()
+            collector.unfreeze.assert_not_called()
+            # A callback that changes the policy while the pass runs owns its change.
+            vm._call_with_frozen_heap(symbolizer, (), {"changing_policy": True})
+            assert collector.get_threshold() == (1234, 5, 9)
+
+    def test_pre_frozen_analysis_keeps_one_collection_policy(self):
+        analysis = mock.Mock()
+        project = analysis.project
+        project.vm_deob_gc_freeze_passes = True
+        project.vm_deobfuscation = project.manage_callstack = False
+        project.kb.cfgs.cfgs = {"original": 1}
+        default = (700, 10, 10)
+        spaced = (7000, 10, 100)
+
+        @vm._restores_project_state
+        def run(owner, expected, *, fail=False):
+            assert vm.gc.get_threshold() == expected
+            owner.project.vm_deobfuscation = owner.project.manage_callstack = True
+            owner.project.kb.cfgs.cfgs = {}
+
+            def symbolizer():
+                return vm.gc.get_threshold()
+
+            if fail:
+                raise _Stop
+            return vm._call_with_frozen_heap(symbolizer, (), {})
+
+        with (
+            mock.patch.object(vm, "gc") as collector,
+            mock.patch.object(vm, "sys") as system,
+            mock.patch.object(vm.threading, "active_count", return_value=1),
+        ):
+            system.implementation.name = "cpython"
+            collector.isenabled.return_value = True
+            collector.get_freeze_count.return_value = 375
+            collector.get_threshold.return_value = default
+
+            def set_threshold(*levels):
+                collector.get_threshold.return_value = levels
+
+            collector.set_threshold.side_effect = set_threshold
+            assert run(analysis, spaced) == spaced
+            assert collector.set_threshold.call_args_list == [mock.call(*spaced), mock.call(*default)]
+            with self.assertRaises(_Stop):
+                run(analysis, spaced, fail=True)
+            assert collector.get_threshold() == default
+            assert project.kb.cfgs.cfgs == {"original": 1}
+            assert not project.vm_deobfuscation and not project.manage_callstack
+            collector.freeze.assert_not_called()
+            collector.unfreeze.assert_not_called()
+
+            for custom, frozen, enabled in ((default, 0, True), (default, 375, False), ((1234, 5, 9), 375, True)):
+                collector.get_threshold.return_value = custom
+                collector.get_freeze_count.return_value = frozen
+                project.vm_deob_gc_freeze_passes = enabled
+                with self.assertRaises(_Stop):
+                    run(analysis, custom, fail=True)
+                assert collector.get_threshold() == custom
+
     def test_transfer_private_successor(self):
         proj = angr.load_shellcode(CODE, "AMD64", load_address=0x1000)
         analysis = CFGVMDeobfuscation.__new__(CFGVMDeobfuscation)

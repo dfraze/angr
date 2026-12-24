@@ -10,6 +10,8 @@ import operator
 import os
 import pickle
 import re
+import sys
+import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable
@@ -832,19 +834,45 @@ def _check_vex_tmps(result, name):
             raise DanglingTmpError(name, node.addr, getattr(node, "block_id", None), idx, tmp, stmt)
 
 
+def _call_with_spaced_collections(func, args, kwargs):
+    """Reduce repeated scans of the live graph and states between full collections."""
+    original = gc.get_threshold()
+    if (
+        sys.implementation.name != "cpython"
+        or original != (700, 10, 10)
+        or not gc.isenabled()
+        or threading.active_count() != 1
+    ):
+        return func(*args, **kwargs)
+
+    # Keep cyclic collection enabled. There are explicit full collections
+    # between rounds, after dropping the old graph and its solver states.
+    thresholds = (7000, 10, 100)
+    gc.set_threshold(*thresholds)
+    try:
+        return func(*args, **kwargs)
+    finally:
+        if gc.get_threshold() == thresholds:
+            gc.set_threshold(*original)
+
+
 def _call_with_frozen_heap(func, args, kwargs):
     """
-    Run a top-level pass with the existing objects moved to the permanent generation of the GC.
-    We unfreeze the existing objects after the pass.
-    Set `project.vm_deob_gc_freeze_passes` to False to disable the freezing.
+    Avoid rescanning the long-lived objects of a top-level analysis pass.
+    Set `project.vm_deob_gc_freeze_passes` to False to leave the GC policy alone.
     """
     global _gc_frozen
     self = args[0] if args else None
-    if (
-        _gc_frozen
-        or func.__name__ in _GC_COLLECTING_PASSES
-        or not _project_bool_attr(getattr(self, "project", None), "vm_deob_gc_freeze_passes", True)
+    if _gc_frozen or not _project_bool_attr(getattr(self, "project", None), "vm_deob_gc_freeze_passes", True):
+        return func(*args, **kwargs)
+    # The symbolizer and memoized exploration already have explicit collection
+    # boundaries. Neither should freeze old states. Some CPython builds start
+    # with a populated permanent generation, which we must never unfreeze.
+    if func.__name__ == "symbolizer" or (
+        func.__name__ == "symbolify_exprs" and kwargs.get("exploration_memo") is not None
     ):
+        return _call_with_spaced_collections(func, args, kwargs)
+    if func.__name__ in ("data_sensitive_graph", "symbolify_exprs") or gc.get_freeze_count():
         return func(*args, **kwargs)
     _gc_frozen = True
     gc.freeze()
@@ -875,9 +903,6 @@ def _rss_bytes():
 
 _gc_frozen = False
 _gc_full_rss = [None]
-# We do not freeze the heap for these passes. Exploration replaces exploration-memo records while it runs, and frozen
-# records would stay until the pass ends.
-_GC_COLLECTING_PASSES = frozenset({"data_sensitive_graph", "symbolify_exprs", "symbolizer"})
 
 # diskgen
 _DEFAULT_SEMANTICALLY_SAME_BRANCH_POINTS = frozenset({0x7FF74DB5F1EB})
@@ -1011,6 +1036,17 @@ def _restores_project_state(init):
         vm_deobfuscation = project.vm_deobfuscation
         manage_callstack = project.manage_callstack
         try:
+            # We cannot selectively unfreeze our graph on a pre-frozen heap.
+            # Keep the same thresholds across adjacent passes. Resetting them
+            # between passes can immediately collect the graph we are about to
+            # release, followed by another full scan at the round boundary.
+            if (
+                not _gc_frozen
+                and sys.implementation.name == "cpython"
+                and _project_bool_attr(project, "vm_deob_gc_freeze_passes", True)
+                and gc.get_freeze_count()
+            ):
+                return _call_with_spaced_collections(init, (self, *args), kwargs)
             return init(self, *args, **kwargs)
         finally:
             project.vm_deobfuscation = vm_deobfuscation
