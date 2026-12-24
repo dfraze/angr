@@ -6,9 +6,11 @@ pub mod graph;
 pub mod jobs;
 pub mod mirror;
 pub mod normalize;
+pub(crate) mod parallel;
 pub mod post;
 pub mod returning;
 pub mod scan;
+pub(crate) mod simd;
 
 use pyo3::prelude::*;
 

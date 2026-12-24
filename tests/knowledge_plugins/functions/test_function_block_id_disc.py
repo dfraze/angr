@@ -12,6 +12,8 @@ from angr.codenode import BlockNode
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.knowledge_plugins.cfg.cfg_node import CFGENode
 from angr.knowledge_plugins.functions import Function
+from angr.knowledge_plugins.functions.function_index import FunctionIndex
+from angr.knowledge_plugins.functions.function_parser import FunctionParser
 
 
 def _func(addr: int = 0x1000) -> Function:
@@ -50,6 +52,18 @@ class TestFunctionBlockIdDisc(unittest.TestCase):
             assert nodes == {vpc1, None}
             assert f.has_node(BlockNode(0x1000, 4, block_id=vpc1))
             assert f._graph.to_bytes()[0] == 0x82
+
+    def test_batch_eviction_keeps_interned_ids_resident(self):
+        func = _func()
+        block = BlockNode(func.addr, 4, block_id=BlockID(func.addr, None, "normal", vm_vpc=1))
+        func.transit_to(block, BlockNode(func.addr + 4, 4))
+        order = {func.addr: None}
+        func._dirty = True
+        assert FunctionIndex()._initial_victims({func.addr: func}, order, 1, Function) is None
+        assert list(order) == [func.addr]
+        assert not func.evicted and func.dirty
+        with self.assertRaisesRegex(NotImplementedError, "block IDs"):
+            FunctionParser.serialize_batch([func])
 
     def test_no_block_id_unchanged(self):
         func = _func()

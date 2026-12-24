@@ -6,10 +6,12 @@ __package__ = __package__ or "tests.knowledge_plugins.cfg"  # pylint:disable=red
 
 import os
 import pickle
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import lmdb
@@ -29,6 +31,20 @@ test_location = os.path.join(bin_location, "tests")
 
 class TestCfgGraph(unittest.TestCase):
     """The packed Rust store."""
+
+    def test_scan_record_crosses_window(self):
+        graph = CfgGraph(window_shift=8)
+        start = 0x1FE
+        idx, created = graph.add_node_rec(start, 5, start, start, b"\x02\x03", False, False, None, 0, None, None, None)
+        assert created
+        for g in (graph, graph.copy()):
+            assert g.nodes_intersecting(0x200, 0x201) == [idx]
+            assert g.nodes_intersecting(0x203, 0x204) == []
+            assert g.first_keys_containing(0x200, start, False, True) == [(start, 5)]
+            assert g.funcs_with_last_ins_at([0x200], 8) == [start]
+
+        graph.add_node_rec(0x240, -1, None, 0, b"", False, False, None, 0, None, None, None)
+        assert graph.nodes_intersecting(0x241, 0x242) is None
 
     def test_nodes_edges_degrees(self):
         g = CfgGraph()
@@ -273,6 +289,22 @@ def _node_recs(m: CFGModel):
 
 
 class TestPagedCfgGraph(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and sys.maxsize > 2**32, "64-bit Linux LMDB mapping")
+    def test_paging_map_hint_preserves_open_transactions(self):
+        binary = os.path.join(test_location, "x86_64", "fauxware")
+        project = angr.Project(binary, auto_load_libs=False)
+        rtdb = project.kb.rtdb
+        size = 32 * 1024 * 1024
+        SpillingCFG(rtdb=rtdb, segment_budget=size)
+        assert rtdb._lmdb_env is None
+        db = rtdb.open_db("maptest")
+        with rtdb.begin_txn(db, write=True) as txn:
+            assert rtdb._lmdb_env.info()["map_size"] == size
+            txn.put(b"k", b"v")
+            SpillingCFG(rtdb=rtdb, segment_budget=size * 2)
+            assert rtdb._lmdb_env.info()["map_size"] == size
+            assert txn.get(b"k") == b"v"
+
     """Segmented layout, cross-segment edges, paging backends, promotion and round trips."""
 
     @staticmethod
@@ -384,6 +416,55 @@ class TestPagedCfgGraph(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "re-entrant"):
             self._populate(g)
 
+    def test_background_flush_and_retry(self):
+        class _Backend(_DictBackend):
+            fail = True
+
+            def put_many(self, items):
+                if self.fail:
+                    raise OSError("write failed")
+                super().put_many(items)
+
+        backend = _Backend()
+        g = CfgGraph(window_shift=4)
+        g.attach_backend(backend, 1 << 20, use_buffers=True)
+        ids = self._populate(g)
+        with ThreadPoolExecutor(1) as writer:
+            with self.assertRaisesRegex(Exception, "write failed"):
+                writer.submit(g.compact_and_flush).result()
+            backend.fail = False
+            writer.submit(g.compact_and_flush).result()
+        assert len(backend.blobs) == 3
+        g.remove_node(ids[0x18])
+        expected = self._snapshot(g)
+        g.flush()
+        g.evict_all()
+        assert self._snapshot(g) == expected
+
+    def test_segment_store_retries_the_whole_batch(self):
+        binary = os.path.join(test_location, "x86_64", "fauxware")
+        proj = angr.Project(binary, auto_load_libs=False)
+        db = proj.kb.rtdb
+        store = CFGSegmentStore(db)
+        store.put(2, b"old")
+        items = [(2, memoryview(b"new")), (1, b"second")]
+        first = mock.MagicMock()
+        cursor = first.__enter__.return_value.cursor.return_value.__enter__.return_value
+
+        def fail_after_one(batch):
+            assert next(iter(batch)) == (store._key(2), b"new")
+            raise lmdb.MapFullError
+
+        cursor.putmulti.side_effect = fail_after_one
+        with (
+            mock.patch.object(db, "begin_txn", side_effect=[first, db.begin_txn(store._open(), write=True)]),
+            mock.patch.object(db, "increase_lmdb_map_size", return_value=True) as grow,
+        ):
+            store.put_many(items)
+        grow.assert_called_once_with()
+        assert store.get(2) == b"new"
+        assert store.get(1) == b"second"
+
     def test_segment_store_put_does_not_retry_forever(self):
         binary = os.path.join(test_location, "x86_64", "fauxware")
         proj = angr.Project(binary, auto_load_libs=False)
@@ -395,6 +476,56 @@ class TestPagedCfgGraph(unittest.TestCase):
         ):
             store.put(0, b"x")
         assert grow.call_count == 1
+
+    def test_packed_pages_export_and_reload_like_normal_segments(self):
+        g = CfgGraph(window_shift=4)
+        backend = _DictBackend()
+        g.attach_backend(backend, 1 << 20, use_buffers=True, packed=True)
+        ids = self._populate(g)
+        wide = g.add_node(0xFFFF_FFFF_FFFF_FFF0, 7)[0]
+        g.set_node_func(wide, 1 << 63)
+        g.set_node_ins(wide, 0x1_0000_0000, b"\x03\x04")
+        g.set_node_name(wide, "wide")
+        g.add_edge(wide, ids[0x2], PRESENT_INS_ADDR, None, (1 << 63) + 7)
+        g.add_node(0x14, 3)
+        g.compact_and_flush()
+        expected = self._snapshot(g)
+        blobs = g.to_blobs()
+        assert list(backend.blobs.values()) != blobs[1]
+        g.evict_all()
+        assert g.to_blobs() == blobs
+        assert self._snapshot(g) == expected
+        assert g.node_ins(wide) == (0x1_0000_0000, b"\x03\x04")
+        assert g.node_func(wide) == 1 << 63
+        assert g.first_node_and_func_at_addr(0xFFFF_FFFF_FFFF_FFF0) == (wide, 1 << 63)
+        assert g.first_node_and_func_at_addr(0x14) == (ids[0x14], g.node_func(ids[0x14]))
+        assert g.first_node_and_func_at_addr(0x8000) is None
+        # Uncompacted edits may mix ordinary and packed pages in one store.
+        g.remove_node(ids[0x18])
+        expected = self._snapshot(g)
+        blobs = g.to_blobs()
+        g.evict_all()
+        assert g.to_blobs() == blobs
+        assert self._snapshot(g) == expected
+
+    def test_opt_in_backend_can_keep_readonly_views_after_flush(self):
+        views = []
+
+        class _ViewBackend(_DictBackend):
+            def put_many(self, items):
+                views.extend(data for _, data in items)
+                super().put_many(items)
+
+        g = CfgGraph(window_shift=4)
+        backend = _ViewBackend()
+        g.attach_backend(backend, 1 << 20, use_buffers=True)
+        self._populate(g)
+        g.flush()
+        expected = list(backend.blobs.values())
+        assert len(views) == len(expected) == 3
+        assert all(isinstance(v, memoryview) and v.readonly for v in views)
+        g.detach_backend()
+        assert [bytes(v) for v in views] == expected
 
     def test_concurrent_reader_during_backend_call(self):
         # py-lmdb releases the GIL inside put/get; a reader on another thread must wait, not raise
@@ -498,6 +629,7 @@ class TestPagedCfgGraph(unittest.TestCase):
         # the default budget is 32 bytes per byte of code, up to 1 GiB
         with mock.patch.object(angr.Project, "executable_bytes", return_value=16 * 1024 * 1024):
             assert ref_proj.get_cfg_segment_budget() == 512 * 1024 * 1024
+            assert proj.get_cfg_segment_budget() == 1
         with mock.patch.object(angr.Project, "executable_bytes", return_value=64 * 1024 * 1024):
             assert ref_proj.get_cfg_segment_budget() == 1024 * 1024 * 1024
         resident = angr.Project(binary, auto_load_libs=False, cache_limits={"cfg_segment_bytes": None})

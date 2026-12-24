@@ -10,7 +10,8 @@ import threading
 import weakref
 from collections import OrderedDict, UserDict
 from collections.abc import Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import cle
 import lmdb
@@ -25,6 +26,8 @@ from angr.knowledge_plugins.native_addr import MAX_ADDR, addr_overflow, clamp_ir
 from angr.knowledge_plugins.plugin import KnowledgeBasePlugin
 from angr.protos import function_pb2
 from angr.rustylib import function_record
+from angr.rustylib.cfg.funcs import FunctionsBuilder
+from angr.rustylib.function_core import FunctionCore, FunctionIndex, FunctionRows, SpillTable
 from angr.rustylib.function_graph import FunctionGraph, NodeKind
 from angr.rustylib.recovery_functions import CallGraph as NativeCallGraph  # pylint:disable=import-error
 from angr.utils.smart_cache import SmartLRUCache
@@ -263,6 +266,87 @@ class FunctionDict(FunctionDictBase[K], collections.abc.MutableMapping[K, Functi
         return f"<FunctionDict: {len(self.data)} functions>"
 
 
+class _FunctionBatch(collections.abc.MutableMapping[int, Function]):
+    """Private records for a single fresh build, exposed as ordinary Functions.
+
+    Indexing, the final native passes and the initial LMDB write can use the
+    core directly. A Python lookup promotes that record before returning it.
+    At batch exit the surviving cache entries are all ordinary Functions.
+    """
+
+    def __init__(self, manager, info, default_info):
+        self.manager = manager
+        self.info = info
+        self.default_info = default_info
+        self.raw: dict[int, Any] = {}
+        self.rows = FunctionRows()
+        self._lock = threading.RLock()
+
+    def metadata(self, addr):
+        return self.info.get(addr, self.default_info)
+
+    def publish(self, addr, core):
+        f = Function.__new__(Function)
+        f._init_py_slots(self.manager)
+        f._info = self.metadata(addr)
+        if type(core) is int:
+            self.rows.promote_into(core, f)
+        else:
+            f._take_record(core)
+        return f
+
+    def address(self, record):
+        return self.rows.address(record) if type(record) is int else record.addr
+
+    def record(self, addr):
+        func = self.raw[addr]
+        if type(func) is int:
+            with self._lock:
+                func = self.raw[addr]
+                if type(func) is int:
+                    self.raw[addr] = func = self.rows.promote(func)
+        return func
+
+    def __getitem__(self, addr: int, /) -> Function:
+        func = self.raw[addr]
+        if type(func) in (int, FunctionCore):
+            with self._lock:
+                func = self.raw[addr]
+                if type(func) in (int, FunctionCore):
+                    self.raw[addr] = func = self.publish(addr, func)
+        return cast(Function, func)
+
+    def __setitem__(self, addr, func):
+        self.raw[addr] = func
+
+    def __delitem__(self, addr):
+        del self.raw[addr]
+
+    def __iter__(self):
+        return iter(self.raw)
+
+    def __contains__(self, addr):
+        return addr in self.raw
+
+    def __len__(self):
+        return len(self.raw)
+
+    def retire_private(self, spilled, keys):
+        """Drop unobserved rows in order and yield public records to the normal eviction path."""
+        i = 0
+        while (i := FunctionRows._drop_private(self.raw, spilled, keys, i)) < len(keys):
+            yield keys[i]
+            i += 1
+
+    def finish(self):
+        with self._lock:
+            for addr, func in self.raw.items():
+                if type(func) in (int, FunctionCore):
+                    self.raw[addr] = self.publish(addr, func)
+            self.rows.finish()
+            return self.raw
+
+
 class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
     """
     SpillingFunctionDict extends FunctionDict with LRU caching and LMDB spilling. This class keeps only the most
@@ -314,12 +398,13 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
 
         self._cache_limit: int = cache_limit
         self.rtdb: RuntimeDb = rtdb
-        self._lru_order: OrderedDict[K, None] = OrderedDict()
+        self._lru_order: dict[K, None] = OrderedDict()
         self._spilled_keys: set[K] = set()
 
         self._meta_func_cache: LRUCache[K, Function] = SmartLRUCache(
             maxsize=cache_limit, evict=self._meta_func_cache_evicted
         )
+        self._spill = SpillTable()
         self._funcsdb: str | None = None
         self._db_batch_size: int = db_batch_size
         self._eviction_enabled: bool = True
@@ -388,6 +473,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
         )
 
         self._meta_func_cache = SmartLRUCache(maxsize=self._cache_limit, evict=self._meta_func_cache_evicted)
+        self._spill = SpillTable()
         self._funcsdb = None
         self._eviction_enabled = True
         self._loading_from_lmdb = False
@@ -430,6 +516,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
 
             # Copy any remaining spilled addresses and their LMDB data
             if self._spilled_keys and self._funcsdb is not None:
+                new_dict._spill = self._spill
                 new_dict._init_lmdb()
                 with (
                     self.rtdb.begin_txn(self._funcsdb) as src_txn,
@@ -460,7 +547,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
 
     def __contains__(self, item) -> bool:
         # Check both in-memory and spilled
-        return super().__contains__(item) or item in self._spilled_keys
+        return item in self.data or item in self._spilled_keys
 
     # UserDict.__iter__ would only see the cached functions
     def __iter__(self) -> Iterator[K]:
@@ -581,7 +668,9 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                 value = txn.get(str(addr).encode("utf-8"))
             if value is not None:
                 return FunctionParser.local_block_specs_from_serialized(
-                    value, self._backref, self._backref._kb._project if self._backref is not None else None
+                    self._spill.read(value),
+                    self._backref,
+                    self._backref._kb._project if self._backref is not None else None,
                 )
         raise KeyError(addr)
 
@@ -599,7 +688,9 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                 value = txn.get(str(addr).encode("utf-8"))
             if value is not None:
                 return FunctionParser.local_block_source_from_serialized(
-                    value, self._backref, self._backref._kb._project if self._backref is not None else None
+                    self._spill.read(value),
+                    self._backref,
+                    self._backref._kb._project if self._backref is not None else None,
                 )
         raise KeyError(addr)
 
@@ -614,7 +705,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
             return None
         with self._lock, self.rtdb.begin_txn(self._funcsdb) as txn:
             value = txn.get(str(addr).encode("utf-8"))
-        return None if value is None else FunctionParser.size_info_from_serialized(value)
+        return None if value is None else FunctionParser.size_info_from_serialized(self._spill.read(value))
 
     def read_graphs(self, addrs: list[K]) -> list[tuple[FunctionGraph, bool]]:
         """
@@ -634,7 +725,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                     out.append(None)
                     continue
                 cmsg = function_pb2.Function()  # type: ignore  # pylint:disable=no-member
-                cmsg.ParseFromString(value)
+                cmsg.ParseFromString(self._spill.read(value))
                 if not cmsg.graph_blob:
                     out.append(None)
                     continue
@@ -683,7 +774,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                         if value is None:
                             missing.append(addr)
                         else:
-                            txn.put(key, function_record.set_bool(value, self._ALIGNMENT_FIELD, True))
+                            txn.put(key, function_record.set_bool(self._spill.read(value), self._ALIGNMENT_FIELD, True))
                 break
             except lmdb.MapFullError:
                 if not self.rtdb.increase_lmdb_map_size():
@@ -755,7 +846,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
         return super().__len__() + len(self._spilled_keys)
 
     def is_cached(self, addr: K) -> bool:
-        return super().__contains__(addr)
+        return addr in self.data
 
     #
     # LRU Cache Management
@@ -766,7 +857,11 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
         Update the LRU order for a function (move to end = most recently used).
         """
         try:
-            self._lru_order.move_to_end(addr)
+            order = self._lru_order
+            if isinstance(order, OrderedDict):
+                order.move_to_end(addr)
+            else:
+                FunctionIndex._touch_order(order, addr)
         except KeyError:
             # not tracked, or popped by a concurrent eviction; (re-)insert as most recently used
             self._lru_order[addr] = None
@@ -780,7 +875,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
         if self._eviction_enabled and self._cache_limit is not None and self.cached_count > self._cache_limit:
             self._evict_lru()
 
-    def _evict_lru(self) -> bool:
+    def _evict_lru(self, *, bulk: bool = False) -> bool:
         """
         Evict functions until we're back under the cache limit.
 
@@ -793,12 +888,28 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                 # on to recently loaded functions (e.g. a small cache_limit with a large batch size would otherwise
                 # evict a function right after loading it)
                 n = min(self._db_batch_size, max(1, self.cached_count // 2))
-                if self._evict_n(n) == 0:
+                if bulk and n > 0:
+                    # Group whole batches without changing the surviving keys.
+                    excess = self.cached_count - self._cache_limit
+                    if self._funcsdb is None and self._cache_limit >= 2 * n and excess >= 8192:
+                        # Each ordinary iteration would remove exactly n functions
+                        # until the cache is at or below the limit. Sort their database
+                        # keys once, after choosing the same victims in LRU order.
+                        n *= (excess + n - 1) // n
+                    else:
+                        n *= max(1, min(4096 // n, self.cached_count // (2 * n), excess // n))
+                if self._evict_n(n, batch=bulk and n >= 256) == 0:
                     break
                 evicted_any = True
             return evicted_any
 
-    def _evict_n(self, n: int) -> int:
+    def _linked_order(self) -> OrderedDict[K, None]:
+        order = self._lru_order
+        if not isinstance(order, OrderedDict):
+            self._lru_order = order = OrderedDict.fromkeys(order)
+        return order
+
+    def _evict_n(self, n: int, *, batch: bool = False) -> int:
         """
         Evict n least recently used functions to LMDB.
 
@@ -811,16 +922,35 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
         if not self._lru_order:
             return 0
 
-        records: list[tuple[bytes, bytes]] = []
+        staged = self.data if batch and isinstance(self.data, _FunctionBatch) else None
+        data = staged.raw if staged is not None else self.data
+        keys: list[bytes] = []
+        values: list[bytes] = []
         evicting = []
         saving = []
+        sizing = []
+        ordered_keys: list[bytes] | None = None
+        index = self._index
+        if (
+            staged is not None
+            and n >= 4096
+            and self._funcsdb is None
+            and type(self) is SpillingFunctionDict
+            and type(self._lru_order) in (dict, OrderedDict)
+            and isinstance(index, FunctionIndex)
+        ):
+            initial = index._initial_victims(data, self._lru_order, n, Function, staged.rows)
+            if initial is not None:
+                evicting, saving, ordered_keys = initial
+
         error: Exception | None = None
         pinned = []
+        order = self._linked_order()
         # pop from the LRU front instead of iterating: no snapshot of _lru_order is needed, and a concurrent reader
         # that touches the LRU in the meantime cannot invalidate an iterator we no longer hold
         while len(evicting) < n:
             try:
-                lru_addr, lru_value = self._lru_order.popitem(last=False)
+                lru_addr, lru_value = order.popitem(last=False)
             except KeyError:
                 break  # emptied concurrently
             func = self.data.get(lru_addr)
@@ -836,52 +966,99 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
             func.evicted = True
             if func.dirty:
                 func._dirty = False
-                try:
-                    record = func.serialize_to_cmessage().SerializeToString()
-                except Exception as ex:  # pylint:disable=broad-exception-caught
-                    # The function stays in the cache
-                    func._dirty = True
-                    func.evicted = False
-                    self._lru_order[lru_addr] = None
-                    if isinstance(ex, RuntimeError):
-                        # Another thread is modifying the function
-                        continue
-                    # We raise the exception after we evict the functions before this function
-                    error = ex
-                    break
-                records.append((str(lru_addr).encode("utf-8"), record))
+                if not batch:
+                    try:
+                        record = func.serialize_to_cmessage().SerializeToString()
+                    except Exception as ex:  # pylint:disable=broad-exception-caught
+                        # The function stays in the cache
+                        func._dirty = True
+                        func.evicted = False
+                        self._lru_order[lru_addr] = None
+                        if isinstance(ex, RuntimeError):
+                            # Another thread is modifying the function
+                            continue
+                        # We raise the exception after we evict the functions before this function
+                        error = ex
+                        break
+                    keys.append(str(lru_addr).encode("utf-8"))
+                    values.append(record)
                 saving.append(func)
-            self._index.set_size_info(lru_addr, func.size, func.cyclomatic_complexity)
+            if batch and isinstance(index, FunctionIndex) and type(func) is Function and lru_addr == func.addr:
+                sizing.append(func)
+            else:
+                self._index.set_size_info(lru_addr, func.size, func.cyclomatic_complexity)
             evicting.append(lru_addr)
 
         # persist first, then drop from memory: a concurrent reader always finds a function either cached or
         # (spilled and present in LMDB), never in between
         for lru_addr, lru_value in reversed(pinned):
-            self._lru_order[lru_addr] = lru_value
-            self._lru_order.move_to_end(lru_addr, last=False)
-        if records:
+            order[lru_addr] = lru_value
+            order.move_to_end(lru_addr, last=False)
+        if saving or sizing:
             try:
-                self._save_to_lmdb(records)
-            except BaseException:
-                # No function was saved, so all functions stay in the cache
+                if sizing and isinstance(self._index, FunctionIndex):
+                    self._index.prepare_eviction(sizing)
+                    sizing.clear()
+                if saving and batch and self._funcsdb is None and len(saving) >= 8192:
+                    # Only a new database may contain unindexed records if a
+                    # later batch fails. All functions remain dirty and resident
+                    # on failure, so the next save overwrites those records.
+                    self._save_initial_batches(saving, ordered_keys)
+                else:
+                    if saving and batch:
+                        values = (
+                            FunctionParser.serialize_batch(saving, staged, _spill=self._spill)
+                            if staged is not None
+                            else FunctionParser.serialize_batch(saving)
+                        )
+                        keys = [
+                            str(staged.address(func) if staged is not None else func.addr).encode() for func in saving
+                        ]
+                    if keys:
+                        self._save_to_lmdb(keys, values)
+            except BaseException as failure:
+                # No function has been published as spilled. Keep all of them in the cache.
                 for func in saving:
-                    func._dirty = True
+                    if staged is not None and type(func) is int:
+                        # A reader could have promoted a row while we
+                        # were writing. Restore both views of the record.
+                        current = staged.raw.get(staged.address(func))
+                        if current is not None and type(current) is not int:
+                            current._dirty = True
+                        staged.rows.redirty(func)
+                    else:
+                        func._dirty = True
                 for lru_addr in reversed(evicting):
-                    func = self.data.get(lru_addr)
+                    func = data.get(lru_addr)
                     if func is not None:
-                        func.evicted = False
+                        if type(func) is not int:
+                            func.evicted = False
                         self._lru_order[lru_addr] = None
-                        self._lru_order.move_to_end(lru_addr, last=False)
+                        order.move_to_end(lru_addr, last=False)
+                if batch and not keys and isinstance(failure, Exception):
+                    # Re-run one at a time so a concurrent edit or a serialization failure has
+                    # the same recovery and error behavior as an ordinary eviction.
+                    return self._evict_n(n)
                 raise
         # We must drop our references so that they do not keep a function alive
         func = None
         saving.clear()
-        for lru_addr in evicting:
+        remaining = (
+            staged.retire_private(self._spilled_keys, evicting)
+            if staged is not None and ordered_keys is not None and type(self._spilled_keys) is set
+            else evicting
+        )
+        for lru_addr in remaining:
             self._spilled_keys.add(lru_addr)
             # The function is freed here if nothing else refers to the function
-            self.data.pop(lru_addr, None)
-            # We remove the weak reference if the function was freed
-            self._alive_function(lru_addr)
+            removed = data.pop(lru_addr, None)
+            if removed is not None and type(removed) not in (int, FunctionCore):
+                # The bulk builder inserts directly, without creating a weak
+                # reference for each record. Keep any surviving editable view.
+                if lru_addr not in self._alive:
+                    self._alive[lru_addr] = weakref.ref(removed)
+                del removed
+                self._alive_function(lru_addr)
 
         if error is not None:
             raise error
@@ -907,18 +1084,74 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
             self.rtdb.drop_db(self._funcsdb)
             self._funcsdb = None
 
-    def _save_to_lmdb(self, records: list[tuple[bytes, bytes]]) -> None:
+    def _save_initial_batches(self, funcs: list[Function], ordered_keys: list[bytes] | None = None) -> None:
+        """Overlap each initial database write with encoding the next batch on Rayon."""
+        if ordered_keys is None:
+            address = self.data.address if isinstance(self.data, _FunctionBatch) else lambda f: f.addr
+            pairs = sorted(((str(address(f)).encode(), f) for f in funcs), key=lambda pair: pair[0])
+            keys = [pair[0] for pair in pairs]
+            funcs = [pair[1] for pair in pairs]
+        else:
+            keys = ordered_keys
+        from concurrent.futures import ThreadPoolExecutor
+
+        from angr.knowledge_plugins.rtdb import RuntimeDb
+
+        pipeline = (
+            len(keys) >= 8192
+            and type(self.rtdb) is RuntimeDb
+            and os.environ.get("RAYON_NUM_THREADS") != "1"
+            and (ordered_keys is not None or all(type(f) in (Function, FunctionCore) for f in funcs))
+        )
+        # Large initial loads can amortize opening the transaction,
+        # handing off the GIL and merging dirty pages over a longer run
+        # of sorted keys. Keep at least four batches when widening.
+        batch_size = 16384 if len(keys) >= 65536 else 4096
+        with ThreadPoolExecutor(1, thread_name_prefix="angr-function-writer") as writer:
+            pending = None
+            for start in range(0, len(keys), batch_size):
+                batch_keys = keys[start : start + batch_size]
+                group = funcs[start : start + batch_size]
+                # Keep one write in flight. The input to the writer is
+                # immutable, and it never touches the recovery records.
+                # Observe the previous result before starting another
+                # transaction, including when the next encoding fails.
+                try:
+                    if isinstance(self.data, _FunctionBatch):
+                        values = FunctionParser.serialize_batch(group, self.data, _spill=self._spill)
+                    else:
+                        values = FunctionParser.serialize_batch(group)
+                finally:
+                    if pending is not None:
+                        pending.result()
+                        pending = None
+                if pipeline and start + batch_size < len(keys):
+                    try:
+                        pending = writer.submit(self._save_to_lmdb, batch_keys, values, ordered=True)
+                    except RuntimeError:
+                        # Thread creation may be disabled in an isolated interpreter or at shutdown.
+                        pipeline = False
+                    else:
+                        continue
+                self._save_to_lmdb(batch_keys, values, ordered=True)
+
+    def _save_to_lmdb(self, keys: list[bytes], values: list[bytes], *, ordered: bool = False) -> None:
         """
         Save the serialized records of multiple functions to LMDB.
         """
         self._init_lmdb()
         assert self._funcsdb is not None
-
         while True:
             try:
-                with self.rtdb.begin_txn(self._funcsdb, write=True) as txn:
-                    for key, value in records:
-                        txn.put(key, value)
+                with self.rtdb.begin_txn(self._funcsdb, write=True) as txn, txn.cursor() as cursor:
+                    # A fresh zip on each attempt also handles a MapFullError
+                    # raised after LMDB has consumed part of the iterator.
+                    if ordered and (not cursor.last() or cursor.key() < keys[0]):
+                        _, added = cursor.putmulti(zip(keys, values), append=True)
+                        if added != len(keys):
+                            cursor.putmulti(zip(keys, values))
+                    else:
+                        cursor.putmulti(zip(keys, values))
                 break
             except lmdb.MapFullError:
                 # Increase map size and retry
@@ -973,7 +1206,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                 return None
 
             cmsg = function_pb2.Function()  # type: ignore  # pylint:disable=no-member
-            cmsg.ParseFromString(value)
+            cmsg.ParseFromString(self._spill.read(value))
 
             # We must reconstruct the function after the transaction is closed
             func = Function.parse_from_cmessage(
@@ -1103,7 +1336,7 @@ class SpillingFunctionDict(UserDict[K, Function], FunctionDictBase[K]):
                 for addr in copy_addrs:
                     value = txn.get(str(addr).encode("utf-8"))
                     if value is not None:
-                        copied[addr] = value
+                        copied[addr] = self._spill.read(value)
 
         result: list[tuple[K, bytes, bool]] = []
         for addr in all_addrs:
@@ -1801,6 +2034,107 @@ class FunctionManager[K: (int, SootMethodDescriptor)](KnowledgeBasePlugin, colle
         for addr in addrs:
             fmap[addr].is_alignment = True
 
+    def _resident_recovery_store(self):
+        store = self._function_map
+        if (
+            type(self) is not FunctionManager
+            or type(store) is not SpillingFunctionDict
+            or store._eviction_enabled
+            or store._spilled_keys
+            or store._meta_func_cache
+        ):
+            return None
+        return store
+
+    def _staged_records(self):
+        store = self._resident_recovery_store()
+        if store is not None and type(store._lru_order) is dict and type(store.data) is _FunctionBatch:
+            return store.data.raw, store._lru_order, store.data.rows
+        return None
+
+    @overload
+    def _recovery_lookup(self, *, cores: Literal[False] = False) -> Callable[[K], Function]: ...
+
+    @overload
+    def _recovery_lookup(self, *, cores: bool) -> Callable[[K], FunctionCore]: ...
+
+    def _recovery_lookup(self, *, cores: bool = False) -> Callable[[K], FunctionCore]:
+        """Keep the normal LRU order during the final passes over a fresh, resident map."""
+        store = self._resident_recovery_store()
+        if store is None:
+            return self.get_by_addr
+        data = store.data
+        lookup = data.record if cores and isinstance(data, _FunctionBatch) else data.__getitem__
+        order = store._lru_order
+        touch = order.move_to_end if isinstance(order, OrderedDict) else lambda a: FunctionIndex._touch_order(order, a)
+
+        def get(addr):
+            try:
+                func = lookup(addr)
+                touch(addr)
+            except KeyError:
+                return self.get_by_addr(addr)
+            return func
+
+        return get
+
+    def _resident_functions(self, addresses: list[K]) -> tuple[list[Any], FunctionRows | None] | None:
+        """Collect ordinary functions in bulk, preserving lookup order for the next eviction."""
+        store = self._resident_recovery_store()
+        if store is None:
+            return None
+        data = store.data
+        staged = isinstance(data, _FunctionBatch)
+        raw = cast(dict[K, Any], data.raw) if staged else data
+        try:
+            funcs = [raw[a] for a in addresses]
+        except KeyError:
+            return None
+        if not all(
+            (staged and type(f) in (int, FunctionCore)) or (type(f) is Function and f._function_manager is self)
+            for f in funcs
+        ):
+            return None
+        return funcs, (data.rows if staged else None)
+
+    def _resident_alignment_chunk(self, addresses):
+        """Filter a private, fully resident batch and retain the records for classification."""
+        store = self._resident_recovery_store()
+        if store is None or type(store.data) is not _FunctionBatch:
+            return None
+        chunk = FunctionIndex._alignment_chunk(store.data.raw, addresses, Function, self, store.data.rows)
+        if chunk is None:
+            return None
+        # As in read_graphs(), inspecting the graph does not change recency.
+        _, candidates, graphs = chunk
+        return candidates, graphs, store.data.rows
+
+    def _touch_resident_functions(self, addresses: list[K]) -> None:
+        order = cast(SpillingFunctionDict[K], self._function_map)._lru_order
+        if isinstance(order, OrderedDict):
+            for addr in addresses:
+                order.move_to_end(addr)
+        else:
+            FunctionIndex._touch_all(order, addresses)
+
+    def _finish_resident_returns(self, addresses: list[K], unresolved: int | None = None) -> bool:
+        if (
+            isinstance(self._index, FunctionIndex)
+            and (funcs := self._resident_functions(addresses)) is not None
+            and self._index.finish_returns(funcs[0], unresolved, funcs[1])
+        ):
+            self._touch_resident_functions(addresses)
+            return True
+        return False
+
+    def _mark_resident_alignments(self, addresses: list[K], *, touch: bool = True) -> bool:
+        if isinstance(self._index, FunctionIndex) and (funcs := self._resident_functions(addresses)) is not None:
+            self._index.mark_alignments(funcs[0], FLAG_ALIGNMENT, funcs[1])
+            if touch:
+                self._touch_resident_functions(addresses)
+            return True
+        return False
+
     def get_by_name(self, name: str, check_previous_names: bool = False) -> Generator[Function]:
         for addr in self._index.addrs_by_name(name, check_previous_names):
             yield self._function_map.get(addr)
@@ -1839,6 +2173,26 @@ class FunctionManager[K: (int, SootMethodDescriptor)](KnowledgeBasePlugin, colle
     #
     # Bulk construction
     #
+
+    @contextmanager
+    def _batch_function_updates(self) -> Iterator[None]:
+        """Apply the LRU limit at the end of a bulk construction pass, including on error."""
+        store = self._function_map
+        if not isinstance(store, SpillingFunctionDict) or not store._eviction_enabled:
+            yield
+            return
+        store._eviction_enabled = False
+        try:
+            yield
+        finally:
+            store._eviction_enabled = True
+            try:
+                if store.cache_limit is not None and store.cached_count > store.cache_limit:
+                    store._evict_lru(bulk=True)
+            finally:
+                if isinstance(store.data, _FunctionBatch):
+                    store._linked_order()
+                    store.data = cast(dict[K, Function], store.data.finish())
 
     def bulk_add_functions(self, records: Iterable[FunctionRecord]) -> list[Function]:
         """
@@ -1881,6 +2235,61 @@ class FunctionManager[K: (int, SootMethodDescriptor)](KnowledgeBasePlugin, colle
         function_map.store_serialized(items, addrs)
         register(funcs)
         self._add_new_functions(funcs)
+
+    def _set_recovered_callgraph(self, builder: FunctionsBuilder) -> None:
+        if self.callgraph:
+            raise ValueError("the callgraph is not empty")
+        self.callgraph = builder.take_callgraph()
+
+    def _function_batch(self, count: int, info, default_info) -> _FunctionBatch | None:
+        store = self._resident_recovery_store()
+        if (
+            store is not None
+            and not store
+            and isinstance(self._index, FunctionIndex)
+            and self._callgraph.is_native
+            and count >= 2 * store.cache_limit
+        ):
+            return _FunctionBatch(self, info, default_info)
+        return None
+
+    def _add_recovered_functions(
+        self, funcs: list[Function], batch: _FunctionBatch | None = None, *, staged: FunctionsBuilder | None = None
+    ) -> list[int] | None:
+        """Install the builder's fresh, untagged records after their info has been indexed."""
+        store = self._function_map
+        if (
+            type(self) is FunctionManager
+            and isinstance(self._index, FunctionIndex)
+            and not store
+            and (type(store) is FunctionDict or (type(store) is SpillingFunctionDict and not store._eviction_enabled))
+        ):
+            native = self._callgraph._native
+            if native is not None and not self._callgraph.has_networkx_graph:
+                data = batch.raw if batch is not None else cast(dict[int, Function], store.data)
+                if staged is None:
+                    empty = FunctionsBuilder.register_functions(
+                        native, self._index, data, funcs, collect_empty=batch is not None
+                    )
+                else:
+                    empty = FunctionsBuilder._register_staged(
+                        native, self._index, data, staged, batch.rows if batch is not None else None
+                    )
+                if isinstance(store, SpillingFunctionDict):
+                    if batch is not None:
+                        store.data = cast(dict, batch)
+                    # While all functions are resident we only need the last
+                    # touch order. Allocate links for the surviving keys at
+                    # the first spill, before any eviction can race a lookup.
+                    keys = cast(dict[K, Any], data)
+                    store._lru_order = dict.fromkeys(keys) if batch is not None else OrderedDict.fromkeys(keys)
+                return empty
+        if staged is not None:
+            funcs = staged._materialize_staged()
+        if batch is not None:
+            funcs = [batch.publish(f.addr, f) if type(f) is FunctionCore else f for f in funcs]
+        self._add_new_functions(funcs)
+        return None
 
     def _add_new_functions(self, funcs: list[Function]) -> None:
         function_map = self._function_map
@@ -2288,6 +2697,7 @@ class FunctionManager[K: (int, SootMethodDescriptor)](KnowledgeBasePlugin, colle
         Record every key-function flag that ``func.info`` carries in the key-function address cache.
         """
         info = func._info_data()
+        # The shared read-only mappings contain only x86 flags, never is_* entries.
         if info and isinstance(info, dict):
             self._index.index_info(func.addr, info)
 

@@ -164,11 +164,26 @@ class TestCFGModelIntegration(unittest.TestCase):
         """Addresses outside the u64 range (e.g., a negative loader entry) must miss, not raise."""
         model = self.model
         for addr in (-1, -2244608, 1 << 64):
+            assert not model.has_node_id(addr)
+            assert model.get_node(addr) is None
             assert model.get_any_node(addr, force_fastpath=True) is None
             assert model.get_any_node(addr, anyaddr=True) is None
             assert model.get_all_nodes(addr) == []
             assert not model.graph.has_node_addr(addr)
             assert list(model.graph.nodes_by_addr(addr)) == []
+
+    def test_block_ids_keep_order(self):
+        keys = pickle.loads(pickle.dumps(self.model._blockid_to_blockkey))
+        expected = dict(keys)
+        high = 0xFFFFFFFF81000000
+        for target in (keys, expected):
+            target[high] = (high, 10)
+            first = next(iter(target))
+            target[first] = (first, 5)
+            target[first] = target.pop(first)
+            assert target.pop(-1, None) is None
+        assert list(keys.items()) == list(expected.items())
+        assert list(pickle.loads(pickle.dumps(keys)).items()) == list(expected.items())
 
     def test_get_all_nodes_spilled(self):
         """Exact lookups should only load the segment of the requested address, in graph order."""

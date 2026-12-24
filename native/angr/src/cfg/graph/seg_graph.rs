@@ -4,32 +4,46 @@
 //! list orders and edge indices are the ones the segments had with petgraph. A new edge goes to the head of the
 //! out-list of its source and of the in-list of its target. Freed slots are reused last in, first out.
 //!
-//! An edge also links back to the previous edge of its in-list. Removing an edge therefore does not walk the
-//! in-list of its target, which has one entry per caller when the target is a popular function. The out-list of
-//! the source is still walked.
+//! Reverse links are unnecessary when appending edges or detaching a list head.
+//! Only index a long incoming list when deleting an edge deep inside it. The
+//! indexed suffix stays valid when new edges are prepended.
 //!
-//! An edge slot takes 32 bytes, as with petgraph. The instruction address keeps its low half in the slot. The high
-//! half is shared by the graph, and the few addresses with another high half go to a side table.
+//! Control transfers in one window tend to have the same few jump kinds, statement indices and
+//! instruction address prefixes. Keep those combinations once per window.
 
-use rustc_hash::FxHashMap;
+use indexmap::IndexSet;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::{EdgeRec, NIL, NO_INS_ADDR, Present};
+use super::{EdgeRec, NIL, NIL_ID};
 
 pub(super) const OUT: usize = 0;
 pub(super) const IN: usize = 1;
 
-/// The instruction address is `ins_hi << 32 | ins_lo`.
-const INS_NARROW: u8 = 0;
-/// The instruction address is `NO_INS_ADDR`.
-const INS_NONE: u8 = 1;
-/// The instruction address is in `SegGraph::wide`.
-const INS_WIDE: u8 = 2;
+// High bits index the immutable part of the edge record. The last index
+// is reserved for uncompressed records if a segment fills its dictionary.
+// The split is independent of the window shift and of the source window,
+// so mirrored edges, absent values and arbitrary addresses round trip.
+const OFFSET_BITS: u32 = 22;
+const OFFSET_MASK: u32 = (1 << OFFSET_BITS) - 1;
+const FULL: u32 = u32::MAX >> OFFSET_BITS;
 
-#[derive(Clone)]
-struct NodeSlot<N> {
-    weight: Option<N>,
-    /// The heads of the out-list and the in-list. A vacant slot keeps the next vacant slot in `next[OUT]`.
+/// A proxy only needs the remote ID and two adjacency heads. Its
+/// private local index counts down from NIL - 1 while live block
+/// indices count up from zero. Neither can move while in use.
+#[derive(Clone, Copy)]
+struct Proxy {
+    foreign: u64,
     next: [u32; 2],
+}
+
+#[inline]
+fn proxy_index(id: u32) -> usize {
+    (NIL - 1).wrapping_sub(id) as usize
+}
+
+#[inline]
+fn proxy_id(index: usize) -> u32 {
+    (NIL - 1) - index as u32
 }
 
 #[derive(Clone, Copy)]
@@ -39,13 +53,7 @@ struct EdgeSlot {
     next: [u32; 2],
     /// Source and target. Both are NIL in a vacant slot.
     node: [u32; 2],
-    /// The previous edge in the in-list of the target.
-    prev_in: u32,
-    ins_lo: u32,
-    stmt_idx: i32,
-    jk: u16,
-    present: Present,
-    ins_kind: u8,
+    attr: u32,
 }
 
 /// An edge as the list iterators yield it.
@@ -54,20 +62,153 @@ pub(super) struct EdgeRef {
     pub id: u32,
     pub src: u32,
     pub dst: u32,
+    // Resolve the record from the same slot read as the endpoints.
+    attr: u32,
 }
 
 #[derive(Clone)]
 pub(super) struct SegGraph<N> {
-    nodes: Vec<NodeSlot<N>>,
-    edges: Vec<EdgeSlot>,
-    free_node: u32,
-    free_edge: u32,
+    nodes: Slots<Option<N>>,
+    free_nodes: Vec<u32>,
     node_count: usize,
+    detached: bool,
+    adjacency: Adjacency,
+}
+
+// Keep the two link heads together, independent of the larger vertex.
+// An edge update now needs only these compact rows and the edge pages.
+#[derive(Clone)]
+pub(super) struct Adjacency {
+    heads: Slots<[u32; 2]>,
+    proxies: Slots<Proxy>,
+    free_proxy: u32,
+    edges: Slots<EdgeSlot>,
+    // For each destination, either empty or a complete suffix of
+    // incoming edge IDs, excluding the head. Values point to the
+    // preceding edge in that list. No entry survives slot reuse.
+    // A zero word means absent (the complement of NIL). Allocate
+    // this side table on a deep deletion or a full scan page.
+    prev_in: Vec<u32>,
+    free_edge: u32,
+    // Without reuse every link points to an older, lower slot. This
+    // remains true across deletion and order-preserving compaction.
+    reused: bool,
     edge_count: usize,
-    /// The high half of the instruction addresses that are kept in the slots.
-    ins_hi: Option<u32>,
-    /// Edge index to instruction address, for the edges of kind INS_WIDE.
-    wide: FxHashMap<u32, u64>,
+    attributes: IndexSet<EdgeRec, FxBuildHasher>,
+    // Most branch kinds and statement numbers repeat inside a window.
+    // Index a candidate by those fields, and always check the full key.
+    recent_attr: [u16; 32],
+    wide: FxHashMap<u32, EdgeRec>,
+}
+
+impl<N> std::ops::Deref for SegGraph<N> {
+    type Target = Adjacency;
+    fn deref(&self) -> &Self::Target {
+        &self.adjacency
+    }
+}
+impl<N> std::ops::DerefMut for SegGraph<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.adjacency
+    }
+}
+
+// Slots in a large window never have to move when we add a node or
+// an edge. Each index splits into a page number and an offset. Small
+// graphs grow like a Vec and only the last page can have unused slots.
+const PAGE: usize = 4096;
+
+#[derive(Clone)]
+struct Slots<T> {
+    pages: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T> Slots<T> {
+    fn with_capacity(capacity: usize) -> Self {
+        let pages = (0..capacity)
+            .step_by(PAGE)
+            .map(|base| Vec::with_capacity((capacity - base).min(PAGE)))
+            .collect();
+        Self { pages, len: 0 }
+    }
+
+    fn capacity(&self) -> usize {
+        self.pages
+            .last()
+            .map_or(0, |last| (self.pages.len() - 1) * PAGE + last.capacity())
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn has_room(&self) -> bool {
+        self.pages
+            .get(self.len / PAGE)
+            .is_some_and(|page| page.len() < page.capacity())
+    }
+
+    fn push(&mut self, value: T) {
+        let next = self.len / PAGE;
+        if next == self.pages.len() {
+            self.pages.push(if next == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(PAGE)
+            });
+        }
+        let page = &mut self.pages[next];
+        if page.len() == page.capacity() && page.len() > PAGE / 2 {
+            page.reserve_exact(PAGE - page.len());
+        }
+        page.push(value);
+        self.len += 1;
+    }
+
+    fn get(&self, i: usize) -> Option<&T> {
+        self.pages.get(i / PAGE)?.get(i % PAGE)
+    }
+    fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.pages.get_mut(i / PAGE)?.get_mut(i % PAGE)
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
+        self.pages.iter().flatten()
+    }
+
+    fn bound(&self, live: impl Fn(&T) -> bool) -> usize {
+        self.pages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(page, v)| v.iter().rposition(&live).map(|i| page * PAGE + i + 1))
+            .unwrap_or(0)
+    }
+
+    fn compact(&mut self, len: usize) {
+        self.pages.truncate(len.div_ceil(PAGE));
+        if let Some(last) = self.pages.last_mut() {
+            last.truncate((len - 1) % PAGE + 1);
+            last.shrink_to_fit();
+        }
+        self.len = len;
+        self.pages.shrink_to_fit();
+    }
+}
+
+impl<T> std::ops::Index<usize> for Slots<T> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        &self.pages[i / PAGE][i % PAGE]
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for Slots<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.pages[i / PAGE][i % PAGE]
+    }
 }
 
 impl<N> Default for SegGraph<N> {
@@ -79,53 +220,232 @@ impl<N> Default for SegGraph<N> {
 impl<N> SegGraph<N> {
     pub fn with_capacity(nodes: usize, edges: usize) -> Self {
         SegGraph {
-            nodes: Vec::with_capacity(nodes),
-            edges: Vec::with_capacity(edges),
-            free_node: NIL,
-            free_edge: NIL,
+            nodes: Slots::with_capacity(nodes),
+            free_nodes: Vec::new(),
             node_count: 0,
+            detached: false,
+            adjacency: Adjacency::with_capacity(nodes, edges),
+        }
+    }
+}
+
+impl Adjacency {
+    fn with_capacity(nodes: usize, edges: usize) -> Self {
+        Self {
+            heads: Slots::with_capacity(nodes),
+            proxies: Slots::with_capacity(0),
+            free_proxy: NIL,
+            edges: Slots::with_capacity(edges),
+            prev_in: Vec::new(),
+            free_edge: NIL,
+            reused: false,
             edge_count: 0,
-            ins_hi: None,
+            attributes: IndexSet::default(),
+            recent_attr: [0; 32],
             wide: FxHashMap::default(),
         }
     }
+}
 
+impl<N> SegGraph<N> {
+    pub(super) fn can_detach(&self) -> bool {
+        !self.detached && self.free_nodes.is_empty()
+    }
+
+    pub(super) fn take_adjacency(&mut self) -> Adjacency {
+        debug_assert!(self.can_detach());
+        self.detached = true;
+        std::mem::replace(&mut self.adjacency, Adjacency::with_capacity(0, 0))
+    }
+
+    pub(super) fn restore_adjacency(&mut self, mut links: Adjacency) {
+        debug_assert!(self.detached);
+        links.extend_to(self.nodes.len());
+        self.adjacency = links;
+        self.detached = false;
+    }
+
+    /// A single insert using a reserved slot cannot grow the directory.
+    #[inline]
+    pub(super) fn node_fits(&self) -> bool {
+        !self.free_nodes.is_empty()
+            || (self.nodes.has_room() && (self.detached || self.adjacency.heads.has_room()))
+    }
+}
+
+impl Adjacency {
+    pub(super) fn extend_to(&mut self, n: usize) {
+        while self.heads.len() < n {
+            self.heads.push([NIL; 2]);
+        }
+    }
+
+    pub(super) fn incoming_index_bytes(&self) -> usize {
+        self.prev_in.capacity() * size_of::<u32>()
+    }
+
+    pub(super) fn proxy_bytes(&self) -> usize {
+        self.proxies.capacity() * std::mem::size_of::<Proxy>()
+    }
+
+    // Heads grow with the vertices in the main store. Reserve for
+    // separate edge/proxy pages and for possible table resizes here.
+    pub(super) fn edge_reserve(&self) -> usize {
+        let tables = self.attribute_bytes() + self.incoming_index_bytes();
+        let directories =
+            (self.edges.pages.capacity() + self.proxies.pages.capacity()) * size_of::<Vec<()>>();
+        self.edges.capacity() * size_of::<EdgeSlot>()
+            + self.proxy_bytes()
+            + 4 * (tables + directories)
+    }
+
+    #[inline]
+    pub(super) fn proxy_fits(&self) -> bool {
+        self.free_proxy != NIL || self.proxies.has_room()
+    }
+
+    /// Only certify writes that cannot grow the dictionary or add a
+    /// record to the side table, including merged attribute updates.
+    #[inline]
+    pub(super) fn edge_fits(&self) -> bool {
+        (self.free_edge != NIL || self.edges.has_room())
+            && self.attributes.len() < self.attributes.capacity().min(FULL as usize)
+    }
+}
+
+impl<N> SegGraph<N> {
     /// The capacities of the node slots and of the edge slots.
     pub fn capacity(&self) -> (usize, usize) {
         (self.nodes.capacity(), self.edges.capacity())
     }
 
-    /// The capacity of the side table of instruction addresses.
-    pub fn wide_capacity(&self) -> usize {
-        self.wide.capacity()
+    pub(super) fn slot_bytes(&self) -> usize {
+        let (nodes, edges) = self.capacity();
+        nodes * size_of::<Option<N>>()
+            + self.heads.capacity() * size_of::<[u32; 2]>()
+            + self.free_nodes.capacity() * size_of::<u32>()
+            + edges * size_of::<EdgeSlot>()
+            + self.incoming_index_bytes()
+    }
+
+    /// Count the page directories as well as the allocated slots.
+    pub(super) fn directory_bytes(&self) -> usize {
+        (self.nodes.pages.capacity()
+            + self.heads.pages.capacity()
+            + self.proxies.pages.capacity()
+            + self.edges.pages.capacity())
+            * std::mem::size_of::<Vec<()>>()
+    }
+
+    /// Keep externally visible node IDs. Vacant slots are reused in the
+    /// same order as after deserialization. Edge IDs are segment-local, so
+    /// we can close holes by translating the links in both directions.
+    pub(super) fn compact(&mut self) {
+        self.nodes.compact(self.node_bound());
+        if !self.free_nodes.is_empty() {
+            self.free_nodes.clear();
+            self.free_nodes.extend(
+                (0..self.nodes.len())
+                    .rev()
+                    .filter_map(|i| self.nodes[i].is_none().then_some(i as u32)),
+            );
+            self.free_nodes.shrink_to_fit();
+        }
+        self.adjacency.compact(self.nodes.len());
+    }
+}
+
+impl Adjacency {
+    fn compact(&mut self, bound: usize) {
+        self.heads.compact(bound);
+        self.proxies.compact(self.proxy_bound());
+        if self.free_proxy != NIL {
+            self.free_proxy = NIL;
+            for i in (0..self.proxies.len()).rev() {
+                let proxy = &mut self.proxies[i];
+                if proxy.foreign == NIL_ID {
+                    proxy.next = [self.free_proxy, NIL];
+                    self.free_proxy = proxy_id(i);
+                }
+            }
+        }
+        if self.free_edge != NIL {
+            let mut ids = vec![NIL; self.edges.len()];
+            let mut count = 0;
+            for (edge, id) in self.edges.iter().zip(&mut ids) {
+                if edge.node[OUT] != NIL {
+                    *id = count;
+                    count += 1;
+                }
+            }
+            let translate = |id: u32| if id == NIL { NIL } else { ids[id as usize] };
+            for heads in self.heads.pages.iter_mut().flatten() {
+                *heads = heads.map(translate);
+            }
+            for proxy in self.proxies.pages.iter_mut().flatten() {
+                if proxy.foreign != NIL_ID {
+                    proxy.next = proxy.next.map(translate);
+                }
+            }
+            let mut out = 0;
+            for input in 0..self.edges.len() {
+                let mut edge = self.edges[input];
+                if edge.node[OUT] == NIL {
+                    continue;
+                }
+                edge.next = edge.next.map(translate);
+                self.edges[out] = edge;
+                out += 1;
+            }
+            debug_assert_eq!(out, self.edge_count);
+            self.wide = self
+                .wide
+                .drain()
+                .map(|(id, rec)| (translate(id), rec))
+                .collect();
+            self.free_edge = NIL;
+        }
+        // This auxiliary index contains pre-compaction edge IDs.
+        self.prev_in = Vec::new();
+        self.edges.compact(self.edge_count);
+        self.wide.shrink_to_fit();
+        if self.edge_count == 0 {
+            self.attributes.clear();
+        }
+        self.attributes.shrink_to_fit();
+    }
+
+    pub fn attribute_bytes(&self) -> usize {
+        // IndexSet keeps a hash and a record plus a separate index table.
+        self.attributes.capacity() * 40 + self.wide.capacity() * 32
     }
 
     pub fn edge_count(&self) -> usize {
         self.edge_count
     }
 
-    /// One more than the highest index of a node, or 0.
-    pub fn node_bound(&self) -> usize {
-        self.nodes
-            .iter()
-            .rposition(|n| n.weight.is_some())
-            .map_or(0, |i| i + 1)
-    }
-
     /// One more than the highest index of an edge, or 0.
     pub fn edge_bound(&self) -> usize {
-        self.edges
-            .iter()
-            .rposition(|e| e.node[OUT] != NIL)
-            .map_or(0, |i| i + 1)
+        self.edges.bound(|e| e.node[OUT] != NIL)
+    }
+}
+
+impl<N> SegGraph<N> {
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    /// One more than the highest index of a node, or 0.
+    pub fn node_bound(&self) -> usize {
+        self.nodes.bound(|n| n.is_some())
     }
 
     pub fn node(&self, a: u32) -> Option<&N> {
-        self.nodes.get(a as usize)?.weight.as_ref()
+        self.nodes.get(a as usize)?.as_ref()
     }
 
     pub fn node_mut(&mut self, a: u32) -> Option<&mut N> {
-        self.nodes.get_mut(a as usize)?.weight.as_mut()
+        self.nodes.get_mut(a as usize)?.as_mut()
     }
 
     /// The indices of the nodes, ascending.
@@ -133,111 +453,260 @@ impl<N> SegGraph<N> {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.weight.is_some())
+            .filter(|(_, n)| n.is_some())
             .map(|(i, _)| i as u32)
     }
 
     pub fn add_node(&mut self, weight: N) -> u32 {
         self.node_count += 1;
-        if self.free_node != NIL {
-            let a = self.free_node;
-            let slot = &mut self.nodes[a as usize];
-            slot.weight = Some(weight);
-            self.free_node = slot.next[OUT];
-            slot.next = [NIL; 2];
+        if let Some(a) = self.free_nodes.pop() {
+            self.nodes[a as usize] = Some(weight);
+            debug_assert_eq!(self.heads[a as usize], [NIL; 2]);
             return a;
         }
         let a = self.nodes.len() as u32;
-        assert!(a != NIL, "too many nodes in a segment");
-        self.nodes.push(NodeSlot {
-            weight: Some(weight),
-            next: [NIL; 2],
-        });
+        assert!(
+            self.nodes.len() + self.proxies.len() < NIL as usize,
+            "too many nodes in a segment"
+        );
+        self.nodes.push(Some(weight));
+        if !self.detached {
+            self.adjacency.heads.push([NIL; 2]);
+        }
         a
     }
 
     /// Remove a node and its edges: the out-edges first, each list from its head.
     pub fn remove_node(&mut self, a: u32) -> Option<N> {
-        let weight = self.nodes.get_mut(a as usize)?.weight.take()?;
+        let weight = self.nodes.get_mut(a as usize)?.take()?;
+        self.unlink_all(a);
+        self.free_nodes.push(a);
+        self.node_count -= 1;
+        Some(weight)
+    }
+}
+
+impl Adjacency {
+    fn unlink_all(&mut self, a: u32) {
         for k in [OUT, IN] {
             loop {
-                let e = self.nodes[a as usize].next[k];
+                let e = self.links_mut(a)[k];
                 if e == NIL {
                     break;
                 }
-                self.remove_edge(e);
+                self.unlink_edge(e);
             }
         }
-        self.nodes[a as usize].next = [self.free_node, NIL];
-        self.free_node = a;
-        self.node_count -= 1;
-        Some(weight)
+    }
+
+    pub(super) fn add_proxy(&mut self, foreign: u64) -> u32 {
+        assert_ne!(foreign, NIL_ID);
+        let proxy = Proxy {
+            foreign,
+            next: [NIL; 2],
+        };
+        if self.free_proxy != NIL {
+            let a = self.free_proxy;
+            let slot = &mut self.proxies[proxy_index(a)];
+            self.free_proxy = slot.next[OUT];
+            *slot = proxy;
+            return a;
+        }
+        assert!(
+            self.heads.len() + self.proxies.len() < NIL as usize,
+            "too many nodes in a segment"
+        );
+        let a = proxy_id(self.proxies.len());
+        self.proxies.push(proxy);
+        a
+    }
+
+    pub(super) fn remove_proxy(&mut self, a: u32) {
+        debug_assert!(self.foreign(a).is_some());
+        self.unlink_all(a);
+        self.proxies[proxy_index(a)] = Proxy {
+            foreign: NIL_ID,
+            next: [self.free_proxy, NIL],
+        };
+        self.free_proxy = a;
+    }
+
+    pub(super) fn proxy_bound(&self) -> usize {
+        self.proxies.bound(|p| p.foreign != NIL_ID)
+    }
+
+    pub(super) fn proxy_at(&self, i: usize) -> Option<u64> {
+        let id = self.proxies.get(i)?.foreign;
+        (id != NIL_ID).then_some(id)
+    }
+
+    #[inline]
+    pub(super) fn foreign(&self, a: u32) -> Option<u64> {
+        if (a as usize) < self.heads.len() {
+            return None;
+        }
+        self.proxy_at(proxy_index(a))
+    }
+
+    /// Only the payload needs a single contiguous namespace for both kinds.
+    #[inline]
+    pub(super) fn wire_id(&self, a: u32, bound: usize) -> u32 {
+        if (a as usize) < self.heads.len() {
+            a
+        } else {
+            (bound + proxy_index(a)) as u32
+        }
+    }
+
+    #[inline]
+    fn links(&self, a: u32) -> Option<&[u32; 2]> {
+        if let Some(n) = self.heads.get(a as usize) {
+            return Some(n);
+        }
+        let p = self.proxies.get(proxy_index(a))?;
+        (p.foreign != NIL_ID).then_some(&p.next)
+    }
+
+    // Also used when unlinking the incident edges of a removed node.
+    #[inline]
+    fn links_mut(&mut self, a: u32) -> &mut [u32; 2] {
+        if (a as usize) < self.heads.len() {
+            &mut self.heads[a as usize]
+        } else {
+            &mut self.proxies[proxy_index(a)].next
+        }
     }
 
     /// Add an edge. Both nodes must exist.
     pub fn add_edge(&mut self, a: u32, b: u32, rec: EdgeRec) -> u32 {
-        assert!(
-            self.node(a).is_some() && self.node(b).is_some(),
-            "edge endpoint is not a node"
-        );
+        debug_assert!(self.links(a).is_some() && self.links(b).is_some());
+        let e = if self.free_edge != NIL {
+            self.free_edge
+        } else {
+            let e = self.edges.len() as u32;
+            assert!(e != NIL, "too many edges in a segment");
+            e
+        };
+        let attr = self.pack_rec(e, rec);
+        // Resolve each endpoint once. A self-loop still touches distinct
+        // directions. Packing attributes can allocate, so finish it before
+        // publishing the new heads.
         let next = [
-            self.nodes[a as usize].next[OUT],
-            self.nodes[b as usize].next[IN],
+            std::mem::replace(&mut self.links_mut(a)[OUT], e),
+            std::mem::replace(&mut self.links_mut(b)[IN], e),
         ];
         let slot = EdgeSlot {
             next,
             node: [a, b],
-            prev_in: NIL,
-            ins_lo: 0,
-            stmt_idx: 0,
-            jk: 0,
-            present: Present::P0,
-            ins_kind: INS_NONE,
+            attr,
         };
-        let e = if self.free_edge != NIL {
-            let e = self.free_edge;
+        if self.free_edge != NIL {
+            self.reused = true;
             self.free_edge = self.edges[e as usize].next[OUT];
             self.edges[e as usize] = slot;
-            e
         } else {
-            let e = self.edges.len() as u32;
-            assert!(e != NIL, "too many edges in a segment");
             self.edges.push(slot);
-            e
-        };
-        self.nodes[a as usize].next[OUT] = e;
-        self.nodes[b as usize].next[IN] = e;
-        if next[IN] != NIL {
-            self.edges[next[IN] as usize].prev_in = e;
         }
         self.edge_count += 1;
-        self.write_rec(e, rec);
         e
+    }
+
+    /// A fresh scan prepends each incoming edge. Filling complete pages
+    /// in insertion order therefore extends a suffix at every destination,
+    /// even when its last few edges are still unindexed. Once there are
+    /// holes or recycled slots we must use the live lists instead.
+    pub(super) fn index_scan_page(&mut self) {
+        let base = self.prev_in.len();
+        if self.edges.len().saturating_sub(base) < PAGE || self.free_edge != NIL || self.reused {
+            return;
+        }
+        // Each worker batch can add at most one index page per segment.
+        // Compaction drops the entire index along with its old slot IDs.
+        debug_assert!(base.is_multiple_of(PAGE));
+        self.prev_in.resize(base + PAGE, 0);
+        let page = &self.edges.pages[base / PAGE];
+        for (offset, slot) in page.iter().enumerate() {
+            let next = slot.next[IN];
+            if next != NIL {
+                debug_assert!((next as usize) < base + offset);
+                self.prev_in[next as usize] = !((base + offset) as u32);
+            }
+        }
+    }
+
+    /// Find a non-head edge's predecessor and retire the reverse link.
+    /// An unindexed edge is either close to the head, or in a prefix
+    /// that has never been indexed. Charge each prefix to its insertions.
+    fn previous_in(&mut self, head: u32, e: u32) -> u32 {
+        if let Some(link) = self.prev_in.get_mut(e as usize)
+            && *link != 0
+        {
+            return !std::mem::take(link);
+        }
+        let mut prev = head;
+        for _ in 0..32 {
+            let next = self.edges[prev as usize].next[IN];
+            if next == e {
+                return prev;
+            }
+            prev = next;
+        }
+        self.index_incoming(head);
+        let prev = !std::mem::take(&mut self.prev_in[e as usize]);
+        debug_assert_ne!(prev, NIL);
+        prev
+    }
+
+    #[cold]
+    fn index_incoming(&mut self, mut prev: u32) {
+        self.prev_in.resize(self.edges.len(), 0);
+        loop {
+            let next = self.edges[prev as usize].next[IN];
+            if next == NIL || self.prev_in[next as usize] != 0 {
+                break;
+            }
+            self.prev_in[next as usize] = !prev;
+            prev = next;
+        }
     }
 
     pub fn remove_edge(&mut self, e: u32) -> Option<EdgeRec> {
         let rec = self.rec(e)?;
+        self.unlink_edge(e);
+        Some(rec)
+    }
+
+    /// Detaching an entire node or proxy already provides live edge IDs.
+    /// Only an explicit edge removal needs to return its old attributes.
+    fn unlink_edge(&mut self, e: u32) {
         let slot = self.edges[e as usize];
         let [a, b] = slot.node;
         // the out-list has no back links
-        if self.nodes[a as usize].next[OUT] == e {
-            self.nodes[a as usize].next[OUT] = slot.next[OUT];
+        if self.links_mut(a)[OUT] == e {
+            self.links_mut(a)[OUT] = slot.next[OUT];
         } else {
-            let mut cur = self.nodes[a as usize].next[OUT];
+            let mut cur = self.links_mut(a)[OUT];
             while self.edges[cur as usize].next[OUT] != e {
                 cur = self.edges[cur as usize].next[OUT];
             }
             self.edges[cur as usize].next[OUT] = slot.next[OUT];
         }
-        if slot.prev_in == NIL {
-            self.nodes[b as usize].next[IN] = slot.next[IN];
+        let head = self.links_mut(b)[IN];
+        if head == e {
+            self.links_mut(b)[IN] = slot.next[IN];
+            if let Some(link) = self.prev_in.get_mut(slot.next[IN] as usize) {
+                *link = 0;
+            }
         } else {
-            self.edges[slot.prev_in as usize].next[IN] = slot.next[IN];
+            let prev = self.previous_in(head, e);
+            self.edges[prev as usize].next[IN] = slot.next[IN];
+            if let Some(link) = self.prev_in.get_mut(slot.next[IN] as usize)
+                && *link != 0
+            {
+                *link = !prev;
+            }
         }
-        if slot.next[IN] != NIL {
-            self.edges[slot.next[IN] as usize].prev_in = slot.prev_in;
-        }
-        if slot.ins_kind == INS_WIDE {
+        if slot.attr >> OFFSET_BITS == FULL {
             self.wide.remove(&e);
         }
         let slot = &mut self.edges[e as usize];
@@ -245,7 +714,66 @@ impl<N> SegGraph<N> {
         slot.node = [NIL; 2];
         self.free_edge = e;
         self.edge_count -= 1;
-        Some(rec)
+    }
+
+    pub(super) fn edges_in_replay_order(&self) -> Vec<(u32, u32, EdgeRec)> {
+        let mut out = Vec::with_capacity(self.edge_count());
+        self.visit_replay_order(|edge| {
+            out.push(edge);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// Replaying these edges must reproduce both adjacency orders. Each
+    /// live slot already links to its two immediate predecessors in insertion
+    /// order. Follow those links before emitting the slot, avoiding a second
+    /// graph of ordering constraints. Only reused IDs can make a link point
+    /// ahead of the scan. Use an explicit stack for arbitrarily long lists.
+    pub(super) fn visit_replay_order<E>(
+        &self,
+        mut emit: impl FnMut((u32, u32, EdgeRec)) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let bound = self.edge_bound();
+        if !self.reused {
+            for i in 0..bound {
+                if let Some(rec) = self.rec(i as u32) {
+                    let [src, dst] = self.edges[i].node;
+                    emit((src, dst, rec))?;
+                }
+            }
+            return Ok(());
+        }
+        let mut emitted = vec![false; bound];
+        let mut stack = Vec::new();
+        for id in 0..bound {
+            if emitted[id] || self.edges[id].node[OUT] == NIL {
+                continue;
+            }
+            let mut current = id;
+            loop {
+                let slot = &self.edges[current];
+                if let Some(older) = slot
+                    .next
+                    .into_iter()
+                    .find(|&e| e != NIL && !emitted[e as usize])
+                {
+                    stack.push(current);
+                    current = older as usize;
+                    continue;
+                }
+                emit((
+                    slot.node[OUT],
+                    slot.node[IN],
+                    self.unpack(current as u32, slot.attr),
+                ))?;
+                emitted[current] = true;
+                let Some(parent) = stack.pop() else { break };
+                current = parent;
+            }
+        }
+        Ok(())
     }
 
     /// Source and target of an edge.
@@ -259,55 +787,62 @@ impl<N> SegGraph<N> {
         if slot.node[OUT] == NIL {
             return None;
         }
-        let ins_addr = match slot.ins_kind {
-            INS_NARROW => {
-                let hi = self.ins_hi.expect("a narrow address has a high half");
-                (hi as u64) << 32 | slot.ins_lo as u64
-            }
-            INS_NONE => NO_INS_ADDR,
-            _ => self.wide[&e],
-        };
-        Some(EdgeRec {
-            ins_addr,
-            stmt_idx: slot.stmt_idx,
-            jk: slot.jk,
-            present: slot.present,
-        })
+        Some(self.unpack(e, slot.attr))
+    }
+
+    /// For a live edge from the current immutable adjacency walk.
+    #[inline]
+    pub(super) fn record(&self, e: EdgeRef) -> EdgeRec {
+        debug_assert_eq!(self.edges[e.id as usize].attr, e.attr);
+        self.unpack(e.id, e.attr)
+    }
+
+    #[inline]
+    fn unpack(&self, e: u32, attr: u32) -> EdgeRec {
+        let index = attr >> OFFSET_BITS;
+        if index == FULL {
+            return self.wide[&e];
+        }
+        let mut rec = self.attributes[index as usize];
+        rec.ins_addr |= u64::from(attr & OFFSET_MASK);
+        rec
     }
 
     /// Replace the record of an edge.
     pub fn set_rec(&mut self, e: u32, rec: EdgeRec) {
         assert!(self.endpoints(e).is_some(), "not an edge");
-        if self.edges[e as usize].ins_kind == INS_WIDE {
+        if self.edges[e as usize].attr >> OFFSET_BITS == FULL {
             self.wide.remove(&e);
         }
-        self.write_rec(e, rec);
+        self.edges[e as usize].attr = self.pack_rec(e, rec);
     }
 
-    fn write_rec(&mut self, e: u32, rec: EdgeRec) {
-        let hi = (rec.ins_addr >> 32) as u32;
-        let ins_kind = if rec.ins_addr == NO_INS_ADDR {
-            INS_NONE
-        } else if *self.ins_hi.get_or_insert(hi) == hi {
-            INS_NARROW
-        } else {
-            self.wide.insert(e, rec.ins_addr);
-            INS_WIDE
+    fn pack_rec(&mut self, e: u32, rec: EdgeRec) -> u32 {
+        let attributes = EdgeRec {
+            ins_addr: rec.ins_addr & !u64::from(OFFSET_MASK),
+            ..rec
         };
-        let slot = &mut self.edges[e as usize];
-        slot.ins_lo = rec.ins_addr as u32;
-        slot.stmt_idx = rec.stmt_idx;
-        slot.jk = rec.jk;
-        slot.present = rec.present;
-        slot.ins_kind = ins_kind;
+        // Most edges reuse a small set of templates. Keep the common
+        // lookup on the read-only path, even when the dictionary is full.
+        let slot = (usize::from(rec.jk).wrapping_mul(13) ^ rec.stmt_idx as usize) & 31;
+        let hint = self.recent_attr[slot] as usize;
+        let index = if self.attributes.get_index(hint) == Some(&attributes) {
+            hint as u32
+        } else if let Some(i) = self.attributes.get_index_of(&attributes) {
+            i as u32
+        } else if self.attributes.len() < FULL as usize {
+            self.attributes.insert_full(attributes).0 as u32
+        } else {
+            self.wide.insert(e, rec);
+            FULL
+        };
+        self.recent_attr[slot] = index as u16;
+        (index << OFFSET_BITS) | (rec.ins_addr as u32 & OFFSET_MASK)
     }
 
     /// The out-edges (`OUT`) or in-edges (`IN`) of a node, newest first.
     pub fn edges(&self, a: u32, dir: usize) -> Edges<'_> {
-        let cur = match self.nodes.get(a as usize) {
-            Some(n) if n.weight.is_some() => n.next[dir],
-            _ => NIL,
-        };
+        let cur = self.links(a).map_or(NIL, |links| links[dir]);
         Edges {
             edges: &self.edges,
             cur,
@@ -317,14 +852,20 @@ impl<N> SegGraph<N> {
 
     /// Whether a node has an edge in either direction.
     pub fn has_edges(&self, a: u32) -> bool {
-        self.edges(a, OUT).next().is_some() || self.edges(a, IN).next().is_some()
+        !self.edges(a, OUT).is_empty() || !self.edges(a, IN).is_empty()
     }
 }
 
 pub(super) struct Edges<'a> {
-    edges: &'a [EdgeSlot],
+    edges: &'a Slots<EdgeSlot>,
     cur: u32,
     dir: usize,
+}
+
+impl Edges<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.cur == NIL
+    }
 }
 
 impl Iterator for Edges<'_> {
@@ -341,6 +882,7 @@ impl Iterator for Edges<'_> {
             id,
             src: slot.node[OUT],
             dst: slot.node[IN],
+            attr: slot.attr,
         })
     }
 }
@@ -353,13 +895,163 @@ mod tests {
     use petgraph::visit::{EdgeIndexable, EdgeRef as _, NodeIndexable};
 
     use super::*;
-    use crate::cfg::graph::NO_STMT_IDX;
+    use crate::cfg::graph::{NO_INS_ADDR, NO_STMT_IDX, Present};
 
     type Reference = StableDiGraph<u64, EdgeRec, u32>;
 
     #[test]
-    fn edge_slot_takes_32_bytes() {
-        assert_eq!(std::mem::size_of::<EdgeSlot>(), 32);
+    fn edge_slot_takes_20_bytes() {
+        assert_eq!(std::mem::size_of::<EdgeSlot>(), 20);
+    }
+
+    #[test]
+    fn reverse_links_follow_high_fan_in_reuse_and_compaction() {
+        let mut g = SegGraph::default();
+        let callee = g.add_node(0);
+        let rec = EdgeRec {
+            ins_addr: NO_INS_ADDR,
+            stmt_idx: -2,
+            jk: 1,
+            present: Present::P7,
+        };
+        let mut live = Vec::new();
+        for i in 1..=160 {
+            let src = g.add_node(i);
+            let edge = g.add_edge(src, callee, rec);
+            live.push((src, edge));
+        }
+        let original = g.slot_bytes();
+        for i in [159, 155] {
+            assert_eq!(g.remove_edge(live.remove(i).1), Some(rec));
+        }
+        assert!(g.prev_in.is_empty());
+        let old = live.remove(5).1;
+        assert_eq!(g.remove_edge(old), Some(rec));
+        assert!(!g.prev_in.is_empty());
+        assert!(g.slot_bytes() > original);
+        for i in 161..=178 {
+            let src = g.add_node(i);
+            let e = g.add_edge(src, callee, rec);
+            if i == 161 {
+                assert_eq!(e, old);
+            }
+            live.push((src, e));
+        }
+        // Deletion from the new prefix must stop indexing at the old
+        // suffix, repairing the link at that boundary.
+        for i in [157, 100, 166, 0, 3, 151] {
+            assert_eq!(g.remove_edge(live.remove(i).1), Some(rec));
+            assert!(
+                g.edges(callee, IN)
+                    .map(|e| (e.src, e.id))
+                    .eq(live.iter().rev().copied())
+            );
+        }
+        g.compact();
+        assert!(g.prev_in.is_empty());
+        assert!(
+            g.edges(callee, IN)
+                .map(|e| e.src)
+                .eq(live.iter().rev().map(|row| row.0))
+        );
+        let ids: Vec<_> = g.edges(callee, IN).map(|e| e.id).collect();
+        for id in ids.into_iter().rev() {
+            assert_eq!(g.remove_edge(id), Some(rec));
+        }
+        assert!(g.prev_in.iter().all(|&link| link == 0));
+        assert!(!g.has_edges(callee));
+    }
+
+    #[test]
+    fn indexed_scan_pages_keep_incoming_suffixes_across_partial_tail_and_reuse() {
+        let mut g = SegGraph::default();
+        let dst = g.add_node(0);
+        let rec = EdgeRec {
+            ins_addr: NO_INS_ADDR,
+            stmt_idx: -2,
+            jk: 1,
+            present: Present::P7,
+        };
+        let mut live = Vec::new();
+        for i in 1..=2 * PAGE + 65 {
+            let src = g.add_node(i);
+            live.push((src, g.add_edge(src, dst, rec)));
+            if i == PAGE || i == 2 * PAGE {
+                g.index_scan_page();
+                assert_eq!(g.prev_in.len(), i);
+            }
+        }
+        g.index_scan_page();
+        assert_eq!(g.prev_in.len(), 2 * PAGE);
+        for i in [PAGE - 1, 1, 2 * PAGE - 2] {
+            assert_eq!(g.remove_edge(live.remove(i).1), Some(rec));
+        }
+        for i in 0..=PAGE {
+            let src = g.add_node(i);
+            live.push((src, g.add_edge(src, dst, rec)));
+        }
+        g.index_scan_page();
+        for i in [2 * PAGE, 5, PAGE + 35] {
+            assert_eq!(g.remove_edge(live.remove(i).1), Some(rec));
+        }
+        assert!(
+            g.edges(dst, IN)
+                .map(|e| e.src)
+                .eq(live.iter().rev().map(|r| r.0))
+        );
+    }
+
+    #[test]
+    fn shared_attributes_preserve_individual_instruction_offsets() {
+        let mut g = SegGraph::default();
+        let a = g.add_node(1);
+        let b = g.add_node(2);
+        let rec = |ins_addr| EdgeRec {
+            ins_addr,
+            stmt_idx: -2,
+            jk: 1,
+            present: Present::P7,
+        };
+        let mask = u64::from(OFFSET_MASK);
+        let first = g.add_edge(a, b, rec(0));
+        let last = g.add_edge(a, b, rec(mask));
+        assert_eq!(g.attributes.len(), 1);
+        assert_eq!(g.rec(first), Some(rec(0)));
+        assert_eq!(g.rec(last), Some(rec(mask)));
+        g.set_rec(first, rec(mask + 1));
+        g.set_rec(last, rec(mask + 2));
+        assert_eq!(g.attributes.len(), 2);
+        assert_eq!(g.rec(first), Some(rec(mask + 1)));
+        assert_eq!(g.rec(last), Some(rec(mask + 2)));
+    }
+
+    #[test]
+    fn exhausted_attribute_dictionary_keeps_full_records() {
+        let mut g = SegGraph::default();
+        let s = g.add_node(1);
+        let d = g.add_node(2);
+        let rec = |i: u32| EdgeRec {
+            ins_addr: u64::MAX - u64::from(i),
+            stmt_idx: i as i32,
+            jk: u16::MAX,
+            present: Present::P7,
+        };
+        for i in 0..FULL + 2 {
+            let e = g.add_edge(s, d, rec(i));
+            assert_eq!(g.rec(e), Some(rec(i)));
+        }
+        assert_eq!(g.wide.len(), 2);
+        g.set_rec(FULL, rec(1));
+        assert_eq!(g.wide.len(), 1);
+        assert_eq!(g.remove_edge(1), Some(rec(1)));
+        g.compact();
+        assert_eq!(g.rec(FULL - 1), Some(rec(1)));
+        assert_eq!(g.rec(FULL), Some(rec(FULL + 1)));
+        assert_eq!(g.remove_edge(FULL), Some(rec(FULL + 1)));
+        assert!(g.wide.is_empty());
+        let e = g.add_edge(s, d, rec(0));
+        assert_eq!(g.rec(e), Some(rec(0)));
+        assert!(g.wide.is_empty());
     }
 
     struct Rng(u64);
@@ -409,6 +1101,71 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn compact_and_reuse_across_pages() {
+        // Deliberately start the last page with a non-power-of-two capacity.
+        let n = 2 * PAGE + 13;
+        let mut g = SegGraph::with_capacity(PAGE + 7, PAGE + 31);
+        let mut r = Reference::default();
+        let mut rng = Rng(0x95ab);
+        for i in 0..n {
+            assert_eq!(g.add_node(i as u64), i as u32);
+            r.add_node(i as u64);
+        }
+        for i in 0..n {
+            let j = (i + PAGE) % n;
+            let e = rng.rec();
+            g.add_edge(i as u32, j as u32, e);
+            r.add_edge(NodeIndex::new(i), NodeIndex::new(j), e);
+        }
+        for i in [PAGE - 1, PAGE, PAGE + 1, 2 * PAGE + 12] {
+            g.remove_node(i as u32);
+            r.remove_node(NodeIndex::new(i));
+        }
+        g.compact();
+        for i in 0..n as u32 {
+            assert_eq!(g.node(i), r.node_weight(NodeIndex::new(i as usize)));
+            let expected = lists(&r, i);
+            for dir in [OUT, IN] {
+                let got: Vec<_> = g
+                    .edges(i, dir)
+                    .map(|e| (e.src, e.dst, g.rec(e.id).unwrap()))
+                    .collect();
+                let expected: Vec<_> = expected[dir]
+                    .iter()
+                    .map(|&(_, a, b, w)| (a, b, w))
+                    .collect();
+                assert_eq!(got, expected);
+            }
+        }
+        for i in 0..9 {
+            let id = g.add_node(i);
+            assert_eq!(g.node(id), Some(&i));
+            let edge = rng.rec();
+            let e = g.add_edge(0, id, edge);
+            assert_eq!(g.endpoints(e), Some((0, id)));
+            assert_eq!(g.rec(e), Some(edge));
+        }
+        assert_eq!(g.node_count(), n + 5);
+        assert_eq!(g.edge_count(), r.edge_count() + 9);
+    }
+
+    #[test]
+    fn large_segments_grow_without_doubling_their_budget() {
+        let bound = 1 << 16;
+        let mut g = SegGraph::with_capacity(bound, bound);
+        for i in 0..=bound {
+            let id = g.add_node(i);
+            assert_eq!(id as usize, i);
+            g.add_edge(id, id, Rng(i as u64 + 1).rec());
+        }
+        let (nodes, edges) = g.capacity();
+        assert!(nodes <= bound + bound / 8);
+        assert!(edges <= bound + bound / 8);
+        assert_eq!(g.node_count(), bound + 1);
+        assert_eq!(g.edge_count(), bound + 1);
     }
 
     fn assert_same(g: &SegGraph<u64>, r: &Reference) {
@@ -515,12 +1272,48 @@ mod tests {
             }
         }
         assert_same(&g, &r);
-        assert!(g.wide.len() <= g.wide_capacity());
         let wide = g
             .edges
             .iter()
-            .filter(|e| e.node[OUT] != NIL && e.ins_kind == INS_WIDE);
+            .filter(|e| e.node[OUT] != NIL && e.attr >> OFFSET_BITS == FULL);
         assert_eq!(wide.count(), g.wide.len());
+
+        // Replay before compaction while there can still be holes.
+        let mut replay = SegGraph::with_capacity(g.node_bound(), g.edge_count());
+        for a in 0..g.node_bound() as u32 {
+            replay.add_node(a);
+        }
+        for (src, dst, rec) in g.edges_in_replay_order() {
+            replay.add_edge(src, dst, rec);
+        }
+
+        // Local edge slots can move during compaction. Both adjacency
+        // lists and uncompressed edge records must still match petgraph.
+        g.compact();
+        assert_eq!(g.node_bound(), r.node_bound());
+        assert_eq!(g.edge_bound(), r.edge_count());
+        for a in 0..g.node_bound() as u32 {
+            assert_eq!(g.node(a), r.node_weight(NodeIndex::new(a as usize)));
+            for (dir, expected) in lists(&r, a).into_iter().enumerate() {
+                assert!(
+                    replay
+                        .edges(a, dir)
+                        .map(|e| (e.src, e.dst, replay.rec(e.id).unwrap()))
+                        .eq(expected.iter().map(|&(_, s, d, rec)| (s, d, rec)))
+                );
+                assert!(
+                    g.edges(a, dir)
+                        .map(|e| (e.src, e.dst, g.rec(e.id).unwrap()))
+                        .eq(expected.into_iter().map(|(_, s, d, rec)| (s, d, rec)))
+                );
+            }
+        }
+        // Removals must work with the translated links and a fresh index.
+        for e in (0..g.edge_count() as u32).rev() {
+            assert!(g.remove_edge(e).is_some());
+        }
+        assert!(g.wide.is_empty());
+        assert!(g.node_indices().all(|id| !g.has_edges(id)));
     }
 
     #[test]

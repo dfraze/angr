@@ -4,22 +4,25 @@
 //! that is inserted again goes to the end. Removal leaves a tombstone that later compactions drop, so removing is
 //! amortized O(1) instead of `IndexMap::shift_remove`'s O(n).
 
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::ops::Index;
 
-use rustc_hash::FxHashMap;
+use hashbrown::{HashTable, hash_table::Entry};
+use rustc_hash::FxBuildHasher;
 
 #[derive(Clone, Debug)]
 pub struct OrderedMap<K, V> {
     slots: Vec<Option<(K, V)>>,
-    index: FxHashMap<K, usize>,
+    // The ordered slot owns the key. Indexing only its position is
+    // particularly useful for the model's entry for every block.
+    index: HashTable<usize>,
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
-            index: FxHashMap::default(),
+            index: HashTable::new(),
         }
     }
 }
@@ -33,32 +36,66 @@ impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
         self.index.len()
     }
 
+    pub fn reserve(&mut self, additional: usize) {
+        self.slots.reserve(additional);
+        self.index.reserve(additional, |&i| {
+            FxBuildHasher.hash_one(Self::key(&self.slots, i))
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
     }
 
+    #[inline]
+    fn key(slots: &[Option<(K, V)>], i: usize) -> K {
+        slots[i].as_ref().expect("indexed slot is live").0
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, k: &K) -> Option<usize> {
+        self.index
+            .find(FxBuildHasher.hash_one(k), |&i| {
+                Self::key(&self.slots, i) == *k
+            })
+            .copied()
+    }
+
+    #[inline]
+    fn entry<'a>(
+        index: &'a mut HashTable<usize>,
+        slots: &[Option<(K, V)>],
+        k: K,
+    ) -> Entry<'a, usize> {
+        index.entry(
+            FxBuildHasher.hash_one(k),
+            |&i| Self::key(slots, i) == k,
+            |&i| FxBuildHasher.hash_one(Self::key(slots, i)),
+        )
+    }
+
     pub fn contains_key(&self, k: &K) -> bool {
-        self.index.contains_key(k)
+        self.lookup(k).is_some()
     }
 
     pub fn get(&self, k: &K) -> Option<&V> {
-        let i = *self.index.get(k)?;
+        let i = self.lookup(k)?;
         self.slots[i].as_ref().map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
-        let i = *self.index.get(k)?;
+        let i = self.lookup(k)?;
         self.slots[i].as_mut().map(|(_, v)| v)
     }
 
     /// The value of `k`, inserting `f()` at the end first if `k` is missing.
     pub fn get_or_insert_with(&mut self, k: K, f: impl FnOnce() -> V) -> &mut V {
-        let i = match self.index.get(&k) {
-            Some(&i) => i,
-            None => {
+        let i = match Self::entry(&mut self.index, &self.slots, k) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
                 let i = self.slots.len();
                 self.slots.push(Some((k, f())));
-                self.index.insert(k, i);
+                e.insert(i);
                 i
             }
         };
@@ -72,12 +109,26 @@ impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
         self.get_or_insert_with(k, V::default)
     }
 
+    /// A client iterating a second map in similar insertion order can
+    /// often supply a slot. Always check the key, since deletions and
+    /// compaction may have moved the value.
+    #[inline]
+    pub(crate) fn get_or_insert_at(&mut self, k: K, hint: usize) -> &mut V
+    where
+        V: Default,
+    {
+        if matches!(self.slots.get(hint),Some(Some((key,_))) if *key==k) {
+            return &mut self.slots[hint].as_mut().unwrap().1;
+        }
+        self.get_or_insert_default(k)
+    }
+
     /// Inserts or replaces; a replaced value keeps its position. Returns the old value.
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        match self.index.get(&k) {
-            Some(&i) => self.slots[i].replace((k, v)).map(|(_, old)| old),
-            None => {
-                self.index.insert(k, self.slots.len());
+        match Self::entry(&mut self.index, &self.slots, k) {
+            Entry::Occupied(e) => self.slots[*e.get()].replace((k, v)).map(|(_, old)| old),
+            Entry::Vacant(e) => {
+                e.insert(self.slots.len());
                 self.slots.push(Some((k, v)));
                 None
             }
@@ -86,8 +137,19 @@ impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
 
     /// Removes `k` and keeps the order of the remaining entries.
     pub fn shift_remove(&mut self, k: &K) -> Option<V> {
-        let i = self.index.remove(k)?;
+        let (i, _) = self
+            .index
+            .find_entry(FxBuildHasher.hash_one(k), |&i| {
+                Self::key(&self.slots, i) == *k
+            })
+            .ok()?
+            .remove();
         let v = self.slots[i].take().map(|(_, v)| v);
+        // The pending queue repeatedly pops the most recent callee.
+        // Don't make it walk a growing suffix of deleted entries.
+        while matches!(self.slots.last(), Some(None)) {
+            self.slots.pop();
+        }
         if self.slots.len() > 32 && self.slots.len() > 2 * self.index.len() {
             self.compact();
         }
@@ -96,19 +158,47 @@ impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
 
     fn compact(&mut self) {
         self.slots.retain(Option::is_some);
-        for (i, slot) in self.slots.iter().enumerate() {
-            let (k, _) = slot.as_ref().expect("retained slot is live");
-            self.index.insert(*k, i);
+        self.index.clear();
+        let hash = |&i: &usize| FxBuildHasher.hash_one(Self::key(&self.slots, i));
+        for i in 0..self.slots.len() {
+            self.index.insert_unique(hash(&i), i, hash);
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    /// Exclusive upper bound for reverse scans, including tombstones.
+    /// Removal and compaction can only move existing positions left.
+    /// If this is positive, the last slot is live.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn key_at(&self, pos: usize) -> Option<K> {
+        self.slots.get(pos)?.as_ref().map(|&(k, _)| k)
+    }
+
+    /// Positions must come from the current map, before any removal
+    /// can compact it. The key itself is immutable.
+    pub(crate) fn at_mut(&mut self, pos: usize) -> Option<(K, &mut V)> {
+        self.slots.get_mut(pos)?.as_mut().map(|(key, v)| (*key, v))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        // Don't pay for clearing a large index on each subsequent tiny wave.
+        if self.index.capacity() > 4096 && self.index.len() < self.index.capacity() / 16 {
+            *self = Self::default();
+        } else {
+            self.slots.clear();
+            self.index.clear();
+        }
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         self.slots
             .iter()
             .filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> {
         self.iter().map(|(k, _)| k)
     }
 
@@ -128,7 +218,8 @@ impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
             self.compact();
         }
         self.slots.shrink_to_fit();
-        self.index.shrink_to_fit();
+        self.index
+            .shrink_to_fit(|&i| FxBuildHasher.hash_one(self.slots[i].as_ref().unwrap().0));
     }
 }
 
@@ -152,6 +243,33 @@ impl<K: Copy + Eq + Hash, V> Index<&K> for OrderedMap<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collisions_after_compaction_and_growth() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Key(u64);
+        impl Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+                0u8.hash(h)
+            }
+        }
+        let mut m = OrderedMap::new();
+        for i in 0..200 {
+            *m.get_or_insert_with(Key(i), || i) = i + 1;
+        }
+        for i in 0..150 {
+            assert_eq!(m.shift_remove(&Key(i)), Some(i + 1));
+        }
+        m.reserve(2048);
+        for i in 0..200 {
+            assert_eq!(m.insert(Key(i), i + 7), (i >= 150).then_some(i + 1));
+        }
+        assert!(m.keys().copied().eq((150..200).chain(0..150).map(Key)));
+        for i in 0..200 {
+            *m.get_mut(&Key(i)).unwrap() += 1;
+            assert_eq!(m[&Key(i)], i + 8);
+        }
+    }
 
     #[test]
     fn keeps_insertion_order_across_removals() {

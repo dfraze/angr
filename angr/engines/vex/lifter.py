@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Buffer, Callable
+from threading import RLock, local
+from typing import cast
 
 import cle
 import pyvex
 from archinfo import ArchARM
 from cachetools import LRUCache
+from pyvex.lifting.libvex import _libvex_lock
 
 from angr import claripy
 from angr import sim_options as o
 from angr.engines.engine import SimEngine
 from angr.errors import SimEngineError, SimError, SimTranslationError
 from angr.misc.ux import once
+from angr.rustylib.vexlift import deregister_all_readonly_regions
 from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, NO_OVERRIDE
 
 l = logging.getLogger(__name__)
@@ -20,10 +25,82 @@ VEX_IRSB_MAX_SIZE = 700
 VEX_IRSB_MAX_INST = 99
 
 
+class _RegionState:
+    def __init__(self):
+        self.switch = RLock()
+        self.active: Callable[[], None] | None = None
+
+
+class _ThreadRegionState(_RegionState, local):
+    """One registration table per calling thread in threaded pyvex."""
+
+
+class VexReadOnlyRegions:
+    """Bind immutable sections while a scan is using libVEX.
+
+    Track the active image at the same scope as the native table. An older
+    pyvex has a single table shared by all projects. A threaded build has
+    one per OS thread. Detached Rayon jobs scope their own registrations.
+    """
+
+    _state = _ThreadRegionState() if hasattr(pyvex.pvc, "_vex_api_v1") else _RegionState()
+
+    def __init__(self, engine: VEXLifter, register: Callable[[], None]):
+        self._register = register
+        self._engine = engine
+        self._previous = engine.readonly_regions
+        engine.readonly_regions = self
+
+    def _select(self):
+        # Called with both locks held. Keep the original registration order
+        # for overlapping ranges and never expose a partially changed table.
+        if self._state.active is self._register:
+            return
+        self._state.active = None
+        deregister_all_readonly_regions()
+        try:
+            self._register()
+        except BaseException:
+            deregister_all_readonly_regions()
+            raise
+        self._state.active = self._register
+
+    def acquire(self):
+        # The native lifter holds _libvex_lock until it has read the lift result.
+        with self._state.switch:
+            _libvex_lock.acquire()  # pylint:disable=consider-using-with
+            try:
+                self._select()
+            except BaseException:
+                _libvex_lock.release()
+                raise
+
+    @staticmethod
+    def release():
+        _libvex_lock.release()
+
+    def lift(self, *args, **kwargs):
+        # PyVEX acquires the non-reentrant _libvex_lock internally. Prevent
+        # another scan from switching tables between selection and the lift.
+        with self._state.switch:
+            with _libvex_lock:
+                self._select()
+            return pyvex.lift(*args, **kwargs)
+
+    def close(self):
+        self._engine.readonly_regions = self._previous
+        with self._state.switch, _libvex_lock:
+            if self._state.active is self._register:
+                self._state.active = None
+                deregister_all_readonly_regions()
+
+
 class VEXLifter(SimEngine):
     """
     Implements the VEX lifter engine mixin.
     """
+
+    readonly_regions: VexReadOnlyRegions | None = None
 
     def __init__(
         self,
@@ -258,12 +335,17 @@ class VEXLifter(SimEngine):
             self._block_cache_misses += 1
 
         # phase 5: call into pyvex
-        buff: bytes | claripy.ast.BV
+        # pyvex slices the input on a partial NoDecode before trying the
+        # next lifter. A CLE backer can be many megabytes long. Preserve
+        # the complete buffer and offset without copying it on every slice.
+        # Pass other buffers supplied by inspection breakpoints through to pyvex.
+        lift_buffer = memoryview(buff) if isinstance(buff, (bytes, bytearray)) else cast(Buffer, buff)
         l.debug("Creating IRSB of %s at %#x", arch, addr)
         try:
             for subphase in range(2):
-                irsb = pyvex.lift(
-                    buff,
+                lift = self.readonly_regions.lift if load_from_ro_regions and self.readonly_regions else pyvex.lift
+                irsb = lift(
+                    lift_buffer,
                     addr + thumb,
                     arch,
                     max_bytes=size,
@@ -296,7 +378,8 @@ class VEXLifter(SimEngine):
         # phase x: error handling
         except pyvex.PyVEXError as e:
             l.debug("VEX translation error at %#x", addr)
-            l.debug("Using bytes: %r", buff[offset : offset + size])
+            if l.isEnabledFor(logging.DEBUG) and isinstance(lift_buffer, Buffer):
+                l.debug("Using bytes: %r", bytes(memoryview(lift_buffer)[offset : offset + size]))
             raise SimTranslationError("Unable to translate bytecode") from e
 
     # The bytes that libVEX may read around the lift window. libVEX decodes an instruction that starts

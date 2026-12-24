@@ -16,6 +16,8 @@ import pyvex
 
 import angr
 from angr.knowledge_plugins.cfg import MemoryDataSort
+from angr.rustylib import SegmentList
+from angr.rustylib.memory_data import MemoryDataStore, tidy_data_references
 from tests.common import bin_location
 
 l = logging.getLogger(__name__)
@@ -28,6 +30,42 @@ def cstring_to_unicode_string(cstr: bytes) -> bytes:
 
 
 class TestCfgfastDataReferences(unittest.TestCase):
+    def test_two_destinations_in_one_instruction(self):
+        # mov dword ptr [rip+6], 0x400020 at 0x400000, followed by ret.
+        # VEX records the store address and then the immediate.
+        code = bytes.fromhex("c7050600000020004000c3").ljust(128, b"\x00")
+        project = angr.load_shellcode(code, arch="AMD64", load_address=0x400000)
+        cfg = project.analyses.CFGFast()
+        assert {ref.dst for ref in cfg.kb.xrefs.get_xrefs_by_ins_addr(0x400000)} == {0x400010, 0x400020}
+        assert cfg.model.insn_addr_to_memory_data[0x400000].addr == 0x400020
+
+    def test_pointer_array_discovery_order(self):
+        base = 0x400000
+        first, second, known, code = (base + off for off in (0xA0, 0x60, 0x80, 0xC0))
+        image = struct.pack("<8Q", known, first, first, code, first, 0, second, known).ljust(256, b"\0")
+        snapshot = angr.load_shellcode(image, arch="AMD64", load_address=base).loader_snapshot()
+        store = MemoryDataStore()
+        for addr in (base, base + 32):
+            store.set(addr, 32, None, MemoryDataSort.PointerArray, None, None, None)
+        store.set(known, 4, None, MemoryDataSort.Integer, None, None, None)
+        # Cross the parallel pass threshold without adding more pointers.
+        for addr in range(base + 256, base + 256 + 65536):
+            store.set(addr, 0, None, MemoryDataSort.SegmentBoundary, None, None, None)
+        reference = store.copy()
+
+        def scan(data, **kwargs):
+            segments = SegmentList()
+            segments.occupy(code, 4, "code")
+            return tidy_data_references(data, snapshot, seg_list=segments, fill_gaps=False, **kwargs)
+
+        # A supplied key list selects the ordered, non-speculative path.
+        expected = scan(reference, memory_data_addrs=reference.addrs())
+        assert expected == (True, [first, second])
+        assert scan(store) == expected
+        assert store.pointer_addr(first) == base + 8
+        assert store.pointer_addr(second) == base + 48
+        assert store.__getstate__() == reference.__getstate__()
+
     def test_data_references_x86_64(self):
         path = os.path.join(test_location, "x86_64", "fauxware")
         proj = angr.Project(path, auto_load_libs=False)

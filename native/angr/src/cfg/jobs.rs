@@ -12,21 +12,24 @@
 //! Iteration orders that came from Python sets (`PendingJobs._updated_functions`, the `FunctionReturn` sets) are
 //! reproduced with `cpython_set_order`, so the scan visits them in the same order as before.
 
-use std::collections::{BinaryHeap, VecDeque};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::sync::{LazyLock, RwLock};
 
+use fixedbitset::FixedBitSet;
+use indexmap::IndexSet;
 use pyo3::exceptions::{PyIndexError, PyStopIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 use pyo3::{PyTraverseError, PyVisit, intern};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
-use crate::cfg::graph::{CfgGraph, FLAG_SYSCALL, FLAG_THUMB};
-use crate::cfg::mirror::HookMirror;
+use crate::cfg::graph::{CfgGraph, FLAG_SYSCALL, FLAG_THUMB, ScanNode};
 use crate::cfg::scan::{LoaderSnapshot, Snapshot};
 use crate::function_graph::{FunctionGraph, NodeKind};
+use crate::ordered_map::OrderedMap;
 use crate::recovery_functions::{NodeSpec, RecoveryFunctions};
 use crate::shared_borrow::SharedBorrow;
 use crate::vexlift::{IJK_INVALID, JUMPKIND_NAMES};
@@ -42,9 +45,11 @@ struct JkTable {
     index: FxHashMap<&'static str, u16>,
 }
 
+const PSEUDO_JUMP_KINDS: [&str; 3] = ["Ijk_FakeRet", "Ijk_Exception", "Ijk_NoHook"];
+
 static JK_TABLE: LazyLock<RwLock<JkTable>> = LazyLock::new(|| {
     let mut names: Vec<&'static str> = JUMPKIND_NAMES.to_vec();
-    names.extend(["Ijk_FakeRet", "Ijk_Exception", "Ijk_NoHook"]);
+    names.extend(PSEUDO_JUMP_KINDS);
     let index = names
         .iter()
         .enumerate()
@@ -74,8 +79,18 @@ pub fn jk_intern(name: &str) -> u16 {
     i
 }
 
+#[inline]
 pub fn jk_name(jk: u16) -> &'static str {
-    JK_TABLE.read().unwrap().names[jk as usize]
+    // The immutable prefix is shared with JK_TABLE. Only extensions
+    // registered at runtime need synchronization.
+    let i = jk as usize;
+    if i < JUMPKIND_NAMES.len() {
+        JUMPKIND_NAMES[i]
+    } else if let Some(name) = PSEUDO_JUMP_KINDS.get(i - JUMPKIND_NAMES.len()) {
+        name
+    } else {
+        JK_TABLE.read().unwrap().names[i]
+    }
 }
 
 /// The jumpkind id of a VEX `IRJumpKind` value (as in `LiftSummary.jumpkind`).
@@ -125,26 +140,26 @@ pub fn py_hash_tuple(items: &[i64]) -> i64 {
 /// never removing one (setobject.c: linear probing then perturbation, resize at 3/5 fill). Returns indices into
 /// `hashes`.
 pub fn cpython_set_order(hashes: &[i64]) -> Vec<usize> {
-    const LINEAR_PROBES: usize = 9;
-    const PERTURB_SHIFT: u32 = 5;
-    const MINSIZE: usize = 8;
+    // Hashes remain available during every resize. A slot only needs
+    // the position, and no slice of i64 can have a usize::MAX index.
+    const EMPTY: usize = usize::MAX;
 
-    fn insert_clean(table: &mut [Option<(usize, i64)>], mask: usize, idx: usize, hash: i64) {
+    fn insert_clean(table: &mut [usize], mask: usize, idx: usize, hash: i64) {
         let mut perturb = hash as u64;
         let mut i = (hash as u64 as usize) & mask;
         loop {
-            let probes = if i + LINEAR_PROBES <= mask {
-                LINEAR_PROBES
+            let probes = if i + SET_LINEAR_PROBES <= mask {
+                SET_LINEAR_PROBES
             } else {
                 0
             };
             for slot in &mut table[i..=i + probes] {
-                if slot.is_none() {
-                    *slot = Some((idx, hash));
+                if *slot == EMPTY {
+                    *slot = idx;
                     return;
                 }
             }
-            perturb >>= PERTURB_SHIFT;
+            perturb >>= SET_PERTURB_SHIFT;
             i = (i
                 .wrapping_mul(5)
                 .wrapping_add(1)
@@ -153,7 +168,7 @@ pub fn cpython_set_order(hashes: &[i64]) -> Vec<usize> {
         }
     }
 
-    let mut table: Vec<Option<(usize, i64)>> = vec![None; MINSIZE];
+    let mut table = vec![EMPTY; SET_MINSIZE];
     let mut used = 0usize;
     for (idx, &hash) in hashes.iter().enumerate() {
         let mask = table.len() - 1;
@@ -162,20 +177,24 @@ pub fn cpython_set_order(hashes: &[i64]) -> Vec<usize> {
         // no dummies, so fill == used
         if used * 5 >= mask * 3 {
             let minused = if used > 50000 { used * 2 } else { used * 4 };
-            let mut newsize = MINSIZE;
+            let mut newsize = SET_MINSIZE;
             while newsize <= minused {
                 newsize <<= 1;
             }
-            let mut newtable = vec![None; newsize];
-            for &(i, h) in table.iter().flatten() {
-                insert_clean(&mut newtable, newsize - 1, i, h);
+            let mut newtable = vec![EMPTY; newsize];
+            for &i in &table {
+                if i != EMPTY {
+                    insert_clean(&mut newtable, newsize - 1, i, hashes[i]);
+                }
             }
             table = newtable;
         }
     }
-    table.into_iter().flatten().map(|(i, _)| i).collect()
+    table.retain(|&i| i != EMPTY);
+    table
 }
 
+// ---------------------------------------------------------------------------------------------------------------
 const SET_LINEAR_PROBES: usize = 9;
 const SET_PERTURB_SHIFT: u32 = 5;
 const SET_MINSIZE: usize = 8;
@@ -319,107 +338,7 @@ impl PyIntSet {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Insertion-ordered map with Python dict deletion semantics
-// ---------------------------------------------------------------------------------------------------------------
-
-/// A map that iterates in insertion order; removing a key and inserting it again moves it to the end (Python
-/// `dict` semantics). Removal is O(1) amortized (tombstones, compacted when they outnumber live entries).
-pub struct OrderedMap<K, V> {
-    entries: Vec<Option<(K, V)>>,
-    index: FxHashMap<K, usize>,
-}
-
-impl<K: Copy + Eq + Hash, V> Default for OrderedMap<K, V> {
-    fn default() -> Self {
-        OrderedMap {
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-}
-
-impl<K: Copy + Eq + Hash, V> OrderedMap<K, V> {
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    pub fn contains_key(&self, k: &K) -> bool {
-        self.index.contains_key(k)
-    }
-
-    pub fn get(&self, k: &K) -> Option<&V> {
-        self.index
-            .get(k)
-            .map(|&i| &self.entries[i].as_ref().unwrap().1)
-    }
-
-    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
-        let i = *self.index.get(k)?;
-        Some(&mut self.entries[i].as_mut().unwrap().1)
-    }
-
-    /// Inserts at the end unless the key exists (then the value is left alone); returns the value.
-    pub fn entry_or_insert_with(&mut self, k: K, f: impl FnOnce() -> V) -> &mut V {
-        let i = match self.index.get(&k) {
-            Some(&i) => i,
-            None => {
-                self.entries.push(Some((k, f())));
-                let i = self.entries.len() - 1;
-                self.index.insert(k, i);
-                i
-            }
-        };
-        &mut self.entries[i].as_mut().unwrap().1
-    }
-
-    pub fn remove(&mut self, k: &K) -> Option<V> {
-        let i = self.index.remove(k)?;
-        let (_, v) = self.entries[i].take().unwrap();
-        while matches!(self.entries.last(), Some(None)) {
-            self.entries.pop();
-        }
-        if self.entries.len() > 32 && self.entries.len() > 2 * self.index.len() {
-            self.compact();
-        }
-        Some(v)
-    }
-
-    fn compact(&mut self) {
-        self.entries.retain(Option::is_some);
-        self.index.clear();
-        for (i, e) in self.entries.iter().enumerate() {
-            self.index.insert(e.as_ref().unwrap().0, i);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.index.clear();
-    }
-
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
-        self.entries.iter().flatten().map(|(k, v)| (k, v))
-    }
-
-    pub fn keys(&self) -> impl DoubleEndedIterator<Item = K> + '_ {
-        self.iter().map(|(k, _)| *k)
-    }
-
-    pub fn last_key(&self) -> Option<K> {
-        self.keys().next_back()
-    }
-
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.entries.iter_mut().flatten().map(|(_, v)| v)
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
+// Records follow.
 // Records
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -468,15 +387,34 @@ impl JobType {
     }
 }
 
-/// Where a record's CFG node lives.
+/// Where a record's CFG node lives. Store its SimProcedure flag
+/// alongside the discriminant to keep a source within 32 bytes. Both
+/// node IDs and signed source sizes retain their entire value range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeRef {
     /// A node of the scan's `CfgGraph`.
-    Id(u64),
+    Id(u64, bool),
     /// A node removed from the graph; `ScanState.orphans[i]` is its detached `CFGNode`.
-    Orphan(u32),
+    Orphan(u32, bool),
     /// Not bound yet: a Python-side object that carries the node object itself.
-    Unbound,
+    Unbound(bool),
+}
+
+impl NodeRef {
+    fn simproc(self) -> bool {
+        match self {
+            Self::Id(_, flag) | Self::Orphan(_, flag) | Self::Unbound(flag) => flag,
+        }
+    }
+
+    fn same_location(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Id(a, _), Self::Id(b, _)) => a == b,
+            (Self::Orphan(a, _), Self::Orphan(b, _)) => a == b,
+            (Self::Unbound(_), Self::Unbound(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 /// A source CFG node: its identity (`CFGNode.__eq__` compares addr, size and SimProcedure name) and where it lives.
@@ -484,13 +422,12 @@ pub enum NodeRef {
 pub struct SrcNode {
     pub addr: u64,
     pub size: i64,
-    pub simproc: bool,
     pub node: NodeRef,
 }
 
 impl SrcNode {
     fn key(&self) -> (u64, i64, bool) {
-        (self.addr, self.size, self.simproc)
+        (self.addr, self.size, self.node.simproc())
     }
 }
 
@@ -549,22 +486,238 @@ impl FuncEdge {
     }
 }
 
+/// Ordinary scanner jobs already carry both endpoints and the source
+/// statement. Store only the fields the job header cannot supply, then
+/// expand on the stack at commit. Python jobs can have arbitrary edges.
+#[derive(Clone, Debug, Default)]
+pub enum DeferredEdges {
+    #[default]
+    None,
+    Transition {
+        owner: u64,
+        outside: bool,
+        exception: bool,
+        // Only for an ordinary traced successor resolved in this drain.
+        // The fields fit alongside the origin in an existing job slot.
+        dst_id: u64,
+        dst_size: u32,
+        dst_x87: Option<bool>,
+    },
+    Call {
+        owner: u64,
+        return_site: u64,
+        // The same caller is used twice. Keep the lookup hint in unused
+        // bytes and recheck its address after any queue handoff.
+        caller_row: u32,
+    },
+    FakeRet {
+        callee: u64,
+        caller_row: u32,
+        confirmed: bool,
+    },
+    Explicit(Box<[FuncEdge]>),
+}
+
+impl DeferredEdges {
+    pub(crate) fn transition(
+        owner: u64,
+        outside: bool,
+        exception: bool,
+        known: Option<ScanNode>,
+    ) -> Self {
+        let (dst_id, dst_size, dst_x87) = match known {
+            Some(n) if n.ordinary && !n.thumb => (n.id, n.size, n.x87),
+            _ => (0, 0, None),
+        };
+        Self::Transition {
+            owner,
+            outside,
+            exception,
+            dst_id,
+            dst_size,
+            dst_x87,
+        }
+    }
+
+    pub(crate) fn traced_target(&self) -> Option<ScanNode> {
+        let Self::Transition {
+            dst_id,
+            dst_size,
+            dst_x87: Some(x87),
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        Some(ScanNode {
+            id: dst_id,
+            size: dst_size,
+            x87: Some(x87),
+            thumb: false,
+            ordinary: true,
+        })
+    }
+}
+const _: () = assert!(size_of::<DeferredEdges>() <= 24);
+
+/// Ordinary scanner jobs refer to a live block. They repeat its start
+/// as last_addr and have no GP or explicit return target. Keep that
+/// case inline. A Python job or an unusual source keeps the full key.
+/// A source node in one of the first 4096 segments. Neither the
+/// segment size nor the number of aliases is limited by this hint.
+#[derive(Clone, Copy, Debug)]
+struct SourceId(u32);
+
+impl SourceId {
+    const LOCAL_BITS: u32 = 20;
+    const LOCAL_MASK: u32 = (1 << Self::LOCAL_BITS) - 1;
+
+    fn new(id: u64) -> Option<Self> {
+        let (slot, local) = crate::cfg::graph::split_id(id);
+        (slot <= (u32::MAX >> Self::LOCAL_BITS) && local <= Self::LOCAL_MASK)
+            .then_some(Self((slot << Self::LOCAL_BITS) | local))
+    }
+
+    fn id(self) -> u64 {
+        crate::cfg::graph::node_id(self.0 >> Self::LOCAL_BITS, self.0 & Self::LOCAL_MASK)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum JobSite {
+    #[default]
+    Empty,
+    Block {
+        addr: u64,
+        id: SourceId,
+        size: u8,
+        offset: u8,
+        stmt: i8,
+    },
+    Explicit(Box<Origin>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Origin {
+    src: Option<SrcNode>,
+    // Python jobs may carry this independently of the edge list.
+    returning_source: Option<u64>,
+    ret_target: Option<u64>,
+    last_addr: Option<u64>,
+    ins_addr: Option<u64>,
+    stmt: Option<i64>,
+    gp: Option<u64>,
+}
+
+impl JobSite {
+    fn source(&self) -> Option<SrcNode> {
+        match self {
+            Self::Empty => None,
+            Self::Block { addr, id, size, .. } => Some(SrcNode {
+                addr: *addr,
+                size: i64::from(*size),
+                node: NodeRef::Id(id.id(), false),
+            }),
+            Self::Explicit(s) => s.src,
+        }
+    }
+    /// The compact identity is independent of the live node handle.
+    /// A detached site must still produce the same registration key.
+    fn edge_key(&self) -> Option<(u64, u32, u64, i32)> {
+        match self {
+            Self::Block {
+                addr,
+                size,
+                offset,
+                stmt,
+                ..
+            } => Some((
+                *addr,
+                u32::from(*size),
+                addr.wrapping_add(u64::from(*offset)),
+                i32::from(*stmt),
+            )),
+            Self::Explicit(s) => {
+                let src = s.src?;
+                if src.node.simproc()
+                    || s.last_addr != Some(src.addr)
+                    || s.ret_target.is_some()
+                    || s.gp.is_some()
+                {
+                    return None;
+                }
+                Some((
+                    src.addr,
+                    u32::try_from(src.size).ok()?,
+                    s.ins_addr?,
+                    i32::try_from(s.stmt?).ok()?,
+                ))
+            }
+            Self::Empty => None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Block { .. } => false,
+            Self::Explicit(s) => {
+                s.src.is_none()
+                    && s.last_addr.is_none()
+                    && s.ins_addr.is_none()
+                    && s.stmt.is_none()
+                    && s.gp.is_none()
+                    && s.ret_target.is_none()
+            }
+        }
+    }
+
+    #[cold]
+    fn expand(&mut self) {
+        let mut site = Origin::default();
+        if let Self::Block {
+            addr, offset, stmt, ..
+        } = *self
+        {
+            site.src = self.source();
+            site.last_addr = Some(addr);
+            site.ins_addr = Some(addr.wrapping_add(u64::from(offset)));
+            site.stmt = Some(i64::from(stmt));
+        }
+        *self = Self::Explicit(Box::new(site));
+    }
+    fn edit(&mut self) -> &mut Origin {
+        if !matches!(self, Self::Explicit(_)) {
+            self.expand();
+        }
+        let Self::Explicit(site) = self else {
+            unreachable!()
+        };
+        site
+    }
+    // Only materialize a live source if this is the node being
+    // detached. Other queued jobs are unaffected by the removal.
+    fn source_mut(&mut self, id: u64) -> Option<&mut SrcNode> {
+        if matches!(self, Self::Block {id:i,..} if i.id()==id) {
+            self.expand();
+        }
+        match self {
+            Self::Explicit(s) => s.src.as_mut(),
+            _ => None,
+        }
+    }
+}
+
 /// A `CFGJob`.
 #[derive(Clone, Debug)]
 pub struct JobRec {
     pub addr: u64,
     pub func_addr: u64,
     pub jumpkind: u16,
-    pub ret_target: Option<u64>,
-    pub last_addr: Option<u64>,
-    pub src: Option<SrcNode>,
-    pub src_ins_addr: Option<u64>,
-    pub src_stmt_idx: Option<i64>,
-    pub returning_source: Option<u64>,
+    site: JobSite,
     pub syscall: bool,
     pub job_type: JobType,
-    pub gp: Option<u64>,
-    pub func_edges: Vec<FuncEdge>,
+    pub func_edges: DeferredEdges,
 }
 
 impl JobRec {
@@ -573,17 +726,159 @@ impl JobRec {
             addr,
             func_addr,
             jumpkind,
-            ret_target: None,
-            last_addr: None,
-            src: None,
-            src_ins_addr: None,
-            src_stmt_idx: None,
-            returning_source: None,
+            site: JobSite::Empty,
             syscall: false,
             job_type: JobType::Normal,
-            gp: None,
-            func_edges: Vec::new(),
+            func_edges: DeferredEdges::None,
         }
+    }
+    #[inline]
+    pub(crate) fn from_block(
+        addr: u64,
+        owner: u64,
+        jk: u16,
+        src: SrcNode,
+        ins_addr: Option<u64>,
+        stmt: i64,
+        func_edges: DeferredEdges,
+    ) -> Self {
+        let site = if let NodeRef::Id(id, false) = src.node
+            && let Some(ins) = ins_addr
+            && let Some(id) = SourceId::new(id)
+            && let Ok(size) = u8::try_from(src.size)
+            && let Ok(offset) = u8::try_from(ins.wrapping_sub(src.addr))
+            && let Ok(stmt) = i8::try_from(stmt)
+        {
+            JobSite::Block {
+                addr: src.addr,
+                id,
+                size,
+                offset,
+                stmt,
+            }
+        } else {
+            JobSite::Explicit(Box::new(Origin {
+                src: Some(src),
+                last_addr: Some(src.addr),
+                ins_addr,
+                stmt: Some(stmt),
+                ..Origin::default()
+            }))
+        };
+        Self {
+            addr,
+            func_addr: owner,
+            jumpkind: jk,
+            site,
+            syscall: false,
+            job_type: JobType::Normal,
+            func_edges,
+        }
+    }
+    /// A fake return shares the call instruction and source, but
+    /// the call's architecture-specific GP does not follow it.
+    pub(crate) fn return_job(&self, confirmed: bool) -> Self {
+        let DeferredEdges::Call {
+            owner,
+            return_site,
+            caller_row,
+        } = self.func_edges
+        else {
+            unreachable!()
+        };
+        let mut site = self.site.clone();
+        if let JobSite::Explicit(origin) = &mut site {
+            origin.gp = None;
+        }
+        Self {
+            addr: return_site,
+            func_addr: owner,
+            jumpkind: JK_FAKERET,
+            site,
+            syscall: false,
+            job_type: JobType::Normal,
+            func_edges: DeferredEdges::FakeRet {
+                caller_row,
+                callee: self.addr,
+                confirmed,
+            },
+        }
+    }
+    pub(crate) fn src(&self) -> Option<SrcNode> {
+        self.site.source()
+    }
+    pub(crate) fn set_src(&mut self, src: Option<SrcNode>) {
+        if src.is_some() || !matches!(self.site, JobSite::Empty) {
+            self.site.edit().src = src;
+        }
+    }
+    /// The native fake-return edge already has the full callee address.
+    /// Only jobs with arbitrary Python edges need a separate field.
+    pub(crate) fn returning_source(&self) -> Option<u64> {
+        match (&self.func_edges, &self.site) {
+            (DeferredEdges::FakeRet { callee, .. }, _) => Some(*callee),
+            (_, JobSite::Explicit(site)) => site.returning_source,
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_returning_source(&mut self, v: Option<u64>) {
+        assert!(!matches!(self.func_edges, DeferredEdges::FakeRet { .. }));
+        self.site.edit().returning_source = v;
+    }
+    pub(crate) fn last_addr(&self) -> Option<u64> {
+        match &self.site {
+            JobSite::Block { addr, .. } => Some(*addr),
+            JobSite::Explicit(s) => s.last_addr,
+            _ => None,
+        }
+    }
+    pub(crate) fn src_ins_addr(&self) -> Option<u64> {
+        match &self.site {
+            JobSite::Block { addr, offset, .. } => Some(addr.wrapping_add(u64::from(*offset))),
+            JobSite::Explicit(s) => s.ins_addr,
+            _ => None,
+        }
+    }
+    pub(crate) fn src_stmt_idx(&self) -> Option<i64> {
+        match &self.site {
+            JobSite::Block { stmt, .. } => Some(i64::from(*stmt)),
+            JobSite::Explicit(s) => s.stmt,
+            _ => None,
+        }
+    }
+    pub(crate) fn gp(&self) -> Option<u64> {
+        if let JobSite::Explicit(s) = &self.site {
+            s.gp
+        } else {
+            None
+        }
+    }
+    pub(crate) fn ret_target(&self) -> Option<u64> {
+        if let JobSite::Explicit(s) = &self.site {
+            s.ret_target
+        } else {
+            None
+        }
+    }
+    pub(crate) fn set_gp(&mut self, value: Option<u64>) {
+        if value.is_some() || matches!(self.site, JobSite::Explicit(_)) {
+            self.site.edit().gp = value;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_ret_target(&mut self, value: Option<u64>) {
+        self.site.edit().ret_target = value;
+    }
+    pub(crate) fn set_last_addr(&mut self, value: Option<u64>) {
+        self.site.edit().last_addr = value;
+    }
+    pub(crate) fn set_src_ins_addr(&mut self, value: Option<u64>) {
+        self.site.edit().ins_addr = value;
+    }
+    pub(crate) fn set_src_stmt_idx(&mut self, value: Option<i64>) {
+        self.site.edit().stmt = value;
     }
 
     /// `CFGJob.__eq__`/`__hash__` compare every field but the function edges.
@@ -592,23 +887,83 @@ impl JobRec {
             addr: self.addr,
             func_addr: self.func_addr,
             jumpkind: self.jumpkind,
-            ret_target: self.ret_target,
-            last_addr: self.last_addr,
-            src: self.src.map(|s| s.key()),
-            src_ins_addr: self.src_ins_addr,
-            src_stmt_idx: self.src_stmt_idx,
-            returning_source: self.returning_source,
+            ret_target: self.ret_target(),
+            last_addr: self.last_addr(),
+            src: self.src().map(|s| s.key()),
+            src_ins_addr: self.src_ins_addr(),
+            src_stmt_idx: self.src_stmt_idx(),
+            returning_source: self.returning_source(),
             syscall: self.syscall,
             job_type: self.job_type,
-            gp: self.gp,
+            gp: self.gp(),
         }
     }
 
-    fn node_refs_mut(&mut self) -> impl Iterator<Item = &mut NodeRef> {
-        self.src
-            .as_mut()
+    pub(crate) fn with_edges<T>(&self, apply: impl FnOnce(&[FuncEdge]) -> T) -> T {
+        match self.func_edges {
+            DeferredEdges::None => apply(&[]),
+            DeferredEdges::Explicit(ref edges) => apply(edges),
+            DeferredEdges::Transition {
+                owner,
+                outside,
+                exception,
+                ..
+            } => apply(&[FuncEdge::Transition {
+                src: self.src(),
+                dst_addr: self.addr,
+                src_func_addr: owner,
+                to_outside: outside,
+                dst_func_addr: Some(self.func_addr),
+                stmt_idx: self.src_stmt_idx(),
+                ins_addr: self.src_ins_addr(),
+                is_exception: exception,
+            }]),
+            DeferredEdges::Call {
+                owner, return_site, ..
+            } => apply(&[FuncEdge::Call {
+                src: self.src(),
+                dst_addr: self.addr,
+                src_func_addr: owner,
+                ret_addr: Some(return_site),
+                stmt_idx: self.src_stmt_idx(),
+                ins_addr: self.src_ins_addr(),
+                syscall: false,
+            }]),
+            DeferredEdges::FakeRet {
+                callee, confirmed, ..
+            } => {
+                let edge = FuncEdge::FakeRet {
+                    src: self.src(),
+                    dst_addr: self.addr,
+                    src_func_addr: self.func_addr,
+                    confirmed: confirmed.then_some(true),
+                };
+                if confirmed {
+                    apply(&[
+                        edge,
+                        FuncEdge::Return {
+                            ret_from_addr: callee,
+                            ret_to_addr: self.addr,
+                            dst_func_addr: self.func_addr,
+                        },
+                    ])
+                } else {
+                    apply(&[edge])
+                }
+            }
+        }
+    }
+
+    fn node_refs_mut(&mut self, id: u64) -> impl Iterator<Item = &mut NodeRef> {
+        // Implicit edges share the job's source, including when it becomes an orphan.
+        let extra = match &mut self.func_edges {
+            DeferredEdges::Explicit(edges) => edges.as_mut(),
+            _ => &mut [],
+        };
+        self.site
+            .source_mut(id)
             .into_iter()
-            .chain(self.func_edges.iter_mut().filter_map(FuncEdge::src_mut))
+            .chain(extra.iter_mut().filter_map(FuncEdge::src_mut))
             .map(|s| &mut s.node)
     }
 }
@@ -631,10 +986,100 @@ pub struct JobKey {
 
 /// An entry of a function's job set: a CFGJob (equal by value) or another object (an `IndirectJump`, equal by
 /// identity).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobItem {
-    Job(JobKey),
+    // A scanner-created edge almost always lies in one 4-GiB range.
+    // Store the high bits once, in addr. Neither address zero nor any
+    // statement index is a sentinel. Use the full key across ranges.
+    Edge {
+        addr: u64,
+        func_addr: u32,
+        jumpkind: u16,
+        source: u32,
+        size: u32,
+        ins_addr: u32,
+        stmt_idx: i32,
+        returning_source: Option<u32>,
+    },
+    Start {
+        addr: u64,
+        func_addr: u64,
+        jumpkind: u16,
+        syscall: bool,
+        job_type: JobType,
+    },
+    Other(Box<JobKey>),
     Token(usize),
+}
+
+impl JobItem {
+    fn of(rec: &JobRec) -> Self {
+        // Use only fields compared by JobKey. In particular, a node can
+        // become detached between registration and deregistration.
+        if rec.job_type == JobType::Normal
+            && !rec.syscall
+            && let Some((source, size, ins_addr, stmt_idx)) = rec.site.edge_key()
+            && ((rec.addr ^ rec.func_addr)
+                | (rec.addr ^ source)
+                | (rec.addr ^ ins_addr)
+                | (rec.addr ^ rec.returning_source().unwrap_or(rec.addr)))
+                >> 32
+                == 0
+        {
+            Self::Edge {
+                addr: rec.addr,
+                func_addr: rec.func_addr as u32,
+                jumpkind: rec.jumpkind,
+                source: source as u32,
+                size,
+                ins_addr: ins_addr as u32,
+                stmt_idx,
+                returning_source: rec.returning_source().map(|a| a as u32),
+            }
+        } else if rec.returning_source().is_none() && rec.site.is_empty() {
+            Self::Start {
+                addr: rec.addr,
+                func_addr: rec.func_addr,
+                jumpkind: rec.jumpkind,
+                syscall: rec.syscall,
+                job_type: rec.job_type,
+            }
+        } else {
+            Self::Other(Box::new(rec.key()))
+        }
+    }
+}
+
+// Per-function job sets only need a bucket for each incoming edge. Equality
+// still checks the entire key, and CFGJob's Python-visible hash is unchanged.
+impl Hash for JobItem {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            JobItem::Edge {
+                addr,
+                source,
+                stmt_idx,
+                returning_source,
+                ..
+            } => {
+                state.write_u64(*addr);
+                state.write_u32(*source);
+                state.write_i32(*stmt_idx);
+                state.write_u32(returning_source.unwrap_or_default());
+            }
+            JobItem::Start { addr, job_type, .. } => {
+                state.write_u64(*addr);
+                state.write_u8(*job_type as u8);
+            }
+            JobItem::Other(k) => {
+                state.write_u64(k.addr);
+                state.write_u64(k.last_addr.unwrap_or_default());
+                state.write_i64(k.src_stmt_idx.unwrap_or_default());
+                state.write_u64(k.returning_source.unwrap_or_default());
+            }
+            JobItem::Token(t) => state.write_usize(*t),
+        }
+    }
 }
 
 /// `(callee_func_addr, caller_func_addr, call_site_addr, return_to)`
@@ -653,60 +1098,229 @@ fn function_return_hash(fr: &FunctionReturn) -> i64 {
 // State containers
 // ---------------------------------------------------------------------------------------------------------------
 
+// Only outstanding jobs live in this map. When the final job leaves,
+// transfer its address to the ordered completion list. Draining the
+// list never needs to look up or free these buckets again.
+enum Jobs {
+    One(JobItem),
+    // Most branches only have a handful of outstanding siblings. Do
+    // not build a second hash table unless the frontier actually grows.
+    Few(Vec<JobItem>),
+    Many(FxHashSet<JobItem>),
+}
+
+impl Jobs {
+    fn insert(&mut self, job: JobItem) {
+        match self {
+            Self::One(old) if *old == job => (),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Few(Vec::new())) else {
+                    unreachable!()
+                };
+                *self = Self::Few(vec![first, job]);
+            }
+            Self::Few(jobs) => {
+                if !jobs.contains(&job) {
+                    if jobs.len() == 8 {
+                        *self = Self::Many(jobs.drain(..).chain([job]).collect());
+                    } else {
+                        jobs.push(job);
+                    }
+                }
+            }
+            Self::Many(set) => {
+                set.insert(job);
+            }
+        }
+    }
+
+    /// The caller must erase the entry immediately if this returns true.
+    fn remove_last(&mut self, job: &JobItem) -> bool {
+        match self {
+            Self::One(item) => item == job,
+            Self::Few(jobs) => {
+                if let Some(i) = jobs.iter().position(|j| j == job) {
+                    jobs.swap_remove(i);
+                }
+                jobs.is_empty()
+            }
+            Self::Many(set) => set.remove(job) && set.is_empty(),
+        }
+    }
+}
+
 /// `CFGBase._jobs_to_analyze_per_function` and `_functions_without_jobs`.
 #[derive(Default)]
 pub struct JobAccounting {
-    jobs: FxHashMap<u64, FxHashSet<JobItem>>,
+    jobs: FxHashMap<u64, Jobs>,
     without_jobs: OrderedMap<u64, ()>,
+    // A call can finish the caller, finish the callee, then immediately
+    // resume the caller. Keep a short ordered suffix in one allocation.
+    // Move only the oldest completion to the ordered map when it fills.
+    recent: Vec<u64>,
+    // A continuation for a recent owner, or the first job after
+    // draining the table. Keep it inline until it runs or another
+    // registration needs the table.
+    resumed: Option<(u64, JobItem)>,
 }
 
 impl JobAccounting {
     pub fn register(&mut self, func_addr: u64, item: JobItem) {
-        let jobs = self.jobs.entry(func_addr).or_default();
-        if jobs.is_empty() {
-            self.without_jobs.remove(&func_addr);
+        if let Some((addr, old)) = self.resumed.take() {
+            // A resumed singleton never shares a bucket with the map.
+            let prior = self.jobs.insert(addr, Jobs::One(old));
+            debug_assert!(prior.is_none());
         }
-        jobs.insert(item);
+        // Discovery often issues a single job with no other work
+        // outstanding. Avoid inserting and removing the same bucket.
+        if self.remove_recent(func_addr) || (self.jobs.is_empty() && self.without_jobs.is_empty()) {
+            self.resumed = Some((func_addr, item));
+            return;
+        }
+        use std::collections::hash_map::Entry;
+        match self.jobs.entry(func_addr) {
+            Entry::Occupied(mut entry) => entry.get_mut().insert(item),
+            Entry::Vacant(entry) => {
+                self.without_jobs.shift_remove(&func_addr);
+                entry.insert(Jobs::One(item));
+            }
+        }
     }
 
     pub fn deregister(&mut self, func_addr: u64, item: &JobItem) {
-        let jobs = self.jobs.entry(func_addr).or_default();
-        jobs.remove(item);
-        if jobs.is_empty() {
-            self.without_jobs.entry_or_insert_with(func_addr, || ());
+        if let Some((addr, old)) = &self.resumed
+            && *addr == func_addr
+        {
+            if old == item {
+                self.resumed = None;
+                self.note_finish(func_addr);
+            }
+            return;
         }
+        if !self.jobs.is_empty()
+            && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.jobs.entry(func_addr)
+        {
+            if !entry.get_mut().remove_last(item) {
+                return;
+            }
+            entry.remove();
+        } else if self.recent.contains(&func_addr) || self.without_jobs.contains_key(&func_addr) {
+            return;
+        }
+        self.note_finish(func_addr);
+    }
+
+    fn finish_transient(&mut self, rec: &JobRec) {
+        let a = rec.func_addr;
+        if self.resumed.as_ref().is_some_and(|(addr, _)| *addr == a) {
+            self.deregister(a, &JobItem::of(rec));
+        } else if self.recent.last() != Some(&a) {
+            if self.remove_recent(a) {
+                self.recent.push(a);
+                return;
+            }
+            if !self.jobs.is_empty()
+                && let std::collections::hash_map::Entry::Occupied(mut entry) = self.jobs.entry(a)
+            {
+                if !entry.get_mut().remove_last(&JobItem::of(rec)) {
+                    return;
+                }
+                entry.remove();
+            } else {
+                self.without_jobs.shift_remove(&a);
+            }
+            self.note_finish(a);
+        }
+    }
+
+    fn remove_recent(&mut self, addr: u64) -> bool {
+        if let Some(index) = self.recent.iter().rposition(|&f| f == addr) {
+            self.recent.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_finish(&mut self, func_addr: u64) {
+        if self.recent.len() == 8 {
+            let oldest = self.recent.remove(0);
+            self.without_jobs.get_or_insert_with(oldest, || ());
+        }
+        self.recent.push(func_addr);
+    }
+
+    fn completions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.without_jobs
+            .keys()
+            .copied()
+            .chain(self.recent.iter().copied())
+    }
+
+    /// The native scanner consumes the entire group without invoking
+    /// Python. Clear the ordered map once instead of removing keys from
+    /// it individually and repeatedly compacting the remainder.
+    fn drain_finished(&mut self, mut visit: impl FnMut(u64)) {
+        for addr in self
+            .without_jobs
+            .keys()
+            .copied()
+            .chain(self.recent.drain(..))
+        {
+            visit(addr);
+        }
+        self.without_jobs.clear();
     }
 
     /// `_get_finished_functions`
     pub fn finished(&self) -> Vec<u64> {
-        self.without_jobs.keys().collect()
+        self.completions().collect()
     }
 
     /// `_cleanup_analysis_jobs`
     pub fn cleanup(&mut self, func_addrs: &[u64]) {
         for f in func_addrs {
+            if self.resumed.as_ref().is_some_and(|(addr, _)| addr == f) {
+                self.resumed = None;
+            }
             self.jobs.remove(f);
-            self.without_jobs.remove(f);
+            if !self.remove_recent(*f) {
+                self.without_jobs.shift_remove(f);
+            }
         }
     }
 
     pub fn has_jobs(&self, func_addr: u64) -> bool {
-        self.jobs.get(&func_addr).is_some_and(|s| !s.is_empty())
+        self.resumed
+            .as_ref()
+            .is_some_and(|(addr, _)| *addr == func_addr)
+            || self.jobs.contains_key(&func_addr)
     }
 }
 
 /// `PendingJobs` of cfg_fast.py: return-site jobs bucketed by callee (`returning_source`), in insertion order.
 #[derive(Default)]
 pub struct PendingJobs {
-    /// Each value is the order in which the key was added, and the jobs.
-    jobs: OrderedMap<Option<u64>, (u64, Vec<JobRec>)>,
-    returning: FxHashSet<Option<u64>>,
-    /// The orders and the addresses of returning functions with pending jobs. The function that was added last comes
-    /// first. An entry stays until `pop` finds that all pending jobs of the function are gone.
-    returning_queue: BinaryHeap<(u64, Option<u64>)>,
-    next_order: u64,
+    jobs: OrderedMap<Option<u64>, Vec<JobRec>>,
+    // A short suffix of distinct callees often unwinds in reverse
+    // order. Each has a single return, after all the indexed buckets.
+    // An insertion into an older bucket does not affect this suffix.
+    newest: Vec<JobRec>,
+    // A confirmed call and its pending return test the same membership
+    // bit. Keep the None bucket distinct from every possible address.
+    returning: ScanAddresses,
+    returning_none: bool,
+    /// Exclusive upper bound on the last bucket eligible for a returning
+    /// pop. Removing buckets or compacting tombstones only moves it left.
+    returning_end: usize,
     /// The distinct `_updated_functions` additions since the last clear, in order.
-    updated: OrderedMap<Option<u64>, ()>,
+    // No removals until a whole update round ends. Keep the first
+    // occurrence of each address in insertion order for Python set
+    // ordering, using the same dense membership test as returning.
+    updated: Vec<Option<u64>>,
+    update_set: ScanAddresses,
+    updated_none: bool,
     count: usize,
 }
 
@@ -719,25 +1333,74 @@ impl PendingJobs {
         self.count == 0
     }
 
-    pub fn add(&mut self, rec: JobRec) {
-        let key = rec.returning_source;
-        if !self.jobs.contains_key(&key) {
-            let order = self.next_order;
-            self.next_order += 1;
-            self.jobs.entry_or_insert_with(key, || (order, Vec::new()));
-            if self.returning.contains(&key) {
-                self.returning_queue.push((order, key));
-            }
-        }
-        self.jobs.get_mut(&key).unwrap().1.push(rec);
-        self.count += 1;
+    fn can_append(&self, key: Option<u64>) -> bool {
+        key.is_some()
+            && self.newest.len() < 8
+            && !self.jobs.contains_key(&key)
+            && !self.newest.iter().any(|j| j.returning_source() == key)
     }
 
-    fn pop_from(&mut self, key: Option<u64>) -> JobRec {
-        let bucket = &mut self.jobs.get_mut(&key).unwrap().1;
+    pub fn add(&mut self, rec: JobRec) {
+        self.count += 1;
+        let key = rec.returning_source();
+        if let Some(bucket) = self.jobs.get_mut(&key) {
+            // Adding a second caller keeps the callee in its original
+            // position and cannot change the returning upper bound.
+            bucket.push(rec);
+        } else if key.is_none() {
+            // Keep the priority bucket in the indexed part.
+            self.materialize();
+            self.append(rec);
+        } else if let Some(i) = self.newest.iter().position(|j| j.returning_source() == key) {
+            // Promote only up to the repeated key. All later keys are
+            // distinct from it and remain eligible for single-job pops.
+            self.promote_through(i);
+            self.append(rec);
+        } else {
+            if self.newest.len() == 8 {
+                self.promote_through(0);
+            }
+            self.newest.push(rec);
+        }
+    }
+
+    fn promote_through(&mut self, index: usize) {
+        let mut newest = std::mem::take(&mut self.newest);
+        for job in newest.drain(..=index) {
+            self.append(job);
+        }
+        self.newest = newest;
+    }
+
+    fn materialize(&mut self) {
+        if !self.newest.is_empty() {
+            self.promote_through(self.newest.len() - 1);
+        }
+    }
+
+    fn is_returning(&self, addr: Option<u64>) -> bool {
+        match addr {
+            Some(addr) => self.returning.contains(&addr),
+            None => self.returning_none,
+        }
+    }
+
+    fn append(&mut self, rec: JobRec) {
+        let key = rec.returning_source();
+        // A pending site can stay alone until the next cleanup.
+        // Don't allocate space for four full jobs for each new callee.
+        let bucket = self.jobs.get_or_insert_with(key, || Vec::with_capacity(1));
+        bucket.push(rec);
+        if bucket.len() == 1 && self.is_returning(key) {
+            self.returning_end = self.jobs.slot_count();
+        }
+    }
+
+    fn pop_from(&mut self, pos: usize) -> JobRec {
+        let (key, bucket) = self.jobs.at_mut(pos).expect("live pending bucket");
         let j = bucket.pop().unwrap();
         if bucket.is_empty() {
-            self.jobs.remove(&key);
+            self.jobs.shift_remove(&key);
         }
         self.count -= 1;
         j
@@ -748,43 +1411,74 @@ impl PendingJobs {
         if self.count == 0 {
             return None;
         }
-        if !returning {
-            let key = if self.jobs.contains_key(&None) {
-                None
-            } else {
-                self.jobs.last_key()?
-            };
-            return Some(self.pop_from(key));
+        // Keep the position found by the priority checks. No removal
+        // or insertion can intervene before pop_from uses the slot.
+        if !returning && let Some(pos) = self.jobs.lookup(&None) {
+            return Some(self.pop_from(pos));
         }
-        while let Some(&(order, key)) = self.returning_queue.peek() {
-            if self.jobs.get(&key).is_some_and(|(o, _)| *o == order) {
-                return Some(self.pop_from(key));
+        if !self.newest.is_empty()
+            && let Some(i) = self
+                .newest
+                .iter()
+                .rposition(|j| !returning || self.is_returning(j.returning_source()))
+        {
+            self.count -= 1;
+            return Some(self.newest.remove(i));
+        }
+        if !returning {
+            return Some(self.pop_from(self.jobs.slot_count().checked_sub(1)?));
+        }
+        self.returning_end = self.returning_end.min(self.jobs.slot_count());
+        while self.returning_end > 0 {
+            let pos = self.returning_end - 1;
+            if let Some(key) = self.jobs.key_at(pos)
+                && self.is_returning(key)
+            {
+                return Some(self.pop_from(pos));
             }
-            self.returning_queue.pop();
+            self.returning_end = pos;
         }
         None
     }
 
     pub fn add_returning_function(&mut self, func_addr: Option<u64>) {
-        if self.returning.insert(func_addr)
-            && let Some(&(order, _)) = self.jobs.get(&func_addr)
-        {
-            self.returning_queue.push((order, func_addr));
+        let fresh = match func_addr {
+            Some(addr) => self.returning.insert(addr),
+            None => !std::mem::replace(&mut self.returning_none, true),
+        };
+        if fresh && let Some(pos) = self.jobs.lookup(&func_addr) {
+            self.returning_end = self.returning_end.max(pos + 1);
         }
-        self.updated.entry_or_insert_with(func_addr, || ());
+        self.note_update(func_addr);
     }
 
     pub fn add_nonreturning_function(&mut self, func_addr: Option<u64>) {
-        self.updated.entry_or_insert_with(func_addr, || ());
+        self.note_update(func_addr);
+    }
+
+    fn note_update(&mut self, addr: Option<u64>) {
+        let first = match addr {
+            Some(a) => self.update_set.insert(a),
+            None => !std::mem::replace(&mut self.updated_none, true),
+        };
+        if first {
+            self.updated.push(addr);
+        }
     }
 
     pub fn clear_updated_functions(&mut self) {
-        self.updated.clear();
+        for addr in self.updated.drain(..).flatten() {
+            self.update_set.remove(&addr);
+        }
+        self.updated_none = false;
     }
 
     /// `_updated_functions` in the order a Python set iterates it.
     pub fn updated_functions(&self) -> Vec<Option<u64>> {
-        let keys: Vec<Option<u64>> = self.updated.keys().collect();
+        let keys = &self.updated;
+        if keys.len() <= 1 {
+            return keys.clone();
+        }
         let hashes: Vec<i64> = keys.iter().map(|&k| py_hash_opt(k)).collect();
         cpython_set_order(&hashes)
             .into_iter()
@@ -801,13 +1495,14 @@ impl PendingJobs {
         mut warn: impl FnMut(u64) -> PyResult<()>,
         mut removed: impl FnMut(&JobRec),
     ) -> PyResult<()> {
+        self.materialize();
         let mut to_remove: Vec<(Option<u64>, Vec<usize>)> = Vec::new();
         for func_addr in self.updated_functions() {
-            let Some((_, bucket)) = self.jobs.get(&func_addr) else {
+            let Some(bucket) = self.jobs.get(&func_addr) else {
                 continue;
             };
             for (i, pe) in bucket.iter().enumerate() {
-                let Some(src) = pe.returning_source else {
+                let Some(src) = pe.returning_source() else {
                     continue;
                 };
                 match returning_of(src)? {
@@ -823,14 +1518,14 @@ impl PendingJobs {
             }
         }
         for (key, indices) in to_remove {
-            let bucket = &mut self.jobs.get_mut(&key).unwrap().1;
+            let bucket = self.jobs.get_mut(&key).unwrap();
             for &i in indices.iter().rev() {
                 removed(&bucket[i]);
                 bucket.remove(i);
                 self.count -= 1;
             }
             if bucket.is_empty() {
-                self.jobs.remove(&key);
+                self.jobs.shift_remove(&key);
             }
         }
         self.clear_updated_functions();
@@ -838,65 +1533,84 @@ impl PendingJobs {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &JobRec> {
-        self.jobs.iter().flat_map(|(_, (_, v))| v.iter())
+        self.jobs
+            .iter()
+            .flat_map(|(_, v)| v.iter())
+            .chain(self.newest.iter())
     }
 
     fn records_mut(&mut self) -> impl Iterator<Item = &mut JobRec> {
-        self.jobs.values_mut().flat_map(|(_, v)| v.iter_mut())
-    }
-}
-
-/// A callee with more FunctionReturns than this gets a hash set to find duplicates. A tuning value.
-const RETURN_SET_SCAN_LEN: usize = 16;
-
-/// The distinct FunctionReturns of one callee in insertion order. Most callees have a few, which are scanned.
-#[derive(Default)]
-struct ReturnSet {
-    items: Vec<FunctionReturn>,
-    index: Option<Box<FxHashSet<FunctionReturn>>>,
-}
-
-impl ReturnSet {
-    fn add(&mut self, fr: FunctionReturn) {
-        if let Some(index) = self.index.as_mut() {
-            if index.insert(fr) {
-                self.items.push(fr);
-            }
-            return;
-        }
-        if self.items.contains(&fr) {
-            return;
-        }
-        self.items.push(fr);
-        if self.items.len() > RETURN_SET_SCAN_LEN {
-            self.index = Some(Box::new(self.items.iter().copied().collect()));
-        }
+        self.materialize();
+        self.jobs.values_mut().flat_map(|v| v.iter_mut())
     }
 }
 
 /// `CFGFast._function_returns`: per callee, the distinct FunctionReturns in insertion order.
 #[derive(Default)]
 pub struct FunctionReturns {
-    map: FxHashMap<Option<u64>, ReturnSet>,
+    map: FxHashMap<Option<u64>, ReturnSites>,
+}
+
+// All sites in a bucket share the same callee. The common case
+// only needs a short ordered list, often just the inline site.
+type ReturnSite = (u64, u64, Option<u64>);
+enum ReturnSites {
+    One(ReturnSite),
+    Few(Vec<ReturnSite>),
+    Many(Box<IndexSet<ReturnSite, rustc_hash::FxBuildHasher>>),
+}
+
+impl ReturnSites {
+    fn insert(&mut self, site: ReturnSite) {
+        match self {
+            Self::One(first) if *first == site => {}
+            Self::One(first) => *self = Self::Few(vec![*first, site]),
+            Self::Few(sites) if sites.len() < 16 => {
+                if !sites.contains(&site) {
+                    sites.push(site);
+                }
+            }
+            Self::Few(sites) => {
+                let indexed = sites.iter().copied().chain([site]).collect();
+                *self = Self::Many(Box::new(indexed));
+            }
+            Self::Many(sites) => {
+                sites.insert(site);
+            }
+        }
+    }
 }
 
 impl FunctionReturns {
-    pub fn add(&mut self, fr: FunctionReturn) {
-        self.map.entry(fr.0).or_default().add(fr);
+    pub fn add(&mut self, (callee, caller, src, dst): FunctionReturn) {
+        let site = (caller, src, dst);
+        self.map
+            .entry(callee)
+            .and_modify(|sites| sites.insert(site))
+            .or_insert(ReturnSites::One(site));
     }
 
     pub fn contains(&self, callee: Option<u64>) -> bool {
         self.map.contains_key(&callee)
     }
 
-    /// Removes the callee's FunctionReturns and returns them in the order the Python set iterated them.
+    /// Remove the callee's sites and visit them in CPython set order.
     pub fn take(&mut self, callee: Option<u64>) -> Option<Vec<FunctionReturn>> {
-        let frs = self.map.remove(&callee)?.items;
-        let hashes: Vec<i64> = frs.iter().map(function_return_hash).collect();
+        let sites = self.map.remove(&callee)?;
+        let restore = |(caller, src, dst)| (callee, caller, src, dst);
+        let sites: Vec<_> = match sites {
+            ReturnSites::One(site) => return Some(vec![restore(site)]),
+            ReturnSites::Few(sites) => sites,
+            ReturnSites::Many(sites) => sites.into_iter().collect(),
+        };
+        let hashes: Vec<_> = sites
+            .iter()
+            .map(|&s| function_return_hash(&restore(s)))
+            .collect();
         Some(
             cpython_set_order(&hashes)
                 .into_iter()
-                .map(|i| frs[i])
+                .map(|i| restore(sites[i]))
                 .collect(),
         )
     }
@@ -913,21 +1627,123 @@ struct Ctx {
     /// The RecoveryFunctionManager over `store`; edges take the Rust path only while it is `kb.functions`.
     manager: Py<PyAny>,
     kb: Py<PyAny>,
+    kb_class: Option<Py<PyAny>>,
     sim_procedures: Py<PyDict>,
     /// `(SimMemoryError, SimEngineError)`: what `_function_add_transition_edge`/`_function_add_call_edge` swallow.
     errors: Py<PyTuple>,
+}
+
+impl Ctx {
+    /// Read the current binding on every completion wave. The standard
+    /// KnowledgeBase resolves functions through __getattr__ and its plugin
+    /// table. Missing entries must still invoke get_plugin for lazy creation.
+    fn manager_is_current(&self, py: Python<'_>) -> PyResult<bool> {
+        let kb = self.kb.bind(py);
+        let key = intern!(py, "functions");
+        if self
+            .kb_class
+            .as_ref()
+            .is_some_and(|ty| kb.get_type().is(ty.bind(py)))
+            && let Ok(plugins) = kb.getattr(intern!(py, "_plugins"))
+            && let Ok(plugins) = plugins.cast_exact::<PyDict>()
+            && let Some(manager) = plugins.get_item(key)?
+        {
+            return Ok(manager.is(self.manager.bind(py)));
+        }
+        Ok(kb.getattr(key)?.is(self.manager.bind(py)))
+    }
+}
+
+/// Scan membership sets use one bit per byte in a dense code region.
+/// Sparse regions and hooks still use full u64 keys.
+#[derive(Clone, Default)]
+pub(crate) struct ScanAddresses {
+    pub(crate) covered: crate::cfg::graph::TracePrefix,
+    base: u64,
+    bits: FixedBitSet,
+    population: usize,
+    sparse: FxHashSet<u64>,
+}
+
+impl ScanAddresses {
+    pub(crate) fn dense(&self) -> (u64, &FixedBitSet) {
+        (self.base, &self.bits)
+    }
+
+    pub(crate) fn from_sparse(addrs: impl Iterator<Item = u64>) -> Self {
+        Self {
+            sparse: addrs.collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn enable_dense(&mut self, start: u64, end: u64) {
+        if !self.bits.is_empty() {
+            return;
+        }
+        self.base = start;
+        self.bits = FixedBitSet::with_capacity((end - start) as usize);
+        for addr in std::mem::take(&mut self.sparse) {
+            self.insert(addr);
+        }
+    }
+
+    fn offset(&self, addr: u64) -> Option<usize> {
+        let offset = addr.wrapping_sub(self.base);
+        (offset < self.bits.len() as u64).then_some(offset as usize)
+    }
+
+    fn len(&self) -> usize {
+        self.population + self.sparse.len()
+    }
+
+    pub(crate) fn insert(&mut self, addr: u64) -> bool {
+        if let Some(i) = self.offset(addr) {
+            let new = !self.bits.put(i);
+            self.population += usize::from(new);
+            new
+        } else {
+            self.sparse.insert(addr)
+        }
+    }
+
+    pub(crate) fn contains(&self, addr: &u64) -> bool {
+        match self.offset(*addr) {
+            Some(i) => self.bits.contains(i),
+            None => self.sparse.contains(addr),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, addr: &u64) {
+        {
+            self.covered = Default::default();
+        }
+        if let Some(i) = self.offset(*addr) {
+            self.population -= usize::from(self.bits.contains(i));
+            self.bits.set(i, false);
+        } else {
+            self.sparse.remove(addr);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bits
+            .ones()
+            .map(|i| self.base + i as u64)
+            .chain(self.sparse.iter().copied())
+    }
 }
 
 #[pyclass(module = "angr.rustylib.cfg.jobs")]
 pub struct ScanState {
     pub queue: VecDeque<JobRec>,
     /// `ForwardAnalysis._job_map` keys.
-    pub queued_addrs: FxHashSet<u64>,
+    queued_addrs: ScanAddresses,
     pub pending: PendingJobs,
     pub accounting: JobAccounting,
-    pub traced: FxHashSet<u64>,
+    pub(crate) traced: ScanAddresses,
     /// `_completed_functions`
-    pub completed: FxHashSet<u64>,
+    pub(crate) completed: ScanAddresses,
     pub function_returns: FunctionReturns,
     /// Registered non-CFGJob objects, kept alive so their ids stay unique.
     tokens: FxHashMap<usize, Py<PyAny>>,
@@ -938,18 +1754,444 @@ pub struct ScanState {
     ctx: Option<Ctx>,
 }
 
+/// Scanner-local front of the FIFO. A single successor or pending
+/// return following an empty queue can be consumed without publishing
+/// it to the deque and address index. The scanner holds an exclusive
+/// borrow until restore, including when a plan falls back or fails.
+/// A fork always stages all successors in the real queue.
+pub(crate) struct ReadyDrain {
+    // The front job may require source checks even when we can
+    // defer registration of jobs appended behind it.
+    pub(crate) registered: usize,
+    distinct_sources: bool,
+    next: Option<JobRec>,
+    // These positions are valid only while the scanner holds both
+    // stores. Never attach them to jobs crossing a queue handoff.
+    next_owner: Option<usize>,
+    newest_caller: Option<(u64, usize)>,
+    // Caller row when both the call and its confirmed continuation
+    // will run next. Reuse the call record after committing the edge.
+    paired: Option<usize>,
+    // A suffix of newest has distinct keys and confirmed return sites.
+    // It will be popped before the next completion check, or registered
+    // in order before handing the stores back to the general scanner.
+    deferred_returns: usize,
+}
+
+impl ReadyDrain {
+    pub(crate) fn new(st: &ScanState) -> Self {
+        // The first job leaves before any successor is emitted. The
+        // rest cannot alias a native successor if their source is absent
+        // or already traced. Only a previously untraced block can emit
+        // jobs here, and the source address is part of job equality.
+        // Bound the work on repeated handoffs of a long queue.
+        let distinct_sources = st.queue.len() <= 64
+            && st
+                .queue
+                .iter()
+                .skip(1)
+                .all(|job| job.src().is_none_or(|src| st.traced.contains(&src.addr)));
+        Self {
+            registered: st.queue.len(),
+            distinct_sources,
+            next: None,
+            next_owner: None,
+            newest_caller: None,
+            paired: None,
+            deferred_returns: 0,
+        }
+    }
+    pub(crate) fn defers_successors(&self) -> bool {
+        self.registered == 0 || self.distinct_sources
+    }
+    pub(crate) fn front<'a>(&'a self, st: &'a ScanState) -> Option<&'a JobRec> {
+        self.next.as_ref().or_else(|| st.queue.front())
+    }
+    /// A distinct last bucket wins both kinds of pop, except that an
+    /// unfiltered pop gives priority to the None bucket. A previously
+    /// buffered last job wins even if it has this key. An earlier
+    /// matching bucket would leave later buckets ahead of this one.
+    pub(crate) fn can_pair(st: &ScanState, target: u64, max_jobs: u64) -> bool {
+        st.queue.is_empty()
+            && st.traced.contains(&target)
+            && !st.pending.jobs.contains_key(&Some(target))
+            && !st
+                .pending
+                .newest
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|j| j.returning_source() == Some(target))
+            && ((st.pending.len() as u64) + 1 < max_jobs || !st.pending.jobs.contains_key(&None))
+    }
+
+    pub(crate) fn pair(
+        &mut self,
+        st: &mut ScanState,
+        job: JobRec,
+        callee: Option<usize>,
+        caller: usize,
+    ) {
+        debug_assert!(
+            self.next.is_none()
+                && self.paired.is_none()
+                && self.registered == 0
+                && st.queue.is_empty()
+        );
+        st.pending.add_returning_function(Some(job.addr));
+        self.next = Some(job);
+        self.next_owner = callee;
+        self.paired = Some(caller);
+    }
+
+    fn as_continuation(job: &mut JobRec) {
+        let DeferredEdges::Call {
+            owner,
+            return_site,
+            caller_row,
+        } = job.func_edges
+        else {
+            unreachable!()
+        };
+        let target = job.addr;
+        job.addr = return_site;
+        job.func_addr = owner;
+        job.jumpkind = JK_FAKERET;
+        job.func_edges = DeferredEdges::FakeRet {
+            caller_row,
+            callee: target,
+            confirmed: true,
+        };
+    }
+
+    /// The return job is already visible in the correct pending bucket.
+    /// Defer only its insert into the caller's outstanding job set. Its
+    /// source is newly traced and the callee has no older pending site.
+    pub(crate) fn defer_return(&mut self, st: &mut ScanState, call: &JobRec) -> bool {
+        let p = &mut st.pending;
+        if !self.defers_successors() || !p.can_append(Some(call.addr)) {
+            return false;
+        }
+        p.count += 1;
+        p.newest.push(call.return_job(true));
+        p.add_returning_function(Some(call.addr));
+        self.deferred_returns += 1;
+        true
+    }
+
+    /// A second call can move a short bucket to the indexed table, or
+    /// put an unconfirmed job behind this suffix. Publish before either.
+    pub(crate) fn publish_returns(&mut self, st: &mut ScanState) {
+        if self.deferred_returns != 0 {
+            let pending = &st.pending.newest;
+            for job in &pending[pending.len() - self.deferred_returns..] {
+                st.accounting.register(job.func_addr, JobItem::of(job));
+            }
+            self.deferred_returns = 0;
+        }
+    }
+
+    pub(crate) fn resume_confirmed(&mut self, st: &mut ScanState) -> bool {
+        if self.deferred_returns == 0 {
+            return false;
+        }
+        let job = st.pending.newest.pop().unwrap();
+        debug_assert!(st.pending.is_returning(job.returning_source()));
+        self.deferred_returns -= 1;
+        st.pending.count -= 1;
+        self.resume(job);
+        self.registered = 0;
+        true
+    }
+
+    /// Reuse a checked callee only when it runs immediately. A queued
+    /// call may see an intervening job create its callee. A return job
+    /// can keep its caller's row (an existing row cannot move here) while
+    /// its callee is still the newest single-job pending bucket.
+    pub(crate) fn call(
+        &mut self,
+        st: &mut ScanState,
+        job: JobRec,
+        unhooked: Option<usize>,
+        caller_if_return: Option<usize>,
+    ) {
+        if let Some(caller) = caller_if_return {
+            self.newest_caller = st
+                .pending
+                .newest
+                .last()
+                .filter(|j| j.returning_source() == Some(job.addr))
+                .map(|_| (job.addr, caller));
+        }
+        if st.queue.is_empty() {
+            self.next_owner = unhooked;
+        }
+        self.single(st, job);
+    }
+
+    pub(crate) fn checked_owner(&self) -> Option<usize> {
+        self.next_owner
+    }
+
+    pub(crate) fn resume(&mut self, job: JobRec) {
+        debug_assert!(self.next.is_none() && self.registered == 0);
+        // A pop from an older bucket leaves newest untouched. Only
+        // a pop of our own newest job can use its source and caller.
+        if let Some((target, row)) = self.newest_caller
+            && job.returning_source() == Some(target)
+        {
+            self.next_owner = Some(row);
+            self.newest_caller = None;
+        }
+        // Fake returns were registered when their calls were scanned.
+        self.registered = 1;
+        self.next = Some(job);
+    }
+    pub(crate) fn single(&mut self, st: &mut ScanState, job: JobRec) {
+        debug_assert!(self.next.is_none());
+        if st.queue.is_empty() {
+            debug_assert_eq!(self.registered, 0);
+            self.next = Some(job);
+        } else {
+            if !self.defers_successors() {
+                st.register_job(job.func_addr, &job);
+            }
+            st.push_job(job);
+        }
+    }
+    #[inline]
+    pub(crate) fn finish(&mut self, st: &mut ScanState) -> bool {
+        if let Some(rec) = &self.next {
+            self.next_owner = None;
+            debug_assert!(st.queue.is_empty());
+            if self.registered != 0 {
+                st.deregister_job(rec.func_addr, rec);
+            } else {
+                st.accounting.finish_transient(rec);
+            }
+            if let Some(row) = self.paired.take() {
+                Self::as_continuation(self.next.as_mut().unwrap());
+                self.next_owner = Some(row);
+                return true;
+            }
+            self.next = None;
+        } else if self.registered != 0 {
+            st.finish_front();
+        } else {
+            st.finish_transient();
+        }
+        self.registered = self.registered.saturating_sub(1);
+        false
+    }
+    pub(crate) fn restore(mut self, st: &mut ScanState, interrupted: Option<u64>) {
+        self.publish_returns(st);
+        if let Some(job) = self.next.take() {
+            debug_assert!(st.queue.is_empty());
+            // A callback, changed owner, pager error or failed source
+            // check can interrupt before the call completes. Publish
+            // both jobs in the same order as ordinary call creation.
+            if self.paired.is_some() {
+                let mut fr = job.clone();
+                Self::as_continuation(&mut fr);
+                st.register_job(fr.func_addr, &fr);
+                st.pending.add(fr);
+            }
+            st.push_job(job);
+        }
+        if self.registered < st.queue.len() {
+            // Only an untraced address can still have a deferred insert:
+            // its first completed visit removes it from the job map, even
+            // if duplicates remain queued. All later inserts of a traced
+            // address update the index immediately. Include errors between
+            // popping the job and setting its traced bit in that rule.
+            for rec in st.queue.range(self.registered..) {
+                if Some(rec.addr) != interrupted && !st.traced.contains(&rec.addr) {
+                    st.queued_addrs.insert(rec.addr);
+                }
+            }
+            st.register_remaining(self.registered);
+        }
+    }
+}
+
 impl ScanState {
+    pub(crate) fn enable_dense(&mut self, start: u64, end: u64) {
+        self.traced.enable_dense(start, end);
+        self.queued_addrs.enable_dense(start, end);
+        self.pending.returning.enable_dense(start, end);
+        self.pending.update_set.enable_dense(start, end);
+        self.completed.enable_dense(start, end);
+    }
+
+    /// The scanner already has the recovery manager. Each pending bucket
+    /// has one returning source, so clean up once per changed callee. Keep
+    /// the Python path for the missing-function warning.
+    pub(crate) fn clean_pending(&mut self, store: &RecoveryFunctions) -> bool {
+        if self.pending.is_empty() || self.pending.updated.is_empty() {
+            return true;
+        }
+        // Only a changed callee with waiting jobs can affect cleanup.
+        // Probe the smaller side of that intersection. Deleting a single
+        // bucket does not require simulating CPython's set traversal.
+        let pending = &self.pending;
+        let latest = || pending.newest.iter().filter_map(JobRec::returning_source);
+        let mut one = None;
+        let mut multiple = false;
+        let mut check = |callee| {
+            if !store.contains(callee) {
+                return false;
+            }
+            if store.is_nonreturning(callee) && one.replace(callee).is_some() {
+                multiple = true;
+            }
+            true
+        };
+        if pending.updated.len() <= pending.jobs.len() + pending.newest.len() {
+            for addr in pending.updated.iter().copied().flatten() {
+                if (latest().any(|a| a == addr) || pending.jobs.contains_key(&Some(addr)))
+                    && !check(addr)
+                {
+                    return false;
+                }
+            }
+        } else {
+            for addr in pending.jobs.keys().copied().flatten().chain(latest()) {
+                if pending.update_set.contains(&addr) && !check(addr) {
+                    return false;
+                }
+            }
+        }
+        if multiple {
+            // Different callers may become complete in this order.
+            for callee in self.pending.updated_functions().into_iter().flatten() {
+                if store.is_nonreturning(callee) {
+                    self.remove_pending_callee(callee);
+                }
+            }
+        } else if let Some(callee) = one {
+            self.remove_pending_callee(callee);
+        }
+        self.pending.clear_updated_functions();
+        true
+    }
+
+    fn remove_pending_callee(&mut self, callee: u64) {
+        if let Some(i) = self
+            .pending
+            .newest
+            .iter()
+            .position(|j| j.returning_source() == Some(callee))
+        {
+            let job = self.pending.newest.remove(i);
+            self.pending.count -= 1;
+            self.accounting
+                .deregister(job.func_addr, &JobItem::of(&job));
+        } else if let Some(bucket) = self.pending.jobs.shift_remove(&Some(callee)) {
+            self.pending.count -= bucket.len();
+            for rec in bucket.iter().rev() {
+                self.accounting.deregister(rec.func_addr, &JobItem::of(rec));
+            }
+        }
+    }
+
+    /// The native queue reuses the same list between completion
+    /// rounds. Callback candidates are rare and usually stay empty.
+    pub(crate) fn drain_completed(
+        &mut self,
+        py: Python<'_>,
+        snapshot: &Bound<'_, LoaderSnapshot>,
+        filter: u8,
+        newly_completed: &mut Vec<u64>,
+    ) -> PyResult<Option<Vec<u64>>> {
+        newly_completed.clear();
+        let ScanState {
+            accounting,
+            completed,
+            ctx,
+            ..
+        } = self;
+        let Some(ctx) = ctx.as_ref() else {
+            return Ok(None);
+        };
+        if !ctx.manager_is_current(py)? {
+            return Ok(None);
+        }
+        let store = ctx.store.bind(py).shared()?;
+        let snap: &Snapshot = &snapshot.get().inner;
+        let mut candidates = Vec::new();
+        accounting.drain_finished(|f| {
+            if completed.insert(f) {
+                newly_completed.push(f);
+                if let Some(rec) = store.lookup(f)
+                    && let crate::recovery_functions::ScanGraph::Shared(graph) = &rec.graph
+                    && let Ok(mut graph) = graph.bind(py).try_borrow_mut()
+                {
+                    graph.shrink();
+                }
+                if completed_candidate(py, &store, Some(ctx.graph.bind(py).get()), snap, f, filter)
+                {
+                    candidates.push(f);
+                }
+            }
+        });
+        Ok(Some(candidates))
+    }
+
+    /// A sweep can run several consecutive jobs under one graph
+    /// borrow. Check the live manager before starting such a run.
+    pub(crate) fn sweep_manager(&self, manager: &Bound<'_, PyAny>) -> bool {
+        let py = manager.py();
+        self.ctx.as_ref().is_some_and(|ctx| {
+            ctx.manager.bind(py).is(manager) && ctx.manager_is_current(py).unwrap_or(false)
+        })
+    }
+
+    /// A transition can also finish a previously visited destination.
+    /// Validate the whole group before publishing any completions. If
+    /// one needs a notification, the regular path sees the original list
+    /// in discovery order.
+    pub(crate) fn silent_completions(
+        &self,
+        py: Python<'_>,
+        store: &RecoveryFunctions,
+        snap: &Snapshot,
+        limit: usize,
+    ) -> Option<smallvec::SmallVec<[u64; 8]>> {
+        let mut fresh = smallvec::SmallVec::new();
+        for addr in self.accounting.completions() {
+            if !self.completed.contains(&addr) {
+                if fresh.len() == limit || completed_candidate(py, store, None, snap, addr, 1) {
+                    return None;
+                }
+                fresh.push(addr);
+            }
+        }
+        Some(fresh)
+    }
+
+    pub(crate) fn cleanup_finished(&mut self) {
+        self.accounting.drain_finished(|_| {});
+    }
+
     /// Binds a Python-side source node: a node of the scan graph becomes its id, anything else an orphan.
-    fn bind_node(&mut self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<NodeRef> {
+    fn bind_node(
+        &mut self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        simproc: bool,
+    ) -> PyResult<NodeRef> {
         let store = obj.getattr(intern!(py, "_store"))?;
         let in_graph = match &self.ctx {
             Some(ctx) => store.is(ctx.graph.bind(py)),
             None => !store.is_none(),
         };
         if in_graph {
-            return Ok(NodeRef::Id(obj.getattr(intern!(py, "_id"))?.extract()?));
+            return Ok(NodeRef::Id(
+                obj.getattr(intern!(py, "_id"))?.extract()?,
+                simproc,
+            ));
         }
-        Ok(NodeRef::Orphan(self.orphan_of(obj)))
+        Ok(NodeRef::Orphan(self.orphan_of(obj), simproc))
     }
 
     fn orphan_of(&mut self, obj: &Bound<'_, PyAny>) -> u32 {
@@ -970,10 +2212,10 @@ impl ScanState {
         obj: Option<&Py<PyAny>>,
     ) -> PyResult<Option<SrcNode>> {
         let Some(mut s) = src else { return Ok(None) };
-        if s.node == NodeRef::Unbound {
+        if matches!(s.node, NodeRef::Unbound(_)) {
             let obj =
                 obj.ok_or_else(|| PyTypeError::new_err("unbound source node without an object"))?;
-            s.node = self.bind_node(py, obj.bind(py))?;
+            s.node = self.bind_node(py, obj.bind(py), s.node.simproc())?;
         }
         Ok(Some(s))
     }
@@ -985,7 +2227,7 @@ impl ScanState {
         node: &Bound<'_, PyAny>,
     ) -> PyResult<SrcNode> {
         let mut s = src_of(py, node)?;
-        s.node = self.bind_node(py, node)?;
+        s.node = self.bind_node(py, node, s.node.simproc())?;
         Ok(s)
     }
 
@@ -1004,25 +2246,27 @@ impl ScanState {
     pub(crate) fn ingest(&mut self, py: Python<'_>, job: &Bound<'_, PyAny>) -> PyResult<JobRec> {
         let job = job.cast::<PyCFGJob>()?.borrow();
         let mut rec = job.rec.clone();
-        rec.src = self.bind_src(py, rec.src, job.src_obj.as_ref())?;
+        rec.set_src(self.bind_src(py, rec.src(), job.src_obj.as_ref())?);
         rec.func_edges = match &job.edges {
-            None => Vec::new(),
-            Some(JobEdges::Rec(v)) => v.iter().map(|(e, _)| e.clone()).collect(),
+            None => DeferredEdges::None,
+            Some(JobEdges::Rec(v)) => {
+                DeferredEdges::Explicit(v.iter().map(|(e, _)| e.clone()).collect())
+            }
             Some(JobEdges::Py(v)) => {
                 let mut out = Vec::with_capacity(v.len());
                 for e in v {
                     let (mut edge, obj) = edge_of(e.bind(py))?;
                     if let Some(s) = edge.src_mut()
-                        && s.node == NodeRef::Unbound
+                        && matches!(s.node, NodeRef::Unbound(_))
                     {
                         let obj = obj.ok_or_else(|| {
                             PyTypeError::new_err("unbound source node without an object")
                         })?;
-                        s.node = self.bind_node(py, obj.bind(py))?;
+                        s.node = self.bind_node(py, obj.bind(py), s.node.simproc())?;
                     }
                     out.push(edge);
                 }
-                out
+                DeferredEdges::Explicit(out.into_boxed_slice())
             }
         };
         Ok(rec)
@@ -1030,7 +2274,7 @@ impl ScanState {
 
     fn item_of(&mut self, job: &Bound<'_, PyAny>) -> PyResult<JobItem> {
         if let Ok(j) = job.cast::<PyCFGJob>() {
-            return Ok(JobItem::Job(j.borrow().rec.key()));
+            return Ok(JobItem::of(&j.borrow().rec));
         }
         let token = job.as_ptr() as usize;
         self.tokens
@@ -1041,18 +2285,17 @@ impl ScanState {
 
     pub(crate) fn resolve(&self, py: Python<'_>, node: NodeRef) -> PyResult<Py<PyAny>> {
         match node {
-            NodeRef::Orphan(k) => Ok(self.orphans[k as usize].clone_ref(py)),
-            NodeRef::Id(id) => match &self.resolver {
+            NodeRef::Orphan(k, _) => Ok(self.orphans[k as usize].clone_ref(py)),
+            NodeRef::Id(id, _) => match &self.resolver {
                 Some(r) => Ok(r.call1(py, (id,))?),
                 None => Err(PyTypeError::new_err("the scan state has no node resolver")),
             },
-            NodeRef::Unbound => Err(PyTypeError::new_err("cannot resolve an unbound node")),
+            NodeRef::Unbound(_) => Err(PyTypeError::new_err("cannot resolve an unbound node")),
         }
     }
 
-    fn refs(&self, py: Python<'_>) -> Refs<'static> {
+    fn refs(&self, py: Python<'_>) -> Refs {
         Refs {
-            hooks: None,
             resolver: self.resolver.as_ref().map(|r| r.clone_ref(py)),
             ctx: self.ctx.as_ref().map(|c| CtxRefs {
                 graph: c.graph.clone_ref(py),
@@ -1070,16 +2313,31 @@ impl ScanState {
     pub fn emit(slf: &Bound<'_, Self>, mut rec: JobRec) -> PyResult<Py<PyCFGJob>> {
         let py = slf.py();
         let this = slf.borrow();
-        let src_obj = match rec.src {
+        let src_obj = match rec.src() {
             Some(s) => Some(this.resolve(py, s.node)?),
             None => None,
         };
-        let job_node = rec.src.map(|s| s.node);
-        let mut edges = Vec::with_capacity(rec.func_edges.len());
-        for e in std::mem::take(&mut rec.func_edges) {
+        let job_node = rec.src().map(|s| s.node);
+        let pending = match std::mem::take(&mut rec.func_edges) {
+            DeferredEdges::Explicit(edges) => edges.into_vec(),
+            plan => {
+                rec.func_edges = plan;
+                let edges = rec.with_edges(<[FuncEdge]>::to_vec);
+                // The Python job can replace its edges independently.
+                if let DeferredEdges::FakeRet { callee, .. } = rec.func_edges {
+                    rec.site.edit().returning_source = Some(callee);
+                }
+                rec.func_edges = DeferredEdges::None;
+                edges
+            }
+        };
+        let mut edges = Vec::with_capacity(pending.len());
+        for e in pending {
             let obj = match e.src() {
                 None => None,
-                Some(s) if Some(s.node) == job_node => src_obj.as_ref().map(|o| o.clone_ref(py)),
+                Some(s) if job_node.is_some_and(|loc| loc.same_location(s.node)) => {
+                    src_obj.as_ref().map(|o| o.clone_ref(py))
+                }
                 Some(s) => Some(this.resolve(py, s.node)?),
             };
             edges.push((e, obj));
@@ -1099,6 +2357,59 @@ impl ScanState {
         )
     }
 
+    /// Consume a committed scanner job in place. The hot loop has
+    /// already applied the edge and only needs the accounting key.
+    pub(crate) fn finish_front(&mut self) {
+        let rec = self.queue.front().expect("committed job");
+        self.queued_addrs.remove(&rec.addr);
+        self.accounting.deregister(rec.func_addr, &JobItem::of(rec));
+        self.queue.pop_front();
+    }
+
+    /// Finish a native job that was emitted during this exclusive drain.
+    /// Its insert/remove cancel out. If it would empty the set, move the
+    /// completion to the end. A later insert may cancel it again.
+    pub(crate) fn finish_transient(&mut self) {
+        let rec = self.queue.front().expect("transient job");
+        if self.queued_addrs.len() != 0 {
+            self.queued_addrs.remove(&rec.addr);
+        }
+        self.accounting.finish_transient(rec);
+        self.queue.pop_front();
+    }
+
+    pub(crate) fn register_remaining(&mut self, start: usize) {
+        for job in self.queue.range(start..) {
+            self.accounting.register(job.func_addr, JobItem::of(job));
+        }
+    }
+
+    pub(crate) fn index_suffix(&mut self, start: usize) {
+        for job in self.queue.range(start..) {
+            self.queued_addrs.insert(job.addr);
+        }
+    }
+
+    /// Under the scanner's exclusive borrow, a suffix of the queue
+    /// can serve as the staging buffer. Publish only after all fallible
+    /// destination lookups succeeded. As usual, all jobs are registered
+    /// before any become visible in the address index.
+    pub(crate) fn publish_suffix(&mut self, start: usize) {
+        self.register_remaining(start);
+        self.index_suffix(start);
+    }
+
+    /// ForwardAnalysis registers every successor before publishing the
+    /// first job. Retain the staging buffer across calls.
+    pub(crate) fn push_successors(&mut self, entries: &mut Vec<JobRec>) {
+        for job in entries.iter() {
+            self.register_job(job.func_addr, job);
+        }
+        for job in entries.drain(..) {
+            self.push_job(job);
+        }
+    }
+
     /// Pushes a job record onto the queue (`ForwardAnalysis._insert_job`).
     pub fn push_job(&mut self, rec: JobRec) {
         self.queued_addrs.insert(rec.addr);
@@ -1112,12 +2423,11 @@ impl ScanState {
     }
 
     pub fn register_job(&mut self, func_addr: u64, rec: &JobRec) {
-        self.accounting.register(func_addr, JobItem::Job(rec.key()));
+        self.accounting.register(func_addr, JobItem::of(rec));
     }
 
     pub fn deregister_job(&mut self, func_addr: u64, rec: &JobRec) {
-        self.accounting
-            .deregister(func_addr, &JobItem::Job(rec.key()));
+        self.accounting.deregister(func_addr, &JobItem::of(rec));
     }
 
     /// `ForwardAnalysis._remove_job` with a predicate over records.
@@ -1140,20 +2450,20 @@ impl ScanState {
 
     /// Re-points every record that references node `id` at the node object, which is about to be removed.
     pub fn orphan_node(&mut self, id: u64, node: &Bound<'_, PyAny>) {
-        let target = NodeRef::Id(id);
+        let refers_to_id = |r: &NodeRef| matches!(r, NodeRef::Id(i, _) if *i == id);
         let referenced = self
             .queue
             .iter_mut()
             .chain(self.pending.records_mut())
-            .any(|j| j.node_refs_mut().any(|r| *r == target));
+            .any(|j| j.node_refs_mut(id).any(|r| refers_to_id(r)));
         if !referenced {
             return;
         }
-        let k = NodeRef::Orphan(self.orphan_of(node));
+        let k = self.orphan_of(node);
         for j in self.queue.iter_mut().chain(self.pending.records_mut()) {
-            for r in j.node_refs_mut() {
-                if *r == target {
-                    *r = k;
+            for r in j.node_refs_mut(id) {
+                if refers_to_id(r) {
+                    *r = NodeRef::Orphan(k, r.simproc());
                 }
             }
         }
@@ -1161,11 +2471,9 @@ impl ScanState {
 }
 
 /// Cloned references out of a ScanState, so no borrow is held while Python runs.
-struct Refs<'a> {
+pub(crate) struct Refs {
     resolver: Option<Py<PyAny>>,
     ctx: Option<CtxRefs>,
-    /// The block scan's copy of `sim_procedures`.
-    hooks: Option<&'a HookMirror>,
 }
 
 struct CtxRefs {
@@ -1194,11 +2502,11 @@ impl ScanState {
     fn py_new(resolver: Option<Py<PyAny>>) -> Self {
         ScanState {
             queue: VecDeque::new(),
-            queued_addrs: FxHashSet::default(),
+            queued_addrs: ScanAddresses::default(),
             pending: PendingJobs::default(),
             accounting: JobAccounting::default(),
-            traced: FxHashSet::default(),
-            completed: FxHashSet::default(),
+            traced: ScanAddresses::default(),
+            completed: ScanAddresses::default(),
             function_returns: FunctionReturns::default(),
             tokens: FxHashMap::default(),
             orphans: Vec::new(),
@@ -1223,6 +2531,9 @@ impl ScanState {
             visit.call(&c.store)?;
             visit.call(&c.manager)?;
             visit.call(&c.kb)?;
+            if let Some(ty) = &c.kb_class {
+                visit.call(ty)?;
+            }
             visit.call(&c.sim_procedures)?;
             visit.call(&c.errors)?;
         }
@@ -1244,15 +2555,23 @@ impl ScanState {
         graph: Py<CfgGraph>,
         store: Py<RecoveryFunctions>,
         manager: Py<PyAny>,
-        kb: Py<PyAny>,
+        kb: &Bound<'_, PyAny>,
         sim_procedures: Py<PyDict>,
         errors: Py<PyTuple>,
     ) {
+        let py = kb.py();
+        let kb_class = py
+            .import(intern!(py, "angr.knowledge_base"))
+            .ok()
+            .and_then(|module| module.getattr(intern!(py, "KnowledgeBase")).ok())
+            .filter(|ty| kb.get_type().is(ty))
+            .map(Bound::unbind);
         self.ctx = Some(Ctx {
             graph,
             store,
             manager,
-            kb,
+            kb: kb.clone().unbind(),
+            kb_class,
             sim_procedures,
             errors,
         });
@@ -1308,7 +2627,7 @@ impl ScanState {
 
     /// `_remove_jobs_by_source_node_addr`
     fn remove_jobs_by_src_addr(&mut self, addr: u64) -> usize {
-        self.remove_jobs(|j| j.src.is_some_and(|s| s.addr == addr))
+        self.remove_jobs(|j| j.src().is_some_and(|s| s.addr == addr))
     }
 
     /// Removes the queued jobs whose `mask` entry is true (`_remove_job` with a Python predicate).
@@ -1355,14 +2674,16 @@ impl ScanState {
     /// and cleans up their jobs. Returns the newly completed ones whose `_function_completed` can have an effect,
     /// and all newly completed ones, both in finished order. `filter`: 0 none, 1 AMD64, 2 X86. None (nothing done)
     /// while kb.functions is not the store's.
-    #[pyo3(name = "take_completed")]
-    fn py_take_completed(
+    pub(crate) fn take_completed(
         &mut self,
         py: Python<'_>,
         snapshot: &Bound<'_, LoaderSnapshot>,
         filter: u8,
     ) -> PyResult<Option<(Vec<u64>, Vec<u64>)>> {
-        self.take_completed(py, &snapshot.get().inner, filter, None)
+        let mut all = Vec::new();
+        Ok(self
+            .drain_completed(py, snapshot, filter, &mut all)?
+            .map(|callbacks| (callbacks, all)))
     }
 
     // --- FunctionReturns -------------------------------------------------------------------------------------
@@ -1391,9 +2712,9 @@ impl ScanState {
     /// stay.
     fn release_scan_tables(&mut self) {
         self.queue = VecDeque::new();
-        self.queued_addrs = FxHashSet::default();
+        self.queued_addrs = ScanAddresses::default();
         self.accounting = JobAccounting::default();
-        self.traced = FxHashSet::default();
+        self.traced = ScanAddresses::default();
         self.ctx = None;
     }
 
@@ -1447,7 +2768,279 @@ enum Src<'py> {
     Obj(Bound<'py, PyAny>),
 }
 
-impl Refs<'_> {
+/// A deferred edge already carries its source address. Only these
+/// fields of the checked plain block need to survive the target lookup.
+pub(crate) struct SourceLayout {
+    size: u32,
+    thumb: bool,
+}
+
+/// A scanner-generated edge with all Python hook checks completed.
+pub(crate) struct Deferred<'a> {
+    ctx: &'a CtxRefs,
+    rec: &'a JobRec,
+    owner: u64,
+    src_addr: u64,
+    src_id: u64,
+}
+
+impl Deferred<'_> {
+    pub(crate) fn commit(
+        self,
+        py: Python<'_>,
+        s: &mut crate::cfg::graph::Store,
+        node: ScanNode,
+        x87: bool,
+    ) -> PyResult<Option<Option<bool>>> {
+        let mut store = self.ctx.store.bind(py).shared_mut()?;
+        let Some(from) = self.source(s)? else {
+            return Ok(None);
+        };
+        // Jobs that left the native queue can refer to removed functions
+        // or a tail-call target whose owner has changed.
+        let Some(row) = store.head_index(self.owner) else {
+            return Ok(None);
+        };
+        match self.rec.func_edges {
+            DeferredEdges::Call { owner, .. } if !store.contains(owner) => return Ok(None),
+            DeferredEdges::Transition { owner, outside, .. }
+                if (owner != self.owner || outside)
+                    && (!store.contains(owner)
+                        || (!outside && s.node_func(node.id)? == Some(owner))) =>
+            {
+                return Ok(None);
+            }
+            _ => (),
+        }
+        self.commit_into(py, s, &mut store, row, node, from, x87, false)
+            .map(Some)
+    }
+
+    /// Even a freshly emitted job must touch its source window in
+    /// scan order. Propagate pager errors before looking up the target.
+    #[inline]
+    pub(crate) fn pin_source(&self, graph: &mut crate::cfg::graph::Store) -> PyResult<()> {
+        Ok(graph.pin_scan_node(self.src_id)?)
+    }
+
+    /// Re-read the source in case it was updated on the queue.
+    pub(crate) fn source(
+        &self,
+        s: &mut crate::cfg::graph::Store,
+    ) -> PyResult<Option<SourceLayout>> {
+        let from = s.node_brief(self.src_id)?;
+        if from.0 != self.src_addr || from.4 || from.2 & FLAG_SYSCALL != 0 {
+            return Ok(None);
+        }
+        Ok(Some(SourceLayout {
+            size: from.1 as u32,
+            thumb: from.2 & FLAG_THUMB != 0,
+        }))
+    }
+
+    pub(crate) fn source_spec(&self, layout: SourceLayout) -> NodeSpec {
+        (NodeKind::Block, self.src_addr, layout.size, layout.thumb)
+    }
+
+    /// Both function records and the live source have already been
+    /// checked. The ready loop also verified the target's exact owner.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn commit_into(
+        self,
+        py: Python<'_>,
+        s: &mut crate::cfg::graph::Store,
+        store: &mut RecoveryFunctions,
+        row: usize,
+        node: ScanNode,
+        from: SourceLayout,
+        x87: bool,
+        new_target: bool,
+    ) -> PyResult<Option<bool>> {
+        let from = self.source_spec(from);
+        let Self {
+            rec, owner, src_id, ..
+        } = self;
+        let addr = rec.addr;
+        let (ins, stmt) = match &rec.site {
+            JobSite::Block {
+                addr, offset, stmt, ..
+            } => (
+                Some(addr.wrapping_add(u64::from(*offset))),
+                Some(i64::from(*stmt)),
+            ),
+            JobSite::Explicit(s) => (s.ins_addr, s.stmt),
+            JobSite::Empty => (None, None),
+        };
+        let target = (NodeKind::Block, addr, node.size, node.thumb);
+        debug_assert_eq!(store.head_index(owner), Some(row));
+        use crate::recovery_functions::Step;
+        // Select both edits in one dispatch. A local transition or
+        // fake return already registers the destination. Other edges
+        // edit their source first, then register the destination.
+        match rec.func_edges {
+            DeferredEdges::Transition {
+                owner: source,
+                outside: false,
+                exception,
+                ..
+            } if source == owner => {
+                store.funcs[row].step_with(py, || Step::Transition {
+                    from,
+                    to: target,
+                    ins,
+                    stmt,
+                    exception,
+                })?;
+            }
+            DeferredEdges::FakeRet {
+                callee, confirmed, ..
+            } => {
+                let confirmed_by = confirmed.then_some(callee);
+                store.funcs[row].step_with(py, || Step::Fake {
+                    from,
+                    to: target,
+                    confirmed_by,
+                })?;
+            }
+            _ => {
+                match rec.func_edges {
+                    DeferredEdges::Call {
+                        owner: caller,
+                        caller_row,
+                        ..
+                    } => store.link_direct_call(
+                        py,
+                        (caller, caller_row),
+                        from,
+                        (addr, row),
+                        stmt,
+                        ins,
+                    )?,
+                    DeferredEdges::Transition {
+                        owner: source,
+                        exception,
+                        ..
+                    } => store.link_outside(
+                        py,
+                        source,
+                        from,
+                        Some(target),
+                        Some(rec.func_addr),
+                        ins,
+                        stmt,
+                        exception,
+                    )?,
+                    _ => (),
+                }
+                store.funcs[row].step_with(py, || Step::Local(target))?;
+            }
+        }
+        let record = &mut store.funcs[row];
+        if x87 {
+            record.add_x87_node(node.x87);
+        }
+        let returning = record.returning;
+        s.add_live_edge(src_id, node.id, rec.jumpkind, ins, stmt, new_target)?;
+        Ok(returning)
+    }
+}
+
+impl Refs {
+    pub(crate) fn same_store(
+        &self,
+        py: Python<'_>,
+        graph: &Bound<'_, CfgGraph>,
+        store: &Bound<'_, RecoveryFunctions>,
+        hooks: &Bound<'_, PyDict>,
+    ) -> bool {
+        self.ctx.as_ref().is_some_and(|c| {
+            c.graph.bind(py).is(graph)
+                && c.store.bind(py).is(store)
+                && c.sim_procedures.bind(py).is(hooks)
+        })
+    }
+
+    /// A transition, call or fake return emitted by the current loop already
+    /// came from an ordinary, unhooked block. This only holds while the
+    /// scanner owns the graph, functions and queue together, before any
+    /// callback. Jobs already pending or queued on entry use deferred().
+    #[inline]
+    pub(crate) fn fresh_edge<'a>(
+        &'a self,
+        rec: &'a JobRec,
+    ) -> Option<(Deferred<'a>, SourceLayout)> {
+        let ctx = self.ctx.as_ref()?;
+        let src = rec.src()?;
+        let NodeRef::Id(src_id, false) = src.node else {
+            return None;
+        };
+        debug_assert!(matches!(
+            rec.func_edges,
+            DeferredEdges::Transition { .. }
+                | DeferredEdges::Call { .. }
+                | DeferredEdges::FakeRet { .. }
+        ));
+        let edge = Deferred {
+            ctx,
+            rec,
+            owner: rec.func_addr,
+            src_addr: src.addr,
+            src_id,
+        };
+        Some((
+            edge,
+            SourceLayout {
+                size: src.size as u32,
+                thumb: false,
+            },
+        ))
+    }
+
+    /// Commit scanner-generated edges directly from their compact job
+    /// header. A function factory or an arbitrary Python edge may run code
+    /// that touches the CFG, so require all records before taking this path.
+    pub(crate) fn deferred<'a>(
+        &'a self,
+        py: Python<'_>,
+        cfg_graph: &Bound<'_, CfgGraph>,
+        rec: &'a JobRec,
+        owner: u64,
+        contains: impl FnOnce(&Bound<'_, PyDict>, u64) -> PyResult<bool>,
+    ) -> PyResult<Option<Deferred<'a>>> {
+        let Some(ctx) = &self.ctx else {
+            return Ok(None);
+        };
+        let addr = rec.addr;
+        if !ctx.graph.bind(py).is(cfg_graph) {
+            return Ok(None);
+        }
+        let Some(SrcNode {
+            addr: src_addr,
+            node: NodeRef::Id(src_id, _),
+            ..
+        }) = rec.src()
+        else {
+            return Ok(None);
+        };
+        let hooks = ctx.sim_procedures.bind(py);
+        if !hooks.is_empty() && contains(hooks, src_addr)? {
+            return Ok(None);
+        }
+        match rec.func_edges {
+            DeferredEdges::Transition { .. } => {}
+            DeferredEdges::FakeRet { .. } if rec.func_addr == owner => {}
+            DeferredEdges::Call { .. } if addr == owner => {}
+            _ => return Ok(None),
+        }
+        Ok(Some(Deferred {
+            ctx,
+            rec,
+            owner,
+            src_addr,
+            src_id,
+        }))
+    }
+
     /// Edges take the Rust path only while `kb.functions` is the scan's RecoveryFunctionManager (make_functions
     /// replaces it); otherwise the context is dropped and the `_function_add_*` helpers run.
     fn for_apply(mut self, py: Python<'_>) -> PyResult<Self> {
@@ -1486,18 +3079,17 @@ fn py_spec(v: Bound<'_, PyAny>) -> PyResult<NodeSpec> {
 /// `CFGFast._snippet_spec(cfg_node=...)` for a node of the scan graph.
 fn spec_of_id(
     ctx: &CtxRefs,
-    refs: &Refs<'_>,
+    refs: &Refs,
     py: Python<'_>,
     cfg: &Bound<'_, PyAny>,
     id: u64,
 ) -> PyResult<NodeSpec> {
     let g = ctx.graph.bind(py).get();
-    let (addr, size, flags, has_simprocedure_name) = g.node_spec_fields(id)?;
-    if let Some(hooks) = refs.hooks {
-        if let Some(length) = hooks.length(py, addr)? {
-            return Ok((NodeKind::Hook, addr, length, false));
-        }
-    } else if let Some(hooker) = ctx.sim_procedures.bind(py).get_item(addr)? {
+    let (addr, size, flags, _, has_sp) = g.with_scan_nodes(|s| s.node_brief(id))?;
+    let hooks = ctx.sim_procedures.bind(py);
+    if !hooks.is_empty()
+        && let Some(hooker) = hooks.get_item(addr)?
+    {
         let length = hooker
             .getattr(intern!(py, "kwargs"))?
             .call_method1(intern!(py, "get"), (intern!(py, "length"), 0))?;
@@ -1508,7 +3100,7 @@ fn spec_of_id(
         };
         return Ok((NodeKind::Hook, addr, length, false));
     }
-    if !has_simprocedure_name && flags & FLAG_SYSCALL == 0 {
+    if !has_sp && flags & FLAG_SYSCALL == 0 {
         return Ok((NodeKind::Block, addr, size as u32, flags & FLAG_THUMB != 0));
     }
     let kwargs = PyDict::new(py);
@@ -1517,7 +3109,11 @@ fn spec_of_id(
 }
 
 /// `CFGFast._snippet_spec(addr=..., base_state=self._base_state)`
-fn spec_of_addr(py: Python<'_>, cfg: &Bound<'_, PyAny>, addr: u64) -> PyResult<NodeSpec> {
+pub(crate) fn spec_of_addr(
+    py: Python<'_>,
+    cfg: &Bound<'_, PyAny>,
+    addr: u64,
+) -> PyResult<NodeSpec> {
     let kwargs = PyDict::new(py);
     kwargs.set_item(intern!(py, "addr"), addr)?;
     kwargs.set_item(
@@ -1536,7 +3132,7 @@ fn swallow(py: Python<'_>, ctx: &CtxRefs, r: PyResult<()>) -> PyResult<()> {
 
 fn apply_edge<'py>(
     py: Python<'py>,
-    refs: &Refs<'_>,
+    refs: &Refs,
     cfg: &Bound<'py, PyAny>,
     e: &FuncEdge,
     src: Option<Src<'py>>,
@@ -1679,7 +3275,7 @@ fn apply_edge<'py>(
 /// The edge `apply` methods of cfg_fast.py, through the CFGFast `_function_add_*` helpers.
 fn apply_edge_py<'py>(
     py: Python<'py>,
-    refs: &Refs<'_>,
+    refs: &Refs,
     cfg: &Bound<'py, PyAny>,
     e: &FuncEdge,
     src: Option<Src<'py>>,
@@ -1786,52 +3382,6 @@ fn scan_of<'py>(
 }
 
 impl ScanState {
-    /// `take_completed` of the Python API.
-    pub(crate) fn take_completed(
-        &mut self,
-        py: Python<'_>,
-        snap: &Snapshot,
-        filter: u8,
-        ours: Option<bool>,
-    ) -> PyResult<Option<(Vec<u64>, Vec<u64>)>> {
-        let ours = match ours {
-            Some(v) => v,
-            None => self.functions_are_ours(py)?,
-        };
-        let ScanState {
-            accounting,
-            completed,
-            ctx,
-            ..
-        } = self;
-        let Some(ctx) = ctx.as_ref() else {
-            return Ok(None);
-        };
-        if !ours {
-            return Ok(None);
-        }
-        let finished = accounting.finished();
-        let store = ctx.store.bind(py).shared()?;
-        let mut candidates = Vec::new();
-        let mut newly_completed = Vec::new();
-        for &f in &finished {
-            if completed.insert(f) {
-                newly_completed.push(f);
-                if let Some(rec) = store.funcs.get(&f)
-                    && let Ok(mut graph) = rec.graph.bind(py).try_borrow_mut()
-                {
-                    graph.shrink();
-                }
-                if completed_candidate(py, &store, snap, f, filter)? {
-                    candidates.push(f);
-                }
-            }
-        }
-        accounting.cleanup(&finished);
-        Ok(Some((candidates, newly_completed)))
-    }
-
-    /// `PendingJobs.cleanup` and the deregistration of the dropped jobs.
     pub(crate) fn cleanup_pending(slf: &Bound<'_, Self>, ours: Option<bool>) -> PyResult<()> {
         let py = slf.py();
         let refs = slf.borrow().refs(py);
@@ -1848,7 +3398,7 @@ impl ScanState {
         let store = ctx.store.bind(py);
         let returning_of = |addr: u64| -> PyResult<Option<Option<bool>>> {
             let Some(functions) = &functions else {
-                return Ok(store.shared()?.funcs.get(&addr).map(|r| r.returning));
+                return Ok(store.shared()?.lookup(addr).map(|r| r.returning));
             };
             let f = functions.call_method1(intern!(py, "function"), (addr,))?;
             if f.is_none() {
@@ -1881,7 +3431,7 @@ impl ScanState {
             ..
         } = &mut *scan;
         pending.cleanup(returning_of, warn, |job| {
-            accounting.deregister(job.func_addr, &JobItem::Job(job.key()));
+            accounting.deregister(job.func_addr, &JobItem::of(job));
         })
     }
 
@@ -1903,54 +3453,45 @@ impl ScanState {
             .is(ctx.manager.bind(py)))
     }
 
-    /// Applies function edges of a stored record (nodes bound) in order. `scan` is what the block scan knows
-    /// already: whether `kb.functions` is the scan's manager, and the hooks.
-    pub fn apply_edges(
+    /// The scanner owns a stable function manager for the duration of a
+    /// native run. Refresh these references on each re-entry from Python.
+    pub(crate) fn edge_refs(&self, py: Python<'_>) -> PyResult<Refs> {
+        self.refs(py).for_apply(py)
+    }
+
+    /// Applies function edges of a stored record (nodes bound) in order.
+    pub(crate) fn apply_edges(
         slf: &Bound<'_, Self>,
         cfg: &Bound<'_, PyAny>,
         edges: &[FuncEdge],
-        scan: Option<(bool, &HookMirror)>,
+        refs: &Refs,
     ) -> PyResult<()> {
         let py = slf.py();
-        let refs = match scan {
-            Some((ours, hooks)) => {
-                let mut refs = slf.borrow().refs(py);
-                if !ours {
-                    refs.ctx = None;
-                }
-                Refs {
-                    hooks: Some(hooks),
-                    ..refs
-                }
-            }
-            None => slf.borrow().refs(py).for_apply(py)?,
-        };
         for e in edges {
             let src = match e.src() {
                 None => None,
                 Some(s) => Some(match s.node {
-                    NodeRef::Id(id) => Src::Id(id),
-                    NodeRef::Orphan(k) => {
+                    NodeRef::Id(id, _) => Src::Id(id),
+                    NodeRef::Orphan(k, _) => {
                         Src::Obj(slf.borrow().orphans[k as usize].bind(py).clone())
                     }
-                    NodeRef::Unbound => {
+                    NodeRef::Unbound(_) => {
                         return Err(PyTypeError::new_err("unbound source node in a stored edge"));
                     }
                 }),
             };
-            apply_edge(py, &refs, cfg, e, src)?;
+            apply_edge(py, refs, cfg, e, src)?;
         }
         Ok(())
     }
 }
 
-fn refs_of(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Refs<'static>> {
+fn refs_of(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Refs> {
     match scan_of(py, cfg)? {
         Some(scan) => scan.borrow().refs(py).for_apply(py),
         None => Ok(Refs {
             resolver: None,
             ctx: None,
-            hooks: None,
         }),
     }
 }
@@ -1958,7 +3499,7 @@ fn refs_of(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Refs<'static>> {
 /// The source of an edge held by a Python object: a node attached to the scan graph goes by id (the Rust path).
 fn src_for<'py>(
     py: Python<'py>,
-    refs: &Refs<'_>,
+    refs: &Refs,
     e: &FuncEdge,
     obj: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Src<'py>>> {
@@ -1976,7 +3517,7 @@ fn src_for<'py>(
             }
         }
         (Some(s), None) => match s.node {
-            NodeRef::Id(id) => Some(Src::Id(id)),
+            NodeRef::Id(id, _) => Some(Src::Id(id)),
             _ => return Err(PyTypeError::new_err("edge source node is missing")),
         },
     })
@@ -2006,8 +3547,7 @@ fn src_of(py: Python<'_>, node: &Bound<'_, PyAny>) -> PyResult<SrcNode> {
     Ok(SrcNode {
         addr: node.getattr(intern!(py, "_addr"))?.extract()?,
         size: node.getattr(intern!(py, "_size"))?.extract()?,
-        simproc: !node.getattr(intern!(py, "simprocedure_name"))?.is_none(),
-        node: NodeRef::Unbound,
+        node: NodeRef::Unbound(!node.getattr(intern!(py, "simprocedure_name"))?.is_none()),
     })
 }
 
@@ -2057,22 +3597,29 @@ impl PyCFGJob {
         gp: Option<u64>,
     ) -> PyResult<Self> {
         let (src, src_obj) = opt_src(py, src_node)?;
-        Ok(PyCFGJob {
-            rec: JobRec {
-                addr,
-                func_addr,
-                jumpkind: jk_intern(jumpkind),
+        let mut rec = JobRec::new(addr, func_addr, jk_intern(jumpkind));
+        rec.syscall = syscall;
+        rec.job_type = job_type;
+        if returning_source.is_some()
+            || src.is_some()
+            || ret_target.is_some()
+            || last_addr.is_some()
+            || src_ins_addr.is_some()
+            || src_stmt_idx.is_some()
+            || gp.is_some()
+        {
+            rec.site = JobSite::Explicit(Box::new(Origin {
+                returning_source,
+                src,
                 ret_target,
                 last_addr,
-                src,
-                src_ins_addr,
-                src_stmt_idx,
-                returning_source,
-                syscall,
-                job_type,
+                ins_addr: src_ins_addr,
+                stmt: src_stmt_idx,
                 gp,
-                func_edges: Vec::new(),
-            },
+            }));
+        }
+        Ok(PyCFGJob {
+            rec,
             src_obj,
             edges: func_edges.map(JobEdges::Py),
         })
@@ -2095,12 +3642,12 @@ impl PyCFGJob {
 
     #[getter]
     fn ret_target(&self) -> Option<u64> {
-        self.rec.ret_target
+        self.rec.ret_target()
     }
 
     #[getter]
     fn last_addr(&self) -> Option<u64> {
-        self.rec.last_addr
+        self.rec.last_addr()
     }
 
     #[getter]
@@ -2110,17 +3657,17 @@ impl PyCFGJob {
 
     #[getter]
     fn src_ins_addr(&self) -> Option<u64> {
-        self.rec.src_ins_addr
+        self.rec.src_ins_addr()
     }
 
     #[getter]
     fn src_stmt_idx(&self) -> Option<i64> {
-        self.rec.src_stmt_idx
+        self.rec.src_stmt_idx()
     }
 
     #[getter]
     fn returning_source(&self) -> Option<u64> {
-        self.rec.returning_source
+        self.rec.returning_source()
     }
 
     #[getter]
@@ -2135,7 +3682,7 @@ impl PyCFGJob {
 
     #[getter]
     fn gp(&self) -> Option<u64> {
-        self.rec.gp
+        self.rec.gp()
     }
 
     /// The function edges as edge objects, or None.
@@ -2575,6 +4122,37 @@ impl PendingJobsView {
             .collect()
     }
 
+    /// Apply a whole pass only if there are no return sites to process.
+    /// A site needs the Python handler at precisely its place in the
+    /// iteration, so do all checks before the first pending-state edit.
+    fn try_update_statuses(
+        &self,
+        scan: &Bound<'_, ScanState>,
+        returning: &Bound<'_, PySet>,
+        nonreturning: &Bound<'_, PySet>,
+    ) -> PyResult<bool> {
+        if !self.scan.bind(scan.py()).is(scan) {
+            return Ok(false);
+        }
+        let mut state = scan.try_borrow_mut()?;
+        let mut addrs = Vec::with_capacity(returning.len() + nonreturning.len());
+        for item in returning.iter().chain(nonreturning.iter()) {
+            let addr = item.extract::<u64>()?;
+            if state.function_returns.contains(Some(addr)) {
+                return Ok(false);
+            }
+            addrs.push(addr);
+        }
+        let (yes, no) = addrs.split_at(returning.len());
+        for &addr in yes {
+            state.pending.add_returning_function(Some(addr));
+        }
+        for &addr in no {
+            state.pending.add_nonreturning_function(Some(addr));
+        }
+        Ok(true)
+    }
+
     fn add_returning_function(&self, py: Python<'_>, func_addr: Option<u64>) {
         self.scan
             .borrow_mut(py)
@@ -2628,7 +4206,7 @@ impl TracedAddresses {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let mut v: Vec<u64> = self.scan.borrow(py).traced.iter().copied().collect();
+        let mut v: Vec<u64> = self.scan.borrow(py).traced.iter().collect();
         v.sort_unstable();
         Ok(PyList::new(py, v)?.call_method0("__iter__")?.unbind())
     }
@@ -2638,7 +4216,10 @@ impl TracedAddresses {
     }
 
     fn update(&self, py: Python<'_>, addrs: Vec<u64>) {
-        self.scan.borrow_mut(py).traced.extend(addrs);
+        let mut scan = self.scan.borrow_mut(py);
+        for addr in addrs {
+            scan.traced.insert(addr);
+        }
     }
 
     fn discard(&self, py: Python<'_>, addr: u64) {
@@ -2670,7 +4251,7 @@ impl CompletedFunctions {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let mut v: Vec<u64> = self.scan.borrow(py).completed.iter().copied().collect();
+        let mut v: Vec<u64> = self.scan.borrow(py).completed.iter().collect();
         v.sort_unstable();
         Ok(PyList::new(py, v)?.call_method0("__iter__")?.unbind())
     }
@@ -2691,51 +4272,121 @@ const SEH_PROLOG4_BODY: &[u8; 24] =
 
 /// What `func.get_block(func.addr).bytes` reads, or None when Python has to run it (the size is unknown, so
 /// get_block lifts and records it, or the bytes are unmapped).
-fn head_block_bytes(g: &FunctionGraph, snap: &Snapshot, addr: u64) -> Option<Vec<u8>> {
+fn head_block_bytes<'a>(g: &FunctionGraph, snap: &'a Snapshot, addr: u64) -> Option<Cow<'a, [u8]>> {
     if !g.is_local(addr) {
         return None;
     }
     let size = g.block_size(addr)?;
-    snap.load_bytes(addr, size as usize)
+    snap.window(addr, size as usize)
+}
+
+/// The AMD64 guard check needs a single RIP-relative jump. A matching
+/// opcode after a different instruction (or in its immediate) cannot count.
+fn possible_rip_jump(mut block: &[u8]) -> bool {
+    while let Some((&prefix, rest)) = block.split_first() {
+        if !matches!(prefix, 0x40..=0x4f) && !crate::cfg::post::is_legacy_prefix(prefix) {
+            break;
+        }
+        block = rest;
+    }
+    match block {
+        // Leave possible extended prefixes to the disassembler.
+        [0xd5, ..] => block.windows(2).any(|w| w == b"\xff\x25"),
+        [0xff, 0x25, ..] => true,
+        _ => false,
+    }
 }
 
 /// Whether CFGFast._function_completed(addr) can change anything; it mirrors each byte test of the Python code.
 fn completed_candidate(
     py: Python<'_>,
     store: &RecoveryFunctions,
-    snap: &Snapshot,
-    addr: u64,
-    filter: u8,
-) -> PyResult<bool> {
-    let Ok(rec) = store.rec(addr) else {
-        return Ok(false);
-    };
-    let g = rec.graph.bind(py).shared()?;
-    Ok(completed_candidate_of(rec, &g, snap, addr, filter))
-}
-
-fn completed_candidate_of(
-    rec: &crate::recovery_functions::FuncRecord,
-    g: &FunctionGraph,
+    graph: Option<&CfgGraph>,
     snap: &Snapshot,
     addr: u64,
     filter: u8,
 ) -> bool {
+    let Ok(rec) = store.rec(addr) else {
+        return false;
+    };
+    if filter == 0 {
+        return false;
+    }
+    let summary = rec.graph.short_summary();
+    // No graph reference means the scanner owns the graph lock.
+    // Never inspect Python graphs or follow indirect edges in that case.
+    if graph.is_none() && summary.is_none() {
+        return true;
+    }
+    if filter == 1
+        && let Some((n, _)) = summary
+        && (n == 0 || n > 4)
+    {
+        return false;
+    }
+    let head = || {
+        if let Some((_, size)) = summary {
+            return snap.window(addr, size? as usize);
+        }
+        head_block_bytes(&rec.graph.borrow(py), snap, addr)
+    };
     match filter {
-        1 => match g.local_count() {
-            3 | 4 => true,
-            // _guard_xfg_dispatch_icall: `jmp rax` or `jmp [rip+disp]` (always FF 25 in 64-bit mode)
-            1 | 2 if !rec.is_simprocedure => match head_block_bytes(g, snap, addr) {
+        1 => match summary.map_or_else(|| rec.graph.borrow(py).local_count(), |r| r.0) {
+            // Any of the local blocks may be the entry. Compare the first
+            // four bytes against every block in the signatures before asking
+            // Python to materialize a function and check the complete sets.
+            n @ (3 | 4) => match head() {
                 None => true,
-                Some(b) => b == b"\xff\xe0" || b.windows(2).any(|w| w == b"\xff\x25"),
+                Some(b) if n == 3 => matches!(
+                    b.get(..4),
+                    Some(b"UH\x89\xe5" | b"H\x81\xec\x00" | b"L)\xdcH")
+                ),
+                Some(b) => matches!(
+                    b.get(..4),
+                    Some(b"H\x83\xec\x10" | b"fA\x81\xe2" | b"M\x8d\x9b\x00" | b"L\x8b\x14$")
+                ),
+            },
+            // _guard_xfg_dispatch_icall: `jmp rax` or `jmp [rip+disp]` (always FF 25 in 64-bit mode)
+            1 | 2 if !rec.is_simprocedure => match head() {
+                // The entry may no longer be local to this function.
+                // Even then a leading NOP rules out the single JMP.
+                None => snap.load_byte(addr) != Some(0x90),
+                Some(b) if b.first() == Some(&0x90) => false,
+                Some(b) if b.as_ref() == b"\xff\xe0" => true,
+                Some(b) if !possible_rip_jump(&b) => false,
+                Some(_) => {
+                    // The indirect form also requires a unique successor
+                    // whose bytes are exactly FF E0. Most such jumps merely
+                    // forward to an import. Leave ambiguous lookups to Python.
+                    let Some(graph) = graph else {
+                        return true;
+                    };
+                    graph
+                        .with_store(|s| {
+                            let nodes = s.nodes_at_addr(addr)?;
+                            let [id] = nodes.as_slice() else {
+                                return Ok(true);
+                            };
+                            let successors = s.successors(*id)?;
+                            let [dst] = successors.as_slice() else {
+                                return Ok(false);
+                            };
+                            let target = s.node_key(*dst)?.0;
+                            Ok(snap
+                                .window(target, 2)
+                                .is_none_or(|b| b.as_ref() == b"\xff\xe0"))
+                        })
+                        .unwrap_or(true)
+                }
             },
             _ => false,
         },
         2 => {
+            let g = rec.graph.borrow(py);
             if g.local_count() == 4 {
                 return true;
             }
-            match head_block_bytes(g, snap, addr) {
+            match head_block_bytes(&g, snap, addr) {
                 None => true,
                 Some(b) => {
                     (b.len() >= 34 && b[..23] == EH_PROLOG3_PREFIX[..])
@@ -2757,7 +4408,7 @@ fn set_iteration_order(hashes: Vec<i64>) -> Vec<usize> {
     cpython_set_order(&hashes)
 }
 
-/// Test hook: the iteration order of a Python set built by `s |= set(batch)` for each batch.
+/// Test hook: `hash((callee, caller, call_site, return_to))`.
 #[pyfunction]
 fn set_union_order(batches: Vec<Vec<u64>>) -> Vec<u64> {
     let mut s = PyIntSet::default();
@@ -2795,21 +4446,872 @@ mod tests {
     use super::*;
 
     #[test]
-    fn return_set_keeps_distinct_items_in_order() {
-        for count in [3u64, 16, 17, 40] {
-            let mut set = ReturnSet::default();
-            for round in 0..2 {
-                for i in 0..count {
-                    set.add((Some(1), i, i + 1, None));
-                    // a duplicate of an earlier item
-                    set.add((Some(1), i / 2, i / 2 + 1, None));
+    fn confirmed_suffix_matches_registered_returns_across_handoffs() {
+        for callers in [1u64, 3, 8] {
+            for popped in 0..=8 {
+                for interrupt in [false, true] {
+                    let mut st = ScanState::py_new(None);
+                    let mut eager = ScanState::py_new(None);
+                    let mut drain = ReadyDrain::new(&st);
+                    for i in 0..8 {
+                        let caller = i % callers;
+                        let callee = 16 + i;
+                        let mut call = JobRec::new(callee, callee, JK_CALL);
+                        call.set_src(Some(SrcNode {
+                            addr: 32 + i,
+                            size: 1,
+                            node: NodeRef::Id(i, false),
+                        }));
+                        call.func_edges = DeferredEdges::Call {
+                            owner: caller,
+                            return_site: 33 + i,
+                            caller_row: caller as u32,
+                        };
+                        let ret = call.return_job(true);
+                        eager.register_job(caller, &ret);
+                        eager.pending.add(ret);
+                        eager.pending.add_returning_function(Some(callee));
+                        assert!(drain.defer_return(&mut st, &call));
+                        assert!(!drain.defer_return(&mut st, &call));
+
+                        // An intervening local job could otherwise finish the
+                        // caller before the pending site reaches the queue.
+                        let local = JobRec::new(72 + i, caller, JK_BORING);
+                        eager.register_job(caller, &local);
+                        eager.deregister_job(caller, &local);
+                        st.accounting.finish_transient(&local);
+                    }
+                    for i in 0..popped {
+                        let ret = eager.pending.pop(true).unwrap();
+                        eager.push_job(ret);
+                        assert!(drain.resume_confirmed(&mut st));
+                        if interrupt && i + 1 == popped {
+                            break;
+                        }
+                        eager.finish_front();
+                        drain.finish(&mut st);
+                    }
+                    drain.restore(&mut st, None);
+                    assert!(
+                        eager
+                            .queue
+                            .iter()
+                            .map(JobRec::key)
+                            .eq(st.queue.iter().map(JobRec::key))
+                    );
+                    assert!(
+                        eager
+                            .pending
+                            .iter()
+                            .map(JobRec::key)
+                            .eq(st.pending.iter().map(JobRec::key))
+                    );
+                    assert_eq!(eager.pending.len(), st.pending.len());
+                    assert_eq!(
+                        eager.pending.updated_functions(),
+                        st.pending.updated_functions()
+                    );
+                    assert!(
+                        eager
+                            .accounting
+                            .completions()
+                            .eq(st.accounting.completions())
+                    );
+                    for addr in 0..callers {
+                        assert_eq!(
+                            st.accounting.has_jobs(addr),
+                            eager.accounting.has_jobs(addr)
+                        );
+                    }
                 }
-                assert_eq!(set.items.len(), count as usize, "round {round}");
             }
-            let expected: Vec<FunctionReturn> =
-                (0..count).map(|i| (Some(1), i, i + 1, None)).collect();
-            assert_eq!(set.items, expected);
-            assert_eq!(set.index.is_some(), count as usize > RETURN_SET_SCAN_LEN);
+        }
+    }
+
+    #[test]
+    fn paired_continuation_matches_eager_jobs_at_every_handoff() {
+        for caller in [1, 2] {
+            let callee = 2;
+            for advance in 0..=2 {
+                for other in [None, Some(3), Some(2)] {
+                    let mut st = ScanState::py_new(None);
+                    let mut eager = ScanState::py_new(None);
+                    for state in [&mut st, &mut eager] {
+                        state.traced.insert(callee);
+                        let mut old = JobRec::new(10, caller, JK_FAKERET);
+                        old.set_returning_source(other);
+                        state.register_job(caller, &old);
+                        state.pending.add(old);
+                    }
+                    let mut call = JobRec::new(callee, callee, JK_CALL);
+                    call.set_last_addr(Some(8));
+                    call.set_src(Some(SrcNode {
+                        addr: 8,
+                        size: 5,
+                        node: NodeRef::Id(42, false),
+                    }));
+                    call.set_src_stmt_idx(Some(-2));
+                    call.set_src_ins_addr(Some(8));
+                    call.func_edges = DeferredEdges::Call {
+                        owner: caller,
+                        return_site: 13,
+                        caller_row: 12,
+                    };
+                    let mut ret = JobRec::new(13, caller, JK_FAKERET);
+                    ret.set_src(call.src());
+                    ret.set_last_addr(Some(8));
+                    ret.set_src_stmt_idx(Some(-2));
+                    ret.set_src_ins_addr(Some(8));
+                    ret.func_edges = DeferredEdges::FakeRet {
+                        caller_row: u32::MAX,
+                        callee,
+                        confirmed: true,
+                    };
+                    eager.register_job(caller, &ret);
+                    eager.pending.add(ret);
+                    eager.pending.add_returning_function(Some(callee));
+                    eager.register_job(callee, &call);
+                    eager.push_job(call.clone());
+
+                    let mut drain = ReadyDrain::new(&st);
+                    assert_eq!(ReadyDrain::can_pair(&st, callee, 2), other.is_some());
+                    assert!(ReadyDrain::can_pair(&st, callee, 3));
+                    drain.pair(&mut st, call, Some(11), 12);
+                    if advance >= 1 {
+                        eager.finish_front();
+                        let job = eager.pending.pop(true).unwrap();
+                        eager.push_job(job);
+                        assert!(drain.finish(&mut st));
+                        assert_eq!(drain.checked_owner(), Some(12));
+                        let fr = drain.front(&st).unwrap();
+                        assert_eq!(fr.key(), eager.queue.front().unwrap().key());
+                        assert!(matches!(
+                            fr.func_edges,
+                            DeferredEdges::FakeRet {
+                                callee: 2,
+                                confirmed: true,
+                                caller_row: 12,
+                            }
+                        ));
+                    }
+                    if advance >= 2 {
+                        eager.finish_front();
+                        assert!(!drain.finish(&mut st));
+                    }
+                    drain.restore(&mut st, None);
+                    assert!(
+                        eager
+                            .queue
+                            .iter()
+                            .map(JobRec::key)
+                            .eq(st.queue.iter().map(JobRec::key))
+                    );
+                    assert!(
+                        eager
+                            .pending
+                            .iter()
+                            .map(JobRec::key)
+                            .eq(st.pending.iter().map(JobRec::key))
+                    );
+                    assert_eq!(
+                        eager.pending.updated_functions(),
+                        st.pending.updated_functions()
+                    );
+                    assert!(
+                        eager
+                            .accounting
+                            .completions()
+                            .eq(st.accounting.completions())
+                    );
+                    for a in [caller, callee, 13] {
+                        assert_eq!(st.has_job_addr(a), eager.has_job_addr(a));
+                        assert_eq!(st.accounting.has_jobs(a), eager.accounting.has_jobs(a));
+                    }
+                    // Another bucket can leave an older return ahead of us.
+                    if advance == 2 && other == Some(callee) {
+                        st.pending.add(JobRec::new(17, 18, JK_FAKERET));
+                        assert!(!ReadyDrain::can_pair(&st, callee, 100));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ready_suffix_and_front_match_staged_jobs() {
+        let mut staged = ScanState::py_new(None);
+        let mut ready = ScanState::py_new(None);
+        for batch in 0..32 {
+            let mut entries = vec![
+                JobRec::new(batch, 1, JK_BORING),
+                JobRec::new(batch + 1, 2, JK_BORING),
+                JobRec::new(batch + 1, 2, JK_BORING),
+            ];
+            let start = ready.queue.len();
+            ready.queue.extend(entries.iter().cloned());
+            ready.publish_suffix(start);
+            staged.push_successors(&mut entries);
+            for _ in 0..if batch == 0 { 2 } else { 3 } {
+                let addr = staged.queue.front().unwrap().addr;
+                let job = staged.pop_front(addr).unwrap();
+                staged.deregister_job(job.func_addr, &job);
+                ready.finish_front();
+                assert_eq!(staged.queue.len(), ready.queue.len());
+                assert_eq!(
+                    staged.queue.front().unwrap().key(),
+                    ready.queue.front().unwrap().key()
+                );
+                assert_eq!(staged.has_job_addr(addr), ready.has_job_addr(addr));
+                assert_eq!(staged.accounting.has_jobs(1), ready.accounting.has_jobs(1));
+                assert_eq!(staged.accounting.has_jobs(2), ready.accounting.has_jobs(2));
+                assert!(
+                    staged
+                        .accounting
+                        .completions()
+                        .eq(ready.accounting.completions())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ready_positions_survive_only_immediate_calls_and_their_newest_return() {
+        let mut st = ScanState::py_new(None);
+        let mut drain = ReadyDrain::new(&st);
+        for i in 0..2 {
+            let mut ret = JobRec::new(0x105 + i, 0x100, JK_FAKERET);
+            ret.set_returning_source(Some(0x200 + i));
+            st.register_job(0x100, &ret);
+            st.pending.add(ret);
+            let call = JobRec::new(0x200 + i, 0x200 + i, JK_CALL);
+            drain.call(&mut st, call, Some(20 + i as usize), Some(10));
+            assert_eq!(drain.checked_owner(), Some(20 + i as usize));
+            drain.finish(&mut st);
+            assert_eq!(drain.checked_owner(), None);
+        }
+        // Before the newest callee is known to return, the previous
+        // bucket can run. It must never receive the newer position.
+        st.pending.add_returning_function(Some(0x200));
+        let older = st.pending.pop(true).unwrap();
+        assert_eq!(older.addr, 0x105);
+        drain.resume(older);
+        assert_eq!(drain.checked_owner(), None);
+        drain.finish(&mut st);
+        st.pending.add_returning_function(Some(0x201));
+        let newest = st.pending.pop(true).unwrap();
+        assert_eq!(newest.addr, 0x106);
+        drain.resume(newest);
+        assert_eq!(drain.checked_owner(), Some(10));
+        drain.finish(&mut st);
+        assert_eq!(drain.checked_owner(), None);
+        assert!(!st.accounting.has_jobs(0x100));
+
+        // A call behind a sibling needs a fresh lookup at dequeue.
+        st.push_job(JobRec::new(0x101, 0x100, JK_BORING));
+        let mut drain = ReadyDrain::new(&st);
+        drain.call(&mut st, JobRec::new(0x200, 0x200, JK_CALL), Some(20), None);
+        drain.finish(&mut st);
+        assert_eq!(drain.checked_owner(), None);
+        assert_eq!(drain.front(&st).unwrap().addr, 0x200);
+    }
+
+    #[test]
+    fn paired_calls_may_only_bypass_the_last_buffered_bucket() {
+        let mut st = ScanState::py_new(None);
+        for callee in [2, 3, 4] {
+            let mut ret = JobRec::new(100 + callee, 1, JK_FAKERET);
+            ret.set_returning_source(Some(callee));
+            st.pending.add(ret);
+            st.traced.insert(callee);
+            st.pending.add_returning_function(Some(callee));
+        }
+        assert!(!ReadyDrain::can_pair(&st, 2, 100));
+        assert!(!ReadyDrain::can_pair(&st, 3, 100));
+        assert!(ReadyDrain::can_pair(&st, 4, 100));
+        let mut dup = JobRec::new(200, 1, JK_FAKERET);
+        dup.set_returning_source(Some(2));
+        st.pending.add(dup);
+        for expected in [104, 103, 200, 102] {
+            assert_eq!(st.pending.pop(true).unwrap().addr, expected);
+        }
+        assert!(st.pending.is_empty());
+    }
+
+    #[test]
+    fn single_ready_job_rejoins_queue_only_on_fallback() {
+        let mut st = ScanState::py_new(None);
+        st.enable_dense(0x1000, 0x2000);
+        for resumed in [false, true] {
+            for fallback in [false, true] {
+                let mut drain = ReadyDrain::new(&st);
+                let a = 0x1010;
+                let rec = JobRec::new(a, a, if resumed { JK_FAKERET } else { JK_BORING });
+                if resumed {
+                    st.register_job(a, &rec);
+                    drain.resume(rec);
+                } else {
+                    drain.single(&mut st, rec);
+                }
+                assert_eq!(drain.front(&st).unwrap().addr, a);
+                assert!(st.queue.is_empty() && !st.queued_addrs.contains(&a));
+                if !fallback {
+                    drain.finish(&mut st);
+                }
+                drain.restore(&mut st, None);
+                if fallback {
+                    assert_eq!(st.queue.len(), 1);
+                    assert!(st.queued_addrs.contains(&a) && st.accounting.has_jobs(a));
+                    st.finish_front();
+                }
+                assert!(st.queue.is_empty() && !st.queued_addrs.contains(&a));
+                assert!(!st.accounting.has_jobs(a));
+                assert!(st.accounting.completions().eq([a]));
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_queue_addresses_match_every_handoff() {
+        // Exercise repeated destinations on both sides of the first
+        // visit. Popping an older job also removes a newer duplicate.
+        for take in 0..64 {
+            for interrupt in [false, true] {
+                let mut st = ScanState::py_new(None);
+                let mut reference = ScanState::py_new(None);
+                st.enable_dense(2, 8);
+                let mut drain = ReadyDrain::new(&st);
+                let mut last = None;
+                for i in 0..=take {
+                    let start = st.queue.len();
+                    let mut traced = false;
+                    for addr in [i % 13, (i * 3 + 1) % 13] {
+                        let job = JobRec::new(addr, addr, JK_BORING);
+                        reference.push_job(job.clone());
+                        st.queue.push_back(job);
+                        traced |= st.traced.contains(&addr);
+                    }
+                    if traced {
+                        st.index_suffix(start);
+                    }
+                    if i == take && !interrupt {
+                        break;
+                    }
+                    let addr = drain.front(&st).unwrap().addr;
+                    drain.finish(&mut st);
+                    reference.pop_front(addr);
+                    if i == take {
+                        last = Some(addr);
+                    } else {
+                        st.traced.insert(addr);
+                    }
+                }
+                drain.restore(&mut st, last);
+                for addr in 0..13 {
+                    assert_eq!(
+                        st.queued_addrs.contains(&addr),
+                        reference.queued_addrs.contains(&addr)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_successors_can_follow_registered_jobs() {
+        let branch = |src: u64, dst: u64, stmt: i64| {
+            let mut job = JobRec::new(dst, dst % 5, JK_BORING);
+            job.set_src(Some(SrcNode {
+                addr: src,
+                size: 1,
+                node: NodeRef::Id(src, false),
+            }));
+            job.set_last_addr(Some(src));
+            job.set_src_ins_addr(Some(src));
+            job.set_src_stmt_idx(Some(stmt));
+            job
+        };
+        for take in 0..=18 {
+            let mut eager = ScanState::py_new(None);
+            let mut deferred = ScanState::py_new(None);
+            for st in [&mut eager, &mut deferred] {
+                for a in 0..9 {
+                    let j = branch(a + 100, a, -1);
+                    st.register_job(j.func_addr, &j);
+                    st.push_job(j);
+                }
+                assert!(!ReadyDrain::new(st).defers_successors());
+                for a in 100..109 {
+                    st.traced.insert(a);
+                }
+            }
+            let mut drain = ReadyDrain::new(&deferred);
+            assert!(drain.defers_successors());
+            for _ in 0..take {
+                let a = eager.queue[0].addr;
+                assert_eq!(drain.front(&deferred).unwrap().addr, a);
+                drain.finish(&mut deferred);
+                eager.finish_front();
+                if eager.traced.contains(&a) {
+                    continue;
+                }
+                deferred.traced.insert(a);
+                eager.traced.insert(a);
+                // Some destinations also occur in the registered prefix.
+                // Others are revisits. The statement numbers are distinct.
+                let start = deferred.queue.len();
+                let mut revisit = false;
+                for (dst, stmt) in [((a + 4) % 13, 2), ((a + 7) % 13, -1)] {
+                    let job = branch(a, dst, stmt);
+                    eager.register_job(job.func_addr, &job);
+                    eager.push_job(job.clone());
+                    deferred.queue.push_back(job);
+                    revisit |= deferred.traced.contains(&dst);
+                }
+                if revisit {
+                    deferred.index_suffix(start);
+                }
+                if a.is_multiple_of(3) {
+                    let pending = JobRec::new(25 + a, a % 5, JK_FAKERET);
+                    eager.register_job(pending.func_addr, &pending);
+                    deferred.register_job(pending.func_addr, &pending);
+                }
+            }
+            drain.restore(&mut deferred, None);
+            assert_eq!(eager.queue.len(), deferred.queue.len());
+            for a in 0..13 {
+                assert_eq!(
+                    eager.queued_addrs.contains(&a),
+                    deferred.queued_addrs.contains(&a)
+                );
+            }
+            loop {
+                assert_eq!(eager.accounting.finished(), deferred.accounting.finished());
+                for a in 0..5 {
+                    assert_eq!(
+                        eager.accounting.has_jobs(a),
+                        deferred.accounting.has_jobs(a)
+                    );
+                }
+                if eager.queue.is_empty() {
+                    break;
+                }
+                eager.finish_front();
+                deferred.finish_front();
+            }
+        }
+    }
+
+    #[test]
+    fn rip_jump_must_be_the_first_instruction() {
+        for prefix in [
+            b"".as_slice(),
+            b"\xf2",
+            b"\x3e\x48",
+            b"\x66\x67",
+            b"\xd5\x00",
+        ] {
+            assert!(possible_rip_jump(
+                &[prefix, b"\xff\x25\x01\x00\x00\x00"].concat()
+            ));
+        }
+        for unrelated in [
+            b"".as_slice(),
+            b"\x40",
+            b"\x2e\xff",
+            b"\xff\x15\xff\x25\x00\x00",
+            b"\x55\xff\x25\x01\x00\x00\x00",
+        ] {
+            assert!(!possible_rip_jump(unrelated));
+        }
+    }
+
+    #[test]
+    fn transient_completions_need_no_empty_buckets() {
+        let mut state = ScanState::py_new(None);
+        for i in 1..=1000 {
+            state.push_job(JobRec::new(i, i, JK_BORING));
+            state.finish_transient();
+        }
+        assert!(state.accounting.jobs.is_empty());
+        assert!(state.accounting.completions().eq(1..=1000));
+        let job = JobRec::new(1, 1, JK_BORING);
+        state.deregister_job(1, &job);
+        assert!(state.accounting.completions().eq(1..=1000));
+        state.register_job(1, &job);
+        assert!(state.accounting.completions().eq(2..=1000));
+        state.deregister_job(1, &job);
+        assert!(state.accounting.completions().eq((2..=1000).chain([1])));
+    }
+
+    #[test]
+    fn transient_replays_preserve_every_prefix_and_completion_order() {
+        for stop in 0..40 {
+            let mut full = ScanState::py_new(None);
+            let mut folded = ScanState::py_new(None);
+            for s in [&mut full, &mut folded] {
+                for f in 1..=9 {
+                    let r = JobRec::new(f, f, JK_BORING);
+                    s.register_job(f, &r);
+                    if f != 3 {
+                        s.deregister_job(f, &r);
+                    }
+                }
+            }
+            for i in 0..stop {
+                if i % 6 == 0 {
+                    let r = JobRec::new(99 + i, 7, JK_FAKERET);
+                    full.register_job(7, &r);
+                    folded.register_job(7, &r);
+                }
+                for delta in 0..if i % 4 == 0 { 3 } else { 1 } {
+                    let owner = 1 + ((i * 31 + delta * 3) % 11);
+                    let j = JobRec::new(0x1000 + 4 * i + delta, owner, JK_BORING);
+                    full.register_job(owner, &j);
+                    full.push_job(j.clone());
+                    folded.push_job(j);
+                }
+                full.finish_front();
+                folded.finish_transient();
+            }
+            folded.register_remaining(0);
+            loop {
+                assert!(
+                    full.accounting
+                        .completions()
+                        .eq(folded.accounting.completions())
+                );
+                for f in 1..=11 {
+                    assert_eq!(full.accounting.has_jobs(f), folded.accounting.has_jobs(f));
+                }
+                if full.queue.is_empty() {
+                    break;
+                }
+                full.finish_front();
+                folded.finish_front();
+            }
+        }
+    }
+
+    #[test]
+    fn job_fields_keep_the_full_address_and_statement_range() {
+        let mut job = JobRec::new(0, u64::MAX, JK_FAKERET);
+        let empty = job.key();
+        job.set_ret_target(Some(0));
+        job.set_last_addr(Some(u64::MAX));
+        job.set_src_ins_addr(Some(0));
+        job.set_src_stmt_idx(Some(i64::MIN));
+        job.set_returning_source(Some(u64::MAX));
+        job.set_gp(Some(0));
+        job.set_src_ins_addr(None);
+        assert_eq!(job.ret_target(), Some(0));
+        assert_eq!(job.last_addr(), Some(u64::MAX));
+        assert_eq!(job.src_ins_addr(), None);
+        assert_eq!(job.src_stmt_idx(), Some(i64::MIN));
+        assert_eq!(job.returning_source(), Some(u64::MAX));
+        assert_eq!(job.gp(), Some(0));
+        job.set_ret_target(None);
+        job.set_last_addr(None);
+        job.set_src_stmt_idx(None);
+        job.set_returning_source(None);
+        job.set_gp(None);
+        assert_eq!(job.key(), empty);
+    }
+
+    #[test]
+    fn returning_sources_do_not_alias_none_or_image_boundaries() {
+        let mut pending = PendingJobs::default();
+        pending.add_returning_function(Some(0));
+        pending.add_returning_function(Some(u64::MAX));
+        pending.returning.enable_dense(0, 8);
+        assert!(pending.is_returning(Some(0)));
+        assert!(pending.is_returning(Some(u64::MAX)));
+        assert!(!pending.is_returning(None));
+        pending.add_returning_function(None);
+        assert!(pending.is_returning(None));
+        assert!(!pending.is_returning(Some(7)));
+        assert!(!pending.is_returning(Some(8)));
+        pending.add_returning_function(Some(7));
+        assert!(!pending.is_returning(Some(8)));
+    }
+
+    #[test]
+    fn pending_intersection_matches_ordered_cleanup() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut functions = RecoveryFunctions::new();
+            for addr in 1..=32 {
+                functions.create(py, addr).unwrap();
+                functions.set_returning(addr, Some(addr % 2 == 0)).unwrap();
+            }
+            for count in [1, 2, 3, 9, 21, 42] {
+                for changes in [1, 2, 4, 10, 32] {
+                    let build = || {
+                        let mut st = ScanState::py_new(None);
+                        for i in 0..count {
+                            let mut j = JobRec::new(100 + i, 300 + i, JK_FAKERET);
+                            j.set_returning_source(Some(1 + ((i * 19) % 21)));
+                            st.register_job(j.func_addr, &j);
+                            st.pending.add(j);
+                        }
+                        for i in 0..changes {
+                            st.pending
+                                .add_nonreturning_function(Some(1 + ((i * 23) % 32)));
+                        }
+                        st
+                    };
+                    let mut expected = build();
+                    expected
+                        .pending
+                        .cleanup(
+                            |addr| Ok(Some(Some(addr % 2 == 0))),
+                            |_| panic!("all callees exist"),
+                            |job| {
+                                expected
+                                    .accounting
+                                    .deregister(job.func_addr, &JobItem::of(job))
+                            },
+                        )
+                        .unwrap();
+                    let mut actual = build();
+                    assert!(actual.clean_pending(&functions));
+                    assert_eq!(actual.accounting.finished(), expected.accounting.finished());
+                    assert_eq!(actual.pending.len(), expected.pending.len());
+                    assert!(
+                        actual
+                            .pending
+                            .iter()
+                            .map(|j| j.addr)
+                            .eq(expected.pending.iter().map(|j| j.addr))
+                    );
+                    let mut missing = build();
+                    let mut j = JobRec::new(90, 80, JK_FAKERET);
+                    j.set_returning_source(Some(999));
+                    missing.pending.add(j);
+                    missing.pending.add_nonreturning_function(Some(999));
+                    assert!(!missing.clean_pending(&functions));
+                    assert_eq!(missing.pending.len(), count as usize + 1);
+                    assert!(missing.accounting.finished().is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn older_pending_insert_retains_the_distinct_tail() {
+        let mut p = PendingJobs::default();
+        let push = |p: &mut PendingJobs, key, addr| {
+            let mut j = JobRec::new(addr, 55, JK_FAKERET);
+            j.set_returning_source(key);
+            p.add(j);
+        };
+        for k in 1..=9 {
+            push(&mut p, Some(k), k);
+        }
+        assert_eq!((p.jobs.len(), p.newest.len()), (1, 8));
+        push(&mut p, Some(1), 10);
+        assert_eq!((p.jobs.len(), p.newest.len()), (1, 8));
+        push(&mut p, Some(4), 11);
+        assert_eq!((p.jobs.len(), p.newest.len()), (4, 5));
+        p.add_returning_function(Some(4));
+        p.add_returning_function(Some(7));
+        for expected in [7, 11, 4] {
+            assert_eq!(p.pop(true).unwrap().addr, expected);
+        }
+        assert!(p.pop(true).is_none());
+        push(&mut p, None, 12);
+        push(&mut p, Some(14), 13);
+        push(&mut p, None, 14);
+        for expected in [14, 12, 13, 9, 8, 6, 5, 3, 2, 10, 1] {
+            assert_eq!(p.pop(false).unwrap().addr, expected);
+        }
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn returning_sites_keep_eager_bucket_priority_and_cleanup_order() {
+        let mut eager = PendingJobs::default();
+        let mut inline = PendingJobs::default();
+        inline.returning.enable_dense(8, 53);
+        let mut rng = 7u64;
+        let push = |key, addr| {
+            let mut j = JobRec::new(addr, 55, JK_FAKERET);
+            j.set_returning_source(key);
+            j
+        };
+        for n in 0..8000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let slot = (rng >> 32) % 62;
+            let key = (slot != 0).then_some(slot);
+            match rng >> 60 {
+                0..=5 => {
+                    let j = push(key, n);
+                    eager.add(j.clone());
+                    eager.materialize();
+                    inline.add(j);
+                }
+                6..=10 => {
+                    let returning = rng & 2 != 0;
+                    assert_eq!(
+                        eager.pop(returning).map(|j| j.addr),
+                        inline.pop(returning).map(|j| j.addr)
+                    );
+                }
+                11..=12 => {
+                    eager.add_returning_function(key);
+                    inline.add_returning_function(key);
+                }
+                13..=14 => {
+                    eager.add_nonreturning_function(key);
+                    inline.add_nonreturning_function(key);
+                }
+                _ => {
+                    let clean = |p: &mut PendingJobs| {
+                        let mut removed = Vec::new();
+                        p.cleanup(
+                            |a| Ok(Some(Some(a % 5 != 1))),
+                            |_| Ok(()),
+                            |j| removed.push(j.addr),
+                        )
+                        .unwrap();
+                        removed
+                    };
+                    assert_eq!(clean(&mut eager), clean(&mut inline));
+                }
+            }
+            assert_eq!(eager.len(), inline.len());
+            assert!(
+                eager
+                    .iter()
+                    .map(|j| j.addr)
+                    .eq(inline.iter().map(|j| j.addr))
+            );
+        }
+    }
+
+    #[test]
+    fn returning_search_survives_bucket_compaction_and_reinsertion() {
+        let mut pending = PendingJobs::default();
+        let job = |addr| {
+            let mut job = JobRec::new(addr, 0, JK_FAKERET);
+            job.set_returning_source(Some(addr));
+            job
+        };
+        for addr in 0..200 {
+            pending.add(job(addr));
+        }
+        assert!(pending.pop(true).is_none());
+        for addr in 0..150 {
+            pending.add_returning_function(Some(addr));
+        }
+        for addr in (0..150).rev() {
+            assert_eq!(pending.pop(true).unwrap().addr, addr);
+        }
+        assert!(pending.pop(true).is_none());
+        pending.add_returning_function(Some(160));
+        pending.add(job(12));
+        pending.add(job(160));
+        assert_eq!(pending.pop(true).unwrap().addr, 12);
+        assert_eq!(pending.pop(true).unwrap().addr, 160);
+        assert_eq!(pending.pop(true).unwrap().addr, 160);
+        assert!(pending.pop(true).is_none());
+        assert_eq!(pending.pop(false).unwrap().addr, 199);
+    }
+
+    #[test]
+    fn builtin_and_extended_jumpkind_names() {
+        for &name in JUMPKIND_NAMES.iter().chain(&PSEUDO_JUMP_KINDS) {
+            assert_eq!(jk_name(jk_intern(name)), name);
+        }
+        let name = "Ijk_TestExtension";
+        assert_eq!(jk_name(jk_intern(name)), name);
+    }
+
+    #[test]
+    fn job_set_promotes_only_on_distinct_work() {
+        let mut bucket = Jobs::One(JobItem::Token(0));
+        for i in 0..8 {
+            bucket.insert(JobItem::Token(i));
+            bucket.insert(JobItem::Token(i));
+        }
+        assert!(matches!(&bucket, Jobs::Few(v) if v.len()==8));
+        assert!(!bucket.remove_last(&JobItem::Token(10)));
+        bucket.insert(JobItem::Token(8));
+        assert!(matches!(&bucket, Jobs::Many(v) if v.len()==9));
+        for i in 0..9 {
+            assert_eq!(bucket.remove_last(&JobItem::Token(i)), i == 8);
+        }
+    }
+
+    #[test]
+    fn pending_updates_reuse_dense_membership_in_order() {
+        let mut dense = PendingJobs::default();
+        let mut sparse = PendingJobs::default();
+        dense.update_set.enable_dense(8, 72);
+        for n in 0..3 {
+            let expected = [
+                Some(16 + n),
+                Some(8),
+                None,
+                Some(72),
+                Some(u64::MAX),
+                Some(71),
+            ];
+            for p in [&mut dense, &mut sparse] {
+                for a in expected {
+                    p.add_returning_function(a);
+                    p.add_nonreturning_function(a);
+                }
+                assert_eq!(p.updated, expected);
+            }
+            assert_eq!(dense.updated_functions(), sparse.updated_functions());
+            for p in [&mut dense, &mut sparse] {
+                p.clear_updated_functions();
+                assert!(p.updated.is_empty());
+                assert_eq!(p.update_set.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn final_job_retires_its_bucket_before_completion_delivery() {
+        let mut active = JobAccounting::default();
+        for i in 0..40 {
+            active.register(i, JobItem::Token(0));
+            active.register(i, JobItem::Token(1));
+        }
+        for i in 0..40 {
+            active.deregister(i, &JobItem::Token(1));
+            active.deregister(i, &JobItem::Token(1));
+            assert!(active.has_jobs(i));
+            active.deregister(i, &JobItem::Token(0));
+        }
+        assert!(active.jobs.is_empty());
+        active.register(3, JobItem::Token(0));
+        let mut done = Vec::new();
+        active.drain_finished(|a| done.push(a));
+        assert!(active.has_jobs(3));
+        assert!(done.into_iter().eq((0..40).filter(|&a| a != 3)));
+        active.deregister(3, &JobItem::Token(0));
+        assert_eq!(active.finished(), [3]);
+    }
+
+    #[test]
+    fn return_site_buckets_keep_missing_and_wide_fields_distinct() {
+        for n in [1, 2, 15, 16, 17, 64] {
+            let mut sites = FunctionReturns::default();
+            let expected: Vec<_> = (0..n)
+                .map(|i| (None, u64::MAX - i, 7, (i % 2 == 0).then_some(i)))
+                .collect();
+            for &fr in expected.iter().chain(expected.iter().rev()) {
+                sites.add(fr);
+            }
+            let hashes: Vec<_> = expected.iter().map(function_return_hash).collect();
+            let ordered: Vec<_> = cpython_set_order(&hashes)
+                .into_iter()
+                .map(|i| expected[i])
+                .collect();
+            assert_eq!(sites.take(None), Some(ordered));
+            assert!(!sites.contains(None));
         }
     }
 
@@ -2818,7 +5320,7 @@ mod tests {
         let mut pending = PendingJobs::default();
         let job = |addr, callee| {
             let mut job = JobRec::new(addr, 0x1000, JK_FAKERET);
-            job.returning_source = Some(callee);
+            job.set_returning_source(Some(callee));
             job
         };
         for (addr, callee) in [(1, 0x100), (2, 0x200), (3, 0x300), (4, 0x200)] {
@@ -2837,21 +5339,348 @@ mod tests {
     }
 
     #[test]
+    fn distinct_return_sites_remain_in_cpython_order() {
+        let mut sites = FunctionReturns::default();
+        let f = |x| (Some(8), 2, x, Some(3 + x));
+        sites.add(f(5));
+        sites.add(f(5));
+        assert_eq!(sites.take(Some(8)), Some(vec![f(5)]));
+        let mut hashes = Vec::new();
+        for i in 0..64 {
+            sites.add(f(i));
+            sites.add(f(i));
+            hashes.push(function_return_hash(&f(i)));
+        }
+        let expected: Vec<_> = cpython_set_order(&hashes)
+            .into_iter()
+            .map(|i| f(i as u64))
+            .collect();
+        assert_eq!(sites.take(Some(8)), Some(expected));
+        assert!(!sites.contains(Some(8)));
+    }
+
+    #[test]
+    fn completion_order_survives_immediate_successors_and_repeated_removal() {
+        let mut state = JobAccounting::default();
+        let item = JobItem::Token(4);
+        state.register(1, JobItem::Token(4));
+        state.deregister(1, &item);
+        assert_eq!(state.finished(), [1]);
+        state.register(1, JobItem::Token(4));
+        assert!(state.finished().is_empty());
+        state.deregister(2, &item);
+        state.deregister(1, &item);
+        state.deregister(2, &item);
+        state.deregister(1, &item);
+        assert_eq!(state.finished(), [2, 1]);
+        state.register(2, JobItem::Token(4));
+        state.deregister(2, &item);
+        assert_eq!(state.finished(), [1, 2]);
+        state.cleanup(&[2]);
+        assert_eq!(state.finished(), [1]);
+        state.register(3, JobItem::Token(4));
+        state.deregister(2, &item);
+        let mut drained = Vec::new();
+        state.drain_finished(|addr| drained.push(addr));
+        assert_eq!(drained, [1, 2]);
+        assert!(state.finished().is_empty());
+        assert_eq!(state.jobs.len() + usize::from(state.resumed.is_some()), 1);
+        assert!(state.has_jobs(3));
+    }
+
+    #[test]
+    fn isolated_jobs_need_no_bucket_until_another_job_arrives() {
+        let mut jobs = JobAccounting::default();
+        for i in 0..100 {
+            jobs.register(i, JobItem::Token(1));
+            assert!(jobs.jobs.is_empty());
+            assert!(jobs.has_jobs(i));
+            jobs.deregister(i, &JobItem::Token(1));
+            assert_eq!(jobs.finished(), [i]);
+            jobs.drain_finished(|a| assert_eq!(i, a));
+        }
+        // A second job must see the first, including when it has
+        // exactly the same key.
+        jobs.register(1, JobItem::Token(1));
+        jobs.register(1, JobItem::Token(1));
+        jobs.register(1, JobItem::Token(2));
+        jobs.deregister(1, &JobItem::Token(1));
+        assert!(jobs.has_jobs(1));
+        jobs.deregister(1, &JobItem::Token(2));
+        assert_eq!(jobs.finished(), [1]);
+    }
+
+    #[test]
+    fn resumed_singletons_match_ordered_completion_sets() {
+        let mut state = JobAccounting::default();
+        let mut pending = [0u8; 16];
+        let mut finished = Vec::new();
+        let mut seed = 32u64;
+        for i in 0..24_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let addr = if i % 5 == 0 {
+                finished.last().copied().unwrap_or(0)
+            } else {
+                (seed >> 60) as usize
+            };
+            let next = 1 << ((seed >> 42) & 7);
+            let item = JobItem::Token(next as usize);
+            match (seed >> 30) & 31 {
+                0 => {
+                    state.cleanup(&[addr as u64]);
+                    pending[addr] = 0;
+                    finished.retain(|&a| a != addr);
+                }
+                1..=13 => {
+                    state.register(addr as u64, item);
+                    pending[addr] |= next;
+                    finished.retain(|&a| a != addr);
+                }
+                _ => {
+                    state.deregister(addr as u64, &item);
+                    pending[addr] &= !next;
+                    if pending[addr] == 0 && !finished.contains(&addr) {
+                        finished.push(addr);
+                    }
+                }
+            }
+            assert!(state.completions().eq(finished.iter().map(|&a| a as u64)));
+            for (a, &mask) in pending.iter().enumerate() {
+                assert_eq!(state.has_jobs(a as u64), mask != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn accounting_preserves_high_bits_and_job_types() {
+        let base = 0xffff_ffff_0000_0000;
+        let mut job = JobRec::new(base + 3, base + 1, JK_FAKERET);
+        let seed = JobItem::of(&job);
+        assert!(matches!(seed, JobItem::Start { .. }));
+        job.job_type = JobType::CompleteScanning;
+        assert_ne!(seed, JobItem::of(&job));
+        job.job_type = JobType::Normal;
+        job.set_src(Some(SrcNode {
+            addr: base,
+            size: 3,
+            node: NodeRef::Id(0, false),
+        }));
+        job.set_last_addr(Some(base));
+        job.set_src_ins_addr(Some(base + 1));
+        job.set_src_stmt_idx(Some(-2));
+        let first = JobItem::of(&job);
+        assert!(matches!(first, JobItem::Edge { .. }));
+        job.set_returning_source(Some(base));
+        let second = JobItem::of(&job);
+        assert_ne!(first, second);
+        assert!(matches!(second, JobItem::Edge { .. }));
+        job.set_returning_source(Some(0));
+        assert_ne!(second, JobItem::of(&job));
+        assert!(matches!(JobItem::of(&job), JobItem::Other(_)));
+        job.set_returning_source(None);
+        job.addr = 3;
+        assert_ne!(first, JobItem::of(&job));
+        assert!(matches!(JobItem::of(&job), JobItem::Other(_)));
+    }
+
+    #[test]
+    fn scanner_sites_preserve_job_keys_when_detached_or_expanded() {
+        let addr = u64::MAX - 8;
+        let id = crate::cfg::graph::node_id(4095, (1 << 20) - 1);
+        for (size, ins, stmt, compact) in [
+            (14, Some(3), -2, true),
+            (255, Some(addr), i64::from(i8::MIN), true),
+            (255, Some(addr.wrapping_add(255)), i64::from(i8::MAX), true),
+            (255, Some(addr), i64::from(i8::MAX) + 1, false),
+            (256, Some(addr), -2, false),
+            (65535, Some(addr), i64::from(i16::MIN), false),
+            (65536, Some(addr), 0, false),
+            (-1, Some(0), 0, false),
+            (8, None, 0, false),
+            (8, Some(addr - 1), 0, false),
+            (8, Some(addr), i64::MAX, false),
+        ] {
+            let node = SrcNode {
+                addr,
+                size,
+                node: NodeRef::Id(id, false),
+            };
+            let mut job =
+                JobRec::from_block(1, addr, JK_FAKERET, node, ins, stmt, DeferredEdges::None);
+            let mut full = JobRec::new(1, addr, JK_FAKERET);
+            full.set_src(Some(node));
+            full.set_last_addr(Some(addr));
+            full.set_src_ins_addr(ins);
+            full.set_src_stmt_idx(Some(stmt));
+            job.func_edges = DeferredEdges::FakeRet {
+                caller_row: u32::MAX,
+                callee: 0,
+                confirmed: false,
+            };
+            full.set_returning_source(Some(0));
+            assert_eq!(job.key(), full.key());
+            assert_eq!(JobItem::of(&job), JobItem::of(&full));
+            job.node_refs_mut(2).for_each(drop);
+            assert_eq!(matches!(job.site, JobSite::Block { .. }), compact);
+            *job.node_refs_mut(id).next().unwrap() = NodeRef::Orphan(42, false);
+            assert_eq!(job.src().unwrap().node, NodeRef::Orphan(42, false));
+            assert_eq!(job.key(), full.key());
+            job.set_gp(Some(u64::MAX));
+            full.set_gp(Some(u64::MAX));
+            assert_eq!(job.key(), full.key());
+        }
+    }
+
+    #[test]
+    fn python_edge_changes_preserve_returning_source() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scan = Bound::new(py, ScanState::py_new(None)).unwrap();
+            for confirmed in [true, false] {
+                let mut rec = JobRec::new(10, 2, JK_FAKERET);
+                rec.func_edges = DeferredEdges::FakeRet {
+                    caller_row: u32::MAX,
+                    callee: u64::MAX,
+                    confirmed,
+                };
+                let job = ScanState::emit(&scan, rec).unwrap();
+                let mut job = job.borrow_mut(py);
+                let edges = job.func_edges(py).unwrap().unwrap();
+                assert_eq!(edges.bind(py).len(), 1 + usize::from(confirmed));
+                assert_eq!(job.returning_source(), Some(u64::MAX));
+                job.set_func_edges(None);
+                assert_eq!(job.returning_source(), Some(u64::MAX));
+                job.set_func_edges(Some(edges.bind(py).extract().unwrap()));
+                assert_eq!(job.returning_source(), Some(u64::MAX));
+            }
+        });
+    }
+
+    #[test]
+    fn wide_source_ids_keep_the_full_location() {
+        for id in [
+            crate::cfg::graph::node_id(4096, 1),
+            crate::cfg::graph::node_id(1, 1 << 20),
+            u64::MAX,
+        ] {
+            let node = SrcNode {
+                addr: 7,
+                size: 6,
+                node: NodeRef::Id(id, false),
+            };
+            let job = JobRec::from_block(5, 7, JK_BORING, node, Some(9), -2, DeferredEdges::None);
+            assert!(matches!(job.site, JobSite::Explicit(_)));
+            assert_eq!(job.src().unwrap().node, node.node);
+            Python::initialize();
+            Python::attach(|py| {
+                let mut state = ScanState::py_new(None);
+                let key = job.key();
+                state.push_job(job);
+                let orphan = py.None();
+                state.orphan_node(id ^ 1, orphan.bind(py));
+                assert_eq!(state.queue[0].src().unwrap().node, node.node);
+                state.orphan_node(id, orphan.bind(py));
+                assert_eq!(
+                    state.queue[0].src().unwrap().node,
+                    NodeRef::Orphan(0, false)
+                );
+                assert_eq!(state.queue[0].key(), key);
+            });
+        }
+    }
+
+    #[test]
+    fn source_identity_preserves_extremes_and_ignores_location() {
+        assert!(size_of::<Option<SrcNode>>() <= 32);
+        assert!(size_of::<JobRec>() <= 64);
+        for flag in [true, false] {
+            let mut src = SrcNode {
+                addr: u64::MAX,
+                size: i64::MIN,
+                node: NodeRef::Unbound(flag),
+            };
+            let identity = src.key();
+            assert_eq!(identity, (u64::MAX, i64::MIN, flag));
+            src.node = NodeRef::Id(u64::MAX, src.node.simproc());
+            assert!(src.node.same_location(NodeRef::Id(u64::MAX, !flag)));
+            assert_eq!(src.key(), identity);
+            src.node = NodeRef::Orphan(u32::MAX, src.node.simproc());
+            assert_eq!(src.key(), identity);
+            assert!(!src.node.same_location(NodeRef::Id(u32::MAX as u64, flag)));
+        }
+    }
+
+    #[test]
+    fn edge_accounting_preserves_job_identity() {
+        let mut job = JobRec::new(0x1234, 0x1000, JK_FAKERET);
+        job.set_src(Some(SrcNode {
+            addr: 0x1000,
+            size: 5,
+            node: NodeRef::Id(1, false),
+        }));
+        job.set_last_addr(Some(0x1000));
+        job.set_src_ins_addr(Some(0x1003));
+        job.set_src_stmt_idx(Some(-2));
+        let first = JobItem::of(&job);
+        assert!(matches!(first, JobItem::Edge { .. }));
+        job.site.edit().src.as_mut().unwrap().node = NodeRef::Orphan(0, false);
+        assert_eq!(first, JobItem::of(&job));
+        job.set_returning_source(Some(0));
+        assert_ne!(first, JobItem::of(&job));
+        job.set_returning_source(None);
+        job.set_src_stmt_idx(Some(i64::from(u32::MAX) - 1));
+        assert_ne!(first, JobItem::of(&job));
+        job.set_src_stmt_idx(Some(-2));
+        job.set_gp(Some(0));
+        assert_ne!(first, JobItem::of(&job));
+        job.set_gp(None);
+        job.set_last_addr(Some(0));
+        assert_ne!(first, JobItem::of(&job));
+    }
+
+    #[test]
+    fn queue_membership_keeps_sparse_and_high_addresses() {
+        let base = 0xffff_ffff_8100_0000;
+        let mut set = ScanAddresses::default();
+        for addr in [base, base + 7, base - 1, 0] {
+            assert!(set.insert(addr));
+        }
+        set.enable_dense(base, base + 8);
+        assert!(set.insert(base + 8));
+        for addr in [0, base - 1, base, base + 7, base + 8] {
+            assert!(set.contains(&addr));
+            assert!(!set.insert(addr));
+        }
+        set.remove(&base);
+        set.remove(&base);
+        set.remove(&0);
+        let mut addresses: Vec<_> = set.iter().collect();
+        addresses.sort_unstable();
+        assert_eq!(set.len(), 3);
+        assert_eq!(addresses, [base - 1, base + 7, base + 8]);
+    }
+
+    #[test]
     fn ordered_map_has_dict_semantics() {
         let mut m: OrderedMap<u64, ()> = OrderedMap::default();
         for k in 0..100 {
-            m.entry_or_insert_with(k, || ());
+            m.get_or_insert_with(k, || ());
         }
         for k in (0..100).step_by(2) {
-            m.remove(&k);
+            m.shift_remove(&k);
         }
-        m.entry_or_insert_with(4, || ());
-        m.entry_or_insert_with(5, || ());
-        let keys: Vec<u64> = m.keys().collect();
+        m.get_or_insert_with(4, || ());
+        m.get_or_insert_with(5, || ());
+        let keys: Vec<u64> = m.keys().copied().collect();
         assert_eq!(keys.len(), 51);
         assert_eq!(keys[0], 1);
         assert_eq!(*keys.last().unwrap(), 4);
-        assert_eq!(m.last_key(), Some(4));
+        assert_eq!(m.keys().next_back().copied(), Some(4));
+        assert_eq!(m.shift_remove(&4), Some(()));
+        assert_eq!(m.key_at(m.slot_count() - 1), Some(99));
+        m.clear();
+        assert_eq!(m.slot_count(), 0);
+        assert!(m.is_empty());
     }
 
     #[test]

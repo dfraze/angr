@@ -35,6 +35,8 @@ from typing import TYPE_CHECKING
 
 import capstone
 
+from angr.rustylib.cfg.scan import marker_offsets
+
 if TYPE_CHECKING:
     from angr.project import Project
 
@@ -269,7 +271,13 @@ def has_go_hint(project: Project) -> bool:
     memory = getattr(obj, "memory", None)
     if memory is None:
         return False
-    return any(isinstance(data, (bytes, bytearray)) and _GO_BUILDINFO_MAGIC in data for _, data in memory.backers())
+    for _, data in memory.backers():
+        if type(data) in (bytes, bytearray) and len(data) >= 1024 * 1024:
+            if marker_offsets(data, [_GO_BUILDINFO_MAGIC])[0] is not None:
+                return True
+        elif isinstance(data, (bytes, bytearray)) and _GO_BUILDINFO_MAGIC in data:
+            return True
+    return False
 
 
 def normalize_go_func_name(name: str) -> str:

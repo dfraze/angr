@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cfg::graph::{
-    BYTES_NONE, CfgGraph, EdgeRec, NodeFields, PRESENT_INS_ADDR, PRESENT_JUMPKIND,
+    BYTES_NONE, CfgGraph, EdgeRec, IncidentEdges, NodeFields, PRESENT_INS_ADDR, PRESENT_JUMPKIND,
 };
 use crate::cfg::scan::signed_distance;
 use crate::ordered_map::OrderedMap;
@@ -313,9 +313,9 @@ impl<'py> Normalizer<'py> {
         Ok(self.id_of(h)?.is_some())
     }
 
-    fn edges(&self, h: usize, incoming: bool) -> PyResult<Vec<(u64, EdgeRec)>> {
+    fn edges(&self, h: usize, incoming: bool) -> PyResult<IncidentEdges> {
         match self.id_of(h)? {
-            None => Ok(Vec::new()),
+            None => Ok(IncidentEdges::new()),
             Some(id) => self.graph.with_store(|st| {
                 if incoming {
                     st.in_edges_rec(id)

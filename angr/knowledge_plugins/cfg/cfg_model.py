@@ -839,7 +839,7 @@ class CFGModel(Serializable):
             seg_list=seg_list,
             has_xrefs=xrefs is not None,
             plt_xref=self._plt_xref_check(xrefs, seg_list),
-            copy_xrefs=None if xrefs is None else self._xref_copier(xrefs),
+            copy_xrefs=None if xrefs is None else self._xref_copier(xrefs, bool(data_type_guessing_handlers)),
             guess_fallback=self._guess_fallback(xrefs, seg_list, data_type_guessing_handlers),
             fill_gaps=fill_gaps,
         )
@@ -869,8 +869,15 @@ class CFGModel(Serializable):
 
         return plt_xref
 
-    def _xref_copier(self, xrefs: XRefManager) -> Callable[[int, int], None]:
+    def _xref_copier(self, xrefs: XRefManager, has_handlers: bool = False) -> Callable[[int, int], None] | None:
         """`copy_xrefs(old_addr, new_addr)`: copy the xrefs of the data at old_addr for the new data at new_addr."""
+        from angr.knowledge_plugins.xrefs import XRefManager
+
+        # Replacing only memory_data preserves the xref's destination. With
+        # offset-only references the manager would drop every copy. Callbacks
+        # and custom managers can add other types while tidying.
+        if not has_handlers and type(xrefs) is XRefManager and xrefs._store.only_offsets():
+            return None
 
         def copy_xrefs(old_addr: int, new_addr: int) -> None:
             old_crs = xrefs.get_xrefs_by_dst(old_addr)

@@ -36,10 +36,14 @@ python -m tests.perf.perf_cfgfast
 python -m tests.perf.perf_cfgfast --repeat 3 libc.so.6 libm.so.6
 ```
 
-Each sample uses a fresh project with `auto_load_libs=False`. The timer covers only the default
-`project.analyses.CFGFast()` call. Repeated runs report the median time and check that block
-ownership, edges, and function addresses are stable. Compare the printed SHA-256 fingerprints
-when benchmarking the same binaries on different revisions.
+Each sample uses a fresh project with `auto_load_libs=False`. Loading and CFG recovery have
+separate timers. Repeated runs report medians and check the graph fingerprint, including
+iteration order, edge attributes and return status. Use `--unordered` on both revisions for
+an order-independent comparison of block ownership, jump kinds and function addresses.
+
+To compare worker counts, run the same command with `RAYON_NUM_THREADS=1` and
+`RAYON_NUM_THREADS=4` in fresh processes. The optional [threaded pyvex build](../native/threaded-vex/README.md)
+enables concurrent lifting on eligible AMD64 inputs. Other parallel CFG passes also work with stock pyvex.
 
 ## Writing new tests
 
