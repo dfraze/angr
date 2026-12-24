@@ -79,11 +79,21 @@ class DynamicDictList[VT]:
 
     def fill_range(self, start: int, stop: int, value: VT) -> None:
         """Fill a span of valid indices and check for a sparse-to-dense transition once."""
-        storage = self.dict_content if self.dict_content is not None else self.list_content
+        sparse = self.dict_content
+        if sparse is None:
+            dense = self.list_content
+            # A slice assignment must not resize the page. For negative or
+            # out-of-bounds indices retain normal list indexing semantics.
+            if start >= 0 and stop <= len(dense):
+                dense[start:stop] = [value] * (stop - start)
+            else:
+                for index in range(start, stop):
+                    dense[index] = value
+            return
         for index in range(start, stop):
-            storage[index] = value
-        if self.dict_content is not None and len(self.dict_content) >= LIST2DICT_THRESHOLD:
-            self._initialize_content(self.dict_content)
+            sparse[index] = value
+        if len(sparse) >= LIST2DICT_THRESHOLD:
+            self._initialize_content(sparse)
             self.dict_content = None
 
     def get_uniform(self, start: int, stop: int) -> VT | None:

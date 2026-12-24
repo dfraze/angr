@@ -79,6 +79,21 @@ class TestMemory(unittest.TestCase):
         values.fill_range(5, 7, old)
         assert values.get_uniform(0, end + 2) is old
 
+    def test_dense_fills_preserve_page_size(self):
+        size = LIST2DICT_THRESHOLD + 16
+        values = DynamicDictList(max_size=size)
+        old, new = object(), object()
+        values.fill_range(0, size, old)
+        values.fill_range(7, size - 3, new)
+        assert values.get_uniform(0, 7) is old
+        assert values.get_uniform(7, size - 3) is new
+        assert values.get_uniform(size - 3, size) is old
+        values.fill_range(-1, 1, new)
+        assert values[-1] is new and values[0] is new
+        with self.assertRaises(IndexError):
+            values.fill_range(size - 1, size + 1, old)
+        assert values[-1] is old and values.real_length() == size
+
     def test_list_page_overwrites_on_dense_pages(self):
         state = SimState(project=minimal_project("AMD64"), plugins={"memory": ListPageMemory(memory_id="mem")})
         memory = state.memory

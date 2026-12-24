@@ -166,11 +166,12 @@ class ListPage(MemoryObjectMixin, PageBase):
         if not cooperate:
             data = self._force_store_cooperation(addr, data, size, endness, memory=memory, **kwargs)
 
-        if size == len(self.content) and addr == 0:
+        limit = self.content.max_size
+        if size == limit and addr == 0:
             self.sinkhole = data
-            self.content = DynamicDictList(max_size=len(self.content))
+            self.content = DynamicDictList(max_size=limit)
         else:
-            max_addr = min(addr + size, len(self.content))
+            max_addr = min(addr + size, limit)
             if max_addr == addr + 1:
                 self.content[addr] = data
                 self.stored_offset.add(addr)
@@ -418,9 +419,10 @@ class ListPage(MemoryObjectMixin, PageBase):
         return differences
 
     def _contains(self, off: int, page_addr: int):
-        if off >= len(self.content):
+        content = self.content
+        if off >= content.max_size:
             return False
-        if self.content[off] is not None:
+        if content[off] is not None:
             return True
         if self.sinkhole is None:
             return False
