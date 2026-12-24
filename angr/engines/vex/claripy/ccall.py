@@ -7,6 +7,7 @@ from typing import Literal, TypedDict
 from archinfo.arch_arm import is_arm_arch
 
 from angr import claripy, errors
+from angr.engines.vex.claripy.irop import _literal_integer
 from angr.errors import SimCCallError, SimError
 from angr.sim_options import USE_SIMPLIFIED_CCALLS
 from angr.state_plugins.sim_action_object import SimActionObject, _raw_ast
@@ -49,6 +50,8 @@ def boolean_extend(O, a, b, size):
 def op_concretize(op):
     if type(op) is int:
         return op
+    if type(op) is claripy.ast.BV and op.op == "BVV":
+        return op.args[0]
     op_e = claripy.excavate_ite(op)
     if op_e.op == "If":
         cases = list(claripy.reverse_ite_cases(op_e))
@@ -369,7 +372,43 @@ def pc_make_rdata_if_necessary(nbits, cf, pf, af, zf, sf, of, platform: Platform
     return _concat_flags(nbits, vec)
 
 
+def _literal_flags(op: Literal["ADD", "SUB", "LOGIC"], nbits, arg_l, arg_r, platform: Platform):
+    """Compute the six one-bit flags together for plain, correctly sized operands."""
+    if nbits not in (8, 16, 32, 64) or (left := _literal_integer(arg_l)) is None or len(arg_l) != nbits:
+        return None
+    if op == "LOGIC":
+        result = left
+        carry = auxiliary = overflow = 0
+    else:
+        if (right := _literal_integer(arg_r)) is None or len(arg_r) != nbits:
+            return None
+        mask = (1 << nbits) - 1
+        if op == "ADD":
+            result = (left + right) & mask
+            carry = result < left
+            overflow = (~(left ^ right) & (left ^ result)) >> (nbits - 1)
+        else:
+            result = (left - right) & mask
+            carry = left < right
+            overflow = ((left ^ right) & (left ^ result)) >> (nbits - 1)
+        auxiliary = ((result ^ left ^ right) >> data[platform]["CondBitOffsets"]["G_CC_SHIFT_A"]) & 1
+
+    bits = (claripy.BVV(0, 1), claripy.BVV(1, 1))
+    return pc_make_rdata(
+        data[platform]["size"],
+        bits[carry],
+        bits[1 ^ ((result & 0xFF).bit_count() & 1)],
+        bits[auxiliary],
+        bits[result == 0],
+        bits[result >> (nbits - 1)],
+        bits[overflow],
+        platform=platform,
+    )
+
+
 def pc_actions_ADD(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("ADD", nbits, arg_l, arg_r, platform)) is not None:
+        return flags
     data_mask, _sign_mask = pc_preamble(nbits)
     res = arg_l + arg_r
 
@@ -384,6 +423,8 @@ def pc_actions_ADD(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
 
 
 def pc_actions_SUB(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("SUB", nbits, arg_l, arg_r, platform)) is not None:
+        return flags
     res = arg_l - arg_r
 
     cf = claripy.If(claripy.ULT(arg_l, arg_r), claripy.BVV(1, 1), claripy.BVV(0, 1))
@@ -397,6 +438,8 @@ def pc_actions_SUB(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
 
 
 def pc_actions_LOGIC(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("LOGIC", nbits, arg_l, arg_r, platform)) is not None:
+        return flags
     cf = claripy.BVV(0, 1)
     pf = calc_paritybit(arg_l)
     af = claripy.BVV(0, 1)
