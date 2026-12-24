@@ -77,6 +77,33 @@ class DynamicDictList[VT]:
         else:
             self.list_content[key] = value
 
+    def fill_range(self, start: int, stop: int, value: VT) -> None:
+        """Fill a span of valid indices and check for a sparse-to-dense transition once."""
+        storage = self.dict_content if self.dict_content is not None else self.list_content
+        for index in range(start, stop):
+            storage[index] = value
+        if self.dict_content is not None and len(self.dict_content) >= LIST2DICT_THRESHOLD:
+            self._initialize_content(self.dict_content)
+            self.dict_content = None
+
+    def get_uniform(self, start: int, stop: int) -> VT | None:
+        """Return the object occupying every index of a nonempty span, or None for holes or mixed spans."""
+        sparse = self.dict_content
+        if sparse is not None:
+            value = sparse.get(start)
+            if value is None:
+                return None
+            for index in range(start + 1, stop):
+                if sparse.get(index) is not value:
+                    return None
+        else:
+            dense = self.list_content
+            value = dense[start]
+            for index in range(start + 1, stop):
+                if dense[index] is not value:
+                    return None
+        return value
+
     def __iter__(self):
         if self.dict_content is not None:
             for i in range(self.max_size):

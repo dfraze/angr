@@ -150,6 +150,19 @@ class SymbolicBitmap:
     # Range scans
     #
 
+    def is_clear(self, start: int, stop: int) -> bool:
+        """Return whether every byte in the range is concrete."""
+        if start >= stop:
+            return True
+        bits = self._bits
+        if bits is None:
+            return not self._uniform
+        # Most register reads fit in a single bitmap byte.
+        if start >> 3 == (stop - 1) >> 3:
+            mask = ((1 << (stop - start)) - 1) << (start & 7)
+            return not bits[start >> 3] & mask
+        return self.next_set(start, stop) == stop
+
     def next_set(self, start: int, stop: int) -> int:
         """
         Return the smallest ``i`` in ``[start, stop)`` whose byte is symbolic, or ``stop`` if there is none.

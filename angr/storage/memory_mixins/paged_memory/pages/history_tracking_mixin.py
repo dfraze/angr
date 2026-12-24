@@ -23,9 +23,12 @@ class HistoryTrackingMixin(RefcountMixin, MemoryMixin):
         self._history_depth = 0
         self._changed_offsets: SegmentList = SegmentList()
 
-    def store(self, addr, data, size=None, **kwargs):
+    def _record_store(self, addr, size):
         if size > 0:
             self._changed_offsets.occupy(addr, size, DUMMY_SORT)
+
+    def store(self, addr, data, size=None, **kwargs):
+        self._record_store(addr, size)
         return super().store(addr, data, **kwargs)
 
     def copy(self, memo):

@@ -23,8 +23,10 @@ from angr.storage.memory_mixins import (
     SizeNormalizationMixin,
     UltraPagesMixin,
 )
+from angr.storage.memory_mixins.memory_mixin import MemoryMixin
 from angr.storage.memory_mixins.paged_memory.pages.multi_values import MultiValues
 from angr.storage.memory_mixins.paged_memory.pages.symbolic_bitmap import SymbolicBitmap
+from angr.utils.dynamic_dictlist import LIST2DICT_THRESHOLD, DynamicDictList
 from tests.common import minimal_project
 
 
@@ -58,6 +60,168 @@ class MVPageMemory(
 
 
 class TestMemory(unittest.TestCase):
+    def test_list_page_ranges_across_density_threshold(self):
+        end = LIST2DICT_THRESHOLD
+        values = DynamicDictList(max_size=end + 8)
+        old, new = [], []  # Equal but distinct objects must never count as one write.
+        values.fill_range(0, end - 1, old)
+        assert values.dict_content is not None
+        assert values.get_uniform(0, end - 1) is old
+        assert values.get_uniform(end - 2, end) is None
+        values.fill_range(5, 7, new)
+        assert values.get_uniform(4, 8) is None
+        values.fill_range(end - 2, end + 2, old)
+        assert values.dict_content is None
+        assert values.get_uniform(end - 3, end + 2) is old
+        assert values.get_uniform(end - 1, end + 3) is None
+        assert values.get_uniform(4, 8) is None
+        assert values.get_uniform(5, 7) is new
+        values.fill_range(5, 7, old)
+        assert values.get_uniform(0, end + 2) is old
+
+    def test_list_page_overwrites_on_dense_pages(self):
+        state = SimState(project=minimal_project("AMD64"), plugins={"memory": ListPageMemory(memory_id="mem")})
+        memory = state.memory
+        pattern = claripy.BVV(0x12345678, 32)
+        for addr in range(0, LIST2DICT_THRESHOLD + 8, 4):
+            memory.store(addr, pattern, endness="Iend_BE")
+        page = memory._pages[0]
+        assert page.content.dict_content is None
+        assert page.stored_offset == set(range(LIST2DICT_THRESHOLD + 8))
+        copy = state.copy()
+        copy.memory.store(1, claripy.BVV(0xAABB, 16), endness="Iend_BE")
+        assert copy.memory.load(0, 4, endness="Iend_BE").concrete_value == 0x12AABB78
+        assert memory.load(0, 4, endness="Iend_BE") is pattern
+
+    def test_page_history_after_complete_writes(self):
+        for memory_cls in (ListPageMemory, UltraPageMemory):
+            with self.subTest(memory=memory_cls):
+                state = SimState(project=minimal_project("AMD64"), plugins={"memory": memory_cls(memory_id="mem")})
+                state.memory.store(0x10, claripy.BVV(0, 64), endness="Iend_BE")
+                fork = state.copy()
+                fork.memory.store(0x11, claripy.BVV(0x1234, 16), endness="Iend_BE")
+                symbolic = claripy.BVS("byte", 8)
+                fork.memory.store(0x15, symbolic)
+                assert fork.memory._pages[0] is not state.memory._pages[0]
+                history = fork.memory._pages[0]._changed_offsets
+                assert [(seg.start, seg.end) for seg in history] == [(0x11, 0x13), (0x15, 0x16)]
+                assert state.memory.load(0x10, 8).concrete_value == 0
+                assert fork.memory.load(0x11, 2, endness="Iend_LE").concrete_value == 0x3412
+                assert fork.memory.load(0x15, 1).hash() == symbolic.hash()
+
+    def test_custom_page_receives_store_arguments(self):
+        class ObserveStore(MemoryMixin):
+            def store(self, addr, data, size=None, **kwargs):
+                self.observed = (addr, kwargs["marker"], kwargs["page_addr"], kwargs["cooperate"])
+                super().store(addr, data, size=size, **kwargs)
+
+        for memory_cls in (ListPageMemory, UltraPageMemory):
+            with self.subTest(memory=memory_cls):
+                # A backer may provide a subclass even with a standard PAGE_TYPE.
+                class ObservedPage(memory_cls.PAGE_TYPE, ObserveStore):
+                    pass
+
+                state = SimState(project=minimal_project("AMD64"), plugins={"memory": memory_cls(memory_id="mem")})
+                memory = state.memory
+                page = memory._pages[1] = ObservedPage(**memory._page_kwargs(1, None))
+                marker = object()
+                PagedMemoryMixin.store(memory, 0x1018, claripy.BVV(42, 32), size=4, marker=marker)
+                assert page.observed == (0x18, marker, 0x1000, True)
+
+    def test_single_page_concrete_widths(self):
+        state = SimState(project=minimal_project("AMD64"), mode="symbolic")
+        data = bytes(range(0xF0, 0x100)) + b"\0\0\0"
+        for addr in (0x107, 0xFF9):
+            state.memory.store(addr, data, endness="Iend_BE")
+            for size in (1, 2, 3, 4, 7, 8, 9, 15, 16, 17, len(data)):
+                for endness, order in (("Iend_BE", "big"), ("Iend_LE", "little")):
+                    value = state.memory.load(addr, size, endness=endness)
+                    assert len(value) == size * 8
+                    assert value.concrete_value == int.from_bytes(data[:size], order)
+
+    def test_symbolic_page_partial_and_mixed_loads(self):
+        state = SimState(project=minimal_project("AMD64"), mode="symbolic")
+        memory = state.memory
+        first, second = claripy.BVS("first", 32), claripy.BVS("second", 32)
+        for addr in (0x10, 0x1F, 0xFFF):
+            memory.store(addr, first, endness="Iend_BE")
+            memory.store(addr + 4, second, endness="Iend_BE")
+            pair = first[15:0].concat(second[31:16])
+            assert memory.load(addr + 2, 4, endness="Iend_BE") is pair
+            assert memory.load(addr + 2, 4, endness="Iend_LE") is second[31:16].reversed.concat(first[15:0].reversed)
+
+            # A concrete write leaves the old symbolic object in the index.
+            memory.store(addr + 2, claripy.BVV(0xABCD, 16), endness="Iend_BE")
+            mixed = claripy.BVV(0xABCD, 16).concat(second[31:16])
+            assert memory.load(addr + 2, 4, endness="Iend_BE") is mixed
+            assert memory.load(addr + 1, 1, endness="Iend_BE") is first[23:16]
+
+    def test_list_page_single_object(self):
+        state = SimState(project=minimal_project("AMD64"), plugins={"memory": ListPageMemory(memory_id="mem")})
+        memory = state.memory
+        value = claripy.BVS("whole", 32)
+        for endness in ("Iend_BE", "Iend_LE"):
+            memory.store(0x100, value, endness=endness)
+            assert memory.load(0x100, 4, endness=endness) is value
+            assert memory.load(0x101, 2, endness=endness) is value[23:8]
+            memory.store(0x101, claripy.BVV(1, 8))
+            assert memory.load(0x101, 1).concrete_value == 1
+            assert memory.load(0x100, 4, endness=endness) is not value
+
+    def test_ultra_page_single_object(self):
+        state = SimState(project=minimal_project("AMD64"), mode="symbolic")
+        memory = state.memory
+        whole = claripy.BVS("whole", 64)
+        middle = claripy.BVS("middle", 16)
+        for endness, opposite in (("Iend_LE", "Iend_BE"), ("Iend_BE", "Iend_LE")):
+            for addr in (0x101, 0xFF8, 0xFFE):
+                memory.store(addr, whole, endness=endness)
+                assert memory.load(addr, 8, endness=endness) is whole
+                assert memory.load(addr, 8, endness=opposite) is whole.reversed
+                assert memory.load(addr + 2, 4, endness=endness) is whole[47:16]
+
+                # The bitmap remains symbolic, but the object is now split in three.
+                memory.store(addr + 3, middle, endness=endness)
+                assert memory.load(addr, 8, endness=endness) is claripy.Concat(whole[63:40], middle, whole[23:0])
+                tail = whole[63:40] if endness == "Iend_LE" else whole[23:0]
+                assert memory.load(addr + 5, 3, endness=endness) is tail
+                memory.store(addr + 4, b"Q")
+                assert memory.load(addr + 4, 1).concrete_value == ord("Q")
+                assert memory.load(addr + 3, 2, endness=endness) is not middle
+
+    def test_ultra_page_single_object_requires_full_coverage(self):
+        state = SimState(project=minimal_project("AMD64"), mode="symbolic")
+        value = claripy.BVS("prefix", 16)
+        state.memory.store(0x4200, value)
+        page = state.memory._pages[4]
+        assert page.load_single(0x200, 2, 0x4000, "Iend_BE") is value
+        assert page.load_single(0x201, 2, 0x4000, "Iend_BE") is None
+        assert page.load_single(0x202, 2, 0x4000, "Iend_BE") is None
+        assert page.load_single(0x1FF, 2, 0x4000, "Iend_BE") is None
+        extended = state.memory.load(0x4200, 4)
+        suffix = state.memory.load(0x4202, 2)
+        assert suffix.symbolic and not suffix.variables & value.variables
+        # Extracting a slice of the concatenation can carry an annotation
+        # from the uninitialized part. Compare the complete value instead.
+        assert extended is value.concat(suffix)
+        assert state.memory.load(0x4200, 2) is value
+
+    def test_single_page_concrete_access(self):
+        s = SimState(project=minimal_project("AMD64"), mode="symbolic")
+        for addr in (0x108, 0x117, 0xFFC, 0xFFE):
+            for endness, expected in (("Iend_BE", 0x11223344), ("Iend_LE", 0x44332211)):
+                s.memory.store(addr, claripy.BVV(0x11223344, 32), endness=endness)
+                assert s.memory.load(addr, 4).concrete_value == expected
+                assert s.memory.load(addr, 4, endness=endness).concrete_value == 0x11223344
+                s.memory.store(addr + 1, claripy.BVS("sym", 8))
+                value = s.memory.load(addr, 4)
+                assert value[23:16].symbolic
+                assert value[15:0].concrete_value == expected & 0xFFFF
+                s.memory.store(addr + 1, claripy.BVV(42, 8).annotate(UninitializedAnnotation()))
+                assert s.memory.load(addr + 1, 1).annotations
+                s.memory.store(addr + 1, claripy.BVV(0xAABBCCDD, 32), size=1, endness=endness)
+                assert s.memory.load(addr + 1, 1).concrete_value == (0xDD if endness == "Iend_LE" else 0xAA)
+
     def test_store_large_symbolic_concat(self):
         # a 4096-arg Concat across page boundary must decompose without recreating args per byte
         s = SimState(project=minimal_project("AMD64"), mode="symbolic")
@@ -987,6 +1151,16 @@ class TestMemory(unittest.TestCase):
 
 
 class TestSymbolicBitmap(unittest.TestCase):
+    def test_is_clear(self):
+        for fill in (0, 1):
+            bm = SymbolicBitmap(24, fill)
+            assert bm.is_clear(0, 24) == (fill == 0)
+            for i in (2, 7, 13, 16, 23):
+                bm.set(i, 1 - fill)
+            for start in range(25):
+                for stop in range(start, 25):
+                    assert bm.is_clear(start, stop) == (not any(bm.get(i) for i in range(start, stop)))
+
     def test_view_is_packed(self):
         bm = SymbolicBitmap(64)
         bm.set_range(1, 3)

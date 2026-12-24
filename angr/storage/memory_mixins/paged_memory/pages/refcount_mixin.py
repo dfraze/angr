@@ -14,7 +14,9 @@ class RefcountMixin(MemoryMixin):
         self._init()
 
     def _init(self):
-        self.refcount = 1
+        # None marks a permanently shared backing. Set it only before publishing a page.
+        # Copies have private storage and start counting references normally.
+        self.refcount: int | None = 1
         self.lock = PicklableLock()
 
     def copy(self, memo):
@@ -28,6 +30,8 @@ class RefcountMixin(MemoryMixin):
         be the same object as before. If you use this you must immediately replace the shared reference you previously
         had with the new unique copy.
         """
+        if self.refcount is None:
+            return self.copy({})
         with self.lock:
             if self.refcount == 1:
                 return self
@@ -41,6 +45,8 @@ class RefcountMixin(MemoryMixin):
         Call this function to indicate that this page has had a reference added to it and must be copied before it can
         be acquired uniquely again. Creating the object implicitly starts it with one shared reference.
         """
+        if self.refcount is None:
+            return
         with self.lock:
             self.refcount += 1
 
@@ -48,5 +54,7 @@ class RefcountMixin(MemoryMixin):
         """
         Call this function to indicate that this page has had a shared reference to it released
         """
+        if self.refcount is None:
+            return
         with self.lock:
             self.refcount -= 1

@@ -71,13 +71,27 @@ class MemoryObjectMixin(CooperationBase[SimMemoryObject]):
         labels: list | None = None,
         **kwargs,
     ):
+        mask = (1 << memory.state.arch.bits) - 1
+        if labels is None and len(objects) == 1:
+            runs = objects[0]
+            if len(runs) == 1:
+                addr, obj = runs[0]
+                return obj.bytes_at(addr, size & mask, endness=endness)
+            if len(runs) == 2:
+                # A short load spanning two writes needs just one concatenation.
+                (addr, first), (split, second) = runs
+                if first is second:
+                    return first.bytes_at(addr, size & mask, endness=endness)
+                left = first.bytes_at(addr, (split - addr) & mask, endness=endness)
+                right = second.bytes_at(split, (addr + size - split) & mask, endness=endness)
+                return right.concat(left) if endness == "Iend_LE" else left.concat(right)
+
         c_objects = []
         for objlist in objects:
             for element in objlist:
                 if not c_objects or element[1] is not c_objects[-1][1]:
                     c_objects.append(element)
 
-        mask = (1 << memory.state.arch.bits) - 1
         if labels is None:
             # fast path - ignore labels
             elements = [

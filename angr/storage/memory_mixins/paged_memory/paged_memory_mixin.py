@@ -54,8 +54,10 @@ class PagedMemoryMixin[PageType: PageBase](
         o._permissions_map = self._permissions_map
         o._pages = dict(self._pages)
 
+        # A loader-backed UltraPage never becomes writable in place.
+        # Keep the ownership hooks of subclasses and other page types.
         for page in o._pages.values():
-            if page is not None:
+            if page is not None and (type(page) is not UltraPage or page.refcount is not None):
                 page.acquire_shared()
 
         return o
@@ -64,7 +66,7 @@ class PagedMemoryMixin[PageType: PageBase](
         # a thought: we could support mapping pages in multiple places in memory if here we just kept a set of released
         # page ids and never released any page more than once
         for page in self._pages.values():
-            if page is not None:
+            if page is not None and (type(page) is not UltraPage or page.refcount is not None):
                 page.release_shared()
 
     def _get_page(self, pageno: int, writing: bool, **kwargs) -> PageType:
@@ -135,12 +137,34 @@ class PagedMemoryMixin[PageType: PageBase](
             raise ValueError("Negative addresses are not supported in paged memory")
 
         pageno, pageoff = self._divide_addr(addr)
-        vals = []
 
         # fasttrack basic case
         if pageoff + size <= self.page_size:
             page = self._get_page(pageno, False, **kwargs)
-            vals.append(
+            if (
+                type(page) is UltraPage
+                and size > 0
+                and page.symbolic_bitmap.is_clear(pageoff, pageoff + size)
+                and self.state.arch.byte_width == 8
+            ):
+                # This is one unannotated concrete run. UltraPage.load would wrap it in
+                # a SimMemoryObject only for _compose_objects to extract the same BV.
+                data = page._concrete()[pageoff : pageoff + size]
+                if size <= 16:
+                    # Decode small runs in the requested order without making a
+                    # reversed buffer or sending a sequence through the BV coercions.
+                    value = int.from_bytes(data, "little" if endness == "Iend_LE" else "big")
+                    out = claripy.BVV(value, size * 8)
+                else:
+                    out = claripy.BVV(data[::-1] if endness == "Iend_LE" else data, size * 8)
+                l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
+                return out
+            if type(page) in (ListPage, UltraPage) and 0 < size <= 16 and kwargs.get("labels") is None:
+                out = page.load_single(pageoff, size, pageno * self.page_size, endness)
+                if out is not None:
+                    l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
+                    return out
+            vals = [
                 page.load(
                     pageoff,
                     size=size,
@@ -150,9 +174,10 @@ class PagedMemoryMixin[PageType: PageBase](
                     cooperate=True,
                     **kwargs,
                 )
-            )
+            ]
 
         else:
+            vals = []
             max_pageno = (1 << self.state.arch.bits) // self.page_size
             bytes_done = 0
             while bytes_done < size:
@@ -194,6 +219,39 @@ class PagedMemoryMixin[PageType: PageBase](
         # l.debug("%s.store(%#x, %s, %s)", self.id, addr, data, endness)
 
         pageno, pageoff = self._divide_addr(addr)
+        if (
+            self.PAGE_TYPE in (UltraPage, ListPage)
+            and 0 < size <= self.page_size - pageoff
+            and type(data) is claripy.ast.BV
+            and len(data) == size * 8
+            and len(data) <= self.page_size
+            and kwargs.get("label") is None
+            and self.state.arch.byte_width == 8
+        ):
+            # Below the Concat splitting threshold, a complete value needs no generator.
+            # UltraPage accepts a plain integer for an unannotated concrete value.
+            if self.PAGE_TYPE is UltraPage and data.op == "BVV" and not data.annotations:
+                item = data.args[0]
+            else:
+                item = SimMemoryObject(data, addr, endness, length=size)
+            # Go through the normal write path for permissions, page ownership and history.
+            page = self._get_page(pageno, True, **kwargs)
+            if type(page) in (UltraPage, ListPage):
+                # These two pages consume no extra keywords for already-cooperating stores.
+                page.store(pageoff, item, size, endness, self, page_addr=pageno * self.page_size, cooperate=True)
+                return
+            page.store(
+                pageoff,
+                item,
+                size=size,
+                endness=endness,
+                page_addr=pageno * self.page_size,
+                memory=self,
+                cooperate=True,
+                **kwargs,
+            )
+            return
+
         sub_gen = self.PAGE_TYPE._decompose_objects(addr, data, endness, memory=self, max_size=self.page_size, **kwargs)
         next(sub_gen)
 

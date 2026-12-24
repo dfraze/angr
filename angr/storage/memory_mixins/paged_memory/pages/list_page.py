@@ -86,6 +86,23 @@ class ListPage(MemoryObjectMixin, PageBase):
         o._mo_cmp = self._mo_cmp
         return o
 
+    def load_single(self, addr, size, page_addr, endness):
+        """Read a short, initialized run backed by a single object, or defer to load()."""
+        # Even one intervening byte can belong to a newer write.
+        obj = self.content[addr] if size == 1 else self.content.get_uniform(addr, addr + size)
+        if obj is None:
+            return None
+        base = addr + page_addr
+        if (
+            type(obj) is SimMemoryObject
+            and obj.base == base
+            and endness == obj.endness
+            and type(obj.object) is claripy.ast.BV
+            and size * obj._byte_width == len(obj.object)
+        ):
+            return obj.object
+        return obj.bytes_at(base, size, endness=endness)
+
     def load(self, addr, size=None, endness=None, page_addr=None, memory=None, cooperate=False, **kwargs):
         result = []
         last_seen = ...  # ;)
@@ -140,7 +157,11 @@ class ListPage(MemoryObjectMixin, PageBase):
         result[-1] = (global_start_addr, new_item)
 
     def store(self, addr, data, size=None, endness=None, memory=None, cooperate=False, **kwargs):
-        super().store(addr, data, size=size, endness=endness, memory=memory, cooperate=cooperate, **kwargs)
+        # History is the only lower layer handling stores on the concrete page class.
+        if type(self) is ListPage:
+            self._record_store(addr, size)
+        else:
+            super().store(addr, data, size=size, endness=endness, memory=memory, cooperate=cooperate, **kwargs)
 
         if not cooperate:
             data = self._force_store_cooperation(addr, data, size, endness, memory=memory, **kwargs)
@@ -150,9 +171,12 @@ class ListPage(MemoryObjectMixin, PageBase):
             self.content = DynamicDictList(max_size=len(self.content))
         else:
             max_addr = min(addr + size, len(self.content))
-            for subaddr in range(addr, max_addr):
-                self.content[subaddr] = data
-                self.stored_offset.add(subaddr)
+            if max_addr == addr + 1:
+                self.content[addr] = data
+                self.stored_offset.add(addr)
+            else:
+                self.content.fill_range(addr, max_addr, data)
+                self.stored_offset.update(range(addr, max_addr))
 
     def erase(self, addr, size=None, **kwargs) -> None:
         for off in range(size):
