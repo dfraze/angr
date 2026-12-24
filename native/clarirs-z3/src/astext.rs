@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 
 use clarirs_core::{algorithms::walk, prelude::*};
-use regex::Regex;
 
 use crate::{Z3_AST_CACHE, Z3_CONTEXT, check_z3_error, rc::RcAst, require};
 use z3_sys::*;
@@ -90,15 +89,6 @@ fn parse_fprm_from_z3(z3_ctx: Z3_context, ast: Z3_ast) -> Result<FPRM, ClarirsEr
 
 fn mk_bv2int(bv: &RcAst) -> Result<RcAst, ClarirsError> {
     Z3_CONTEXT.with(|&z3_ctx| unsafe { RcAst::try_from(Z3_mk_bv2int(z3_ctx, **bv, false)) })
-}
-
-fn decode_custom_unicode(input: &str) -> String {
-    let re = Regex::new(r"\\u\{([0-9a-fA-F]+)\}").unwrap();
-    re.replace_all(input, |caps: &regex::Captures| {
-        let num = u32::from_str_radix(&caps[1], 16).unwrap();
-        std::char::from_u32(num).unwrap().to_string()
-    })
-    .into_owned()
 }
 
 pub(crate) trait AstExtZ3<'c>: HasContext<'c> + Sized {
@@ -493,16 +483,17 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
                                 RcAst::try_from(Z3_mk_const(z3_ctx, sym, sort))?
                             }
                             AstOp::StringV(s) => {
-                                let mut encoded = String::new();
-                                for ch in s.chars() {
-                                    if ch.is_ascii() {
-                                        encoded.push(ch);
-                                    } else {
-                                        encoded.push_str(&format!("\\u{{{:04X}}}", ch as u32));
-                                    }
+                                // Length-delimited input preserves embedded zeros and literal
+                                // escape sequences. ASCII needs no allocation or transcoding.
+                                let length = |n| u32::try_from(n).map_err(|_| {
+                                    ClarirsError::ConversionError("String too long for Z3".to_string())
+                                });
+                                if s.is_ascii() {
+                                    RcAst::try_from(Z3_mk_lstring(z3_ctx, length(s.len())?, s.as_ptr().cast()))?
+                                } else {
+                                    let chars: Vec<u32> = s.chars().map(u32::from).collect();
+                                    RcAst::try_from(Z3_mk_u32string(z3_ctx, length(chars.len())?, chars.as_ptr()))?
                                 }
-                                let cstr = std::ffi::CString::new(encoded).unwrap();
-                                RcAst::try_from(Z3_mk_string(z3_ctx, cstr.as_ptr()))?
                             }
                             AstOp::StrConcat(..) => {
                                 let z3_args = (0..children.len())
@@ -641,10 +632,14 @@ impl<'c> FromZ3Memo<'c> for AstRef<'c> {
                     match decl_kind {
                         // String constants present as ordinary apps; catch them first.
                         _ if Z3_is_string(z3_ctx, *ast) => {
-                            let raw = CStr::from_ptr(Z3_get_string(z3_ctx, *ast))
-                                .to_str()
-                                .unwrap();
-                            ctx.stringv(decode_custom_unicode(raw))
+                            let count = Z3_get_string_length(z3_ctx, *ast);
+                            check_z3_error()?;
+                            let mut chars = vec![0; count as usize];
+                            Z3_get_string_contents(z3_ctx, *ast, count, chars.as_mut_ptr());
+                            check_z3_error()?;
+                            let value = chars.into_iter().map(char::from_u32).collect::<Option<String>>()
+                                .ok_or_else(|| ClarirsError::ConversionError("Invalid Z3 string character".to_string()))?;
+                            ctx.stringv(value)
                         }
 
                         // Booleans

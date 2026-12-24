@@ -79,6 +79,16 @@ class TestBatchEval(unittest.TestCase):
         s.add(st == claripy.StringV("hi"))
         self.assertEqual(s.batch_eval([st], 1), [("hi",)])
 
+    def test_string_contents(self):
+        for text in ("a\0b", r"\u{41}", "λ中🌍\0"):
+            with self.subTest(text=text):
+                solver = claripy.Solver()
+                string = claripy.StringS("contents", explicit_name=True)
+                literal = claripy.StringV(text)
+                solver.add(string == literal)
+                self.assertEqual(solver.batch_eval([literal, string], 1), [(text, text)])
+                self.assertEqual(solver.eval(string, 2), [text])
+
     def test_batch_eval_empty(self):
         s = claripy.Solver()
         self.assertEqual(s.batch_eval([], 5), [()])

@@ -438,6 +438,15 @@ mod roundtrip {
     }
 
     #[test]
+    fn value_is_not_an_escaped_c_string() {
+        let ctx = Context::new();
+        for text in ["\0", "one\0two", r"\u{0}", r"\u{1F30D}", "λ中🌍\0", "α\\u{41}"] {
+            let ast = ctx.stringv(text).unwrap();
+            assert_eq!(ast, round_trip(&ctx, &ast).unwrap());
+        }
+    }
+
+    #[test]
     fn value_special_chars() {
         let ctx = Context::new();
         let ast = ctx.stringv("hello\tworld\n").unwrap();
