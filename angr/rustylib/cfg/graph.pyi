@@ -97,6 +97,12 @@ class CfgGraph:
         returns None for one of the addresses.
         """
 
+    def first_containing_node(self, addr: int, limit: int) -> int | None:
+        """ID of the earliest containing block within limit bytes, considering the first node per address."""
+
+    def nodes_containing(self, addr: int) -> list[int]:
+        """IDs in graph order for all exact starts and covering blocks."""
+
     def addrs(self) -> list[int]: ...
     def floor_addr(self, addr: int) -> int | None: ...
     def ceil_addr(self, addr: int) -> int | None: ...

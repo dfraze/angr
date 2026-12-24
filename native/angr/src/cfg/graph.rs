@@ -528,6 +528,8 @@ struct SegNodesPrefix {
 struct Reach {
     /// The largest `addr_lo + size` of a live node with a known size.
     end: u32,
+    /// Largest known block size, used to bound searches for overlapping starts.
+    max_size: u32,
     /// Whether a live node has an unknown size.
     unsized_node: bool,
 }
@@ -535,7 +537,10 @@ struct Reach {
 impl Reach {
     fn add(&mut self, addr_lo: u32, size: i32) {
         match u32::try_from(size) {
-            Ok(size) => self.end = self.end.max(addr_lo.saturating_add(size)),
+            Ok(size) => {
+                self.end = self.end.max(addr_lo.saturating_add(size));
+                self.max_size = self.max_size.max(size);
+            }
             Err(_) => self.unsized_node = true,
         }
     }
@@ -588,6 +593,27 @@ impl Segment {
                 .values()
                 .map(|v| v.capacity() + 48)
                 .sum::<usize>()
+    }
+
+    /// Visit the first live node at each start in [lo, hi]. Probe short ranges directly
+    /// and scan the populated addresses for wide or sparse ranges.
+    fn visit_starts(&self, lo: u32, hi: u32, mut visit: impl FnMut(u32, u32)) {
+        if lo > hi {
+            return;
+        }
+        if ((hi - lo) as usize) < self.by_addr.len() {
+            for addr in lo..=hi {
+                if let Some(&local) = self.by_addr.get(&addr) {
+                    visit(addr, local);
+                }
+            }
+        } else {
+            for (&addr, &local) in &self.by_addr {
+                if (lo..=hi).contains(&addr) {
+                    visit(addr, local);
+                }
+            }
+        }
     }
 
     fn reach(&self) -> Reach {
@@ -2039,31 +2065,99 @@ impl Store {
     /// Ids of the live nodes that intersect `[addr, end)`. Only the segments that can hold such a node are loaded.
     /// None if one of these segments has a node of unknown size.
     pub fn nodes_intersecting(&mut self, addr: u64, end: u64) -> SResult<Option<Vec<u64>>> {
-        let mut out = Vec::new();
+        self.query_nodes(addr, Some(end))
+    }
+
+    /// A point lookup includes every exact start, even for blocks of zero or unknown size.
+    fn nodes_containing(&mut self, addr: u64) -> SResult<Vec<u64>> {
+        Ok(self
+            .query_nodes(addr, None)?
+            .expect("point queries always have a result"))
+    }
+
+    /// For a region, keep the half-open comparisons and the fallback for unknown sizes.
+    /// Return matches in graph order regardless of segment paging.
+    fn query_nodes(&mut self, addr: u64, end: Option<u64>) -> SResult<Option<Vec<u64>>> {
+        let mut hits = Vec::new();
+        let window_mask = (1u64 << self.shift) - 1;
         for slot in 0..self.slots.len() as u32 {
             let base = self.base(slot);
-            if base >= end {
+            if end.map_or(base > addr, |end| base >= end) {
                 continue;
             }
             let reach = self.reach_of(slot)?;
-            if reach.unsized_node {
+            if end.is_some() && reach.unsized_node {
                 return Ok(None);
             }
-            if base.saturating_add(reach.end as u64) <= addr {
+            let exact = end.is_none() && addr - base <= window_mask;
+            if !exact && base as u128 + reach.end as u128 <= addr as u128 {
+                continue;
+            }
+            let lo = addr
+                .saturating_sub(reach.max_size.saturating_sub(1) as u64)
+                .saturating_sub(base);
+            let hi = (end.map_or(addr, |end| end - 1) - base).min(window_mask);
+            if lo > hi {
                 continue;
             }
             self.ensure(&[slot])?;
             let seg = self.seg(slot);
-            for n in seg.g.node_indices() {
-                if let Some(NodeRec::Live { addr_lo, size, .. }) = seg.g.node(n) {
-                    let start = base | *addr_lo as u64;
-                    if start < end && addr < start.saturating_add(*size as u64) {
-                        out.push(node_id(slot, n));
+            seg.visit_starts(lo as u32, hi as u32, |addr_lo, mut local| {
+                let start = base | addr_lo as u64;
+                while local != NIL {
+                    let (_, size, seq, _) = seg.live_fields(local);
+                    if (end.is_none() && start == addr)
+                        || start as i128 + size as i128 > addr as i128
+                    {
+                        hits.push(seq);
                     }
+                    local = seg.next_at_addr(local);
                 }
+            });
+        }
+        hits.sort_unstable();
+        Ok(Some(
+            hits.into_iter()
+                .map(|seq| self.order[seq as usize])
+                .collect(),
+        ))
+    }
+
+    /// The caller already checked exact starts. Only the first node at each address is eligible.
+    fn first_containing_node(&mut self, addr: u64, limit: u64) -> SResult<Option<u64>> {
+        let lo = addr.saturating_sub(limit);
+        let window_mask = (1u64 << self.shift) - 1;
+        for window in (lo >> self.shift)..=(addr >> self.shift) {
+            let Some(&slot) = self.windows.get(&window) else {
+                continue;
+            };
+            let base = self.base(slot);
+            if window != addr >> self.shift
+                && base.saturating_add(self.reach_of(slot)?.end as u64) <= addr
+            {
+                continue;
+            }
+            self.ensure(&[slot])?;
+            let seg = self.seg(slot);
+            let mut best = None;
+            seg.visit_starts(
+                lo.saturating_sub(base) as u32,
+                (addr - base).min(window_mask) as u32,
+                |offset, local| {
+                    let start = base | offset as u64;
+                    let (_, size, _, _) = seg.live_fields(local);
+                    if (start == addr || addr - start < size.max(0) as u64)
+                        && best.is_none_or(|(prev, _)| start < prev)
+                    {
+                        best = Some((start, local));
+                    }
+                },
+            );
+            if let Some((_, local)) = best {
+                return Ok(Some(node_id(slot, local)));
             }
         }
-        Ok(Some(out))
+        Ok(None)
     }
 
     /// Function addresses of the nodes whose last instruction is at one of `ins_addrs`. We only check the nodes at
@@ -2159,17 +2253,8 @@ impl Store {
             let seg = self.seg(slot);
             let lo = (min_start.max(base) & window_mask) as u32;
             let hi = (max_start.min(base | window_mask) & window_mask) as u32;
-            let mut heads: Vec<(u32, u32)> = if ((hi - lo) as usize) < seg.by_addr.len() {
-                (lo..=hi)
-                    .filter_map(|a| seg.by_addr.get(&a).map(|&l| (a, l)))
-                    .collect()
-            } else {
-                seg.by_addr
-                    .iter()
-                    .filter(|&(&a, _)| lo <= a && a <= hi)
-                    .map(|(&a, &l)| (a, l))
-                    .collect()
-            };
+            let mut heads = Vec::new();
+            seg.visit_starts(lo, hi, |a, local| heads.push((a, local)));
             heads.sort_unstable();
             for (addr_lo, local) in heads {
                 let start = base | addr_lo as u64;
@@ -3245,6 +3330,14 @@ impl CfgGraph {
         Ok(g.store.nodes_intersecting(addr, end)?)
     }
 
+    pub fn first_containing_node(&self, addr: u64, limit: u64) -> PyResult<Option<u64>> {
+        Ok(self.lock()?.store.first_containing_node(addr, limit)?)
+    }
+
+    pub fn nodes_containing(&self, addr: u64) -> PyResult<Vec<u64>> {
+        Ok(self.lock()?.store.nodes_containing(addr)?)
+    }
+
     /// See `Store::funcs_with_last_ins_at`.
     pub fn funcs_with_last_ins_at(
         &self,
@@ -3788,6 +3881,51 @@ mod tests {
     }
 
     #[test]
+    fn range_queries_across_windows() -> SResult<()> {
+        let mut g = Store::new(4);
+        let (empty, _) = g.add_node(0x12, 0)?;
+        let (short, _) = g.add_node(0xe, 2)?;
+        let (long, _) = g.add_node(0xe, 9)?;
+        let (middle, _) = g.add_node(0x10, 5)?;
+        let (top, _) = g.add_node(u64::MAX - 1, 8)?;
+        let mut g = Store::from_bytes(&g.to_bytes()?)?;
+        // The first node at 0xe ends at 0x10 and hides the longer one for this lookup.
+        assert_eq!(g.first_containing_node(0x11, 8)?, Some(middle));
+        assert_eq!(g.nodes_containing(0x12)?, [empty, long, middle]);
+        assert_eq!(g.nodes_intersecting(0x12, 0x13)?.unwrap(), [long, middle]);
+        assert_eq!(g.nodes_intersecting(0x10, 0x10)?.unwrap(), [long]);
+        assert_eq!(g.nodes_containing(u64::MAX)?, [top]);
+        assert_eq!(g.nodes_intersecting(0, u64::MAX)?.unwrap().len(), 5);
+
+        g.remove_node(short)?;
+        assert_eq!(g.first_containing_node(0x11, 8)?, Some(long));
+        assert_eq!(g.first_containing_node(0x11, 2)?, Some(middle));
+        let (wide, _) = g.add_node(0, 0x40)?;
+        assert_eq!(g.nodes_intersecting(0x20, 0x21)?.unwrap(), [wide]);
+        let mut copy = g.copy()?;
+        g.remove_node(wide)?;
+        assert!(g.nodes_intersecting(0x20, 0x21)?.unwrap().is_empty());
+        assert_eq!(copy.nodes_intersecting(0x20, 0x21)?.unwrap(), [wide]);
+        Ok(())
+    }
+
+    #[test]
+    fn small_ranges_page_only_relevant_windows() -> SResult<()> {
+        let mut g = Store::new(8);
+        let mut ids = Vec::new();
+        for i in 0..128 {
+            ids.push(g.add_node((i << 8) + 0x40, 8)?.0);
+        }
+        g.attach_backend(Box::new(MemoryBackend::default()), 1)?;
+        g.evict_all()?;
+        let loads = g.stats().loads;
+        assert_eq!(g.nodes_containing(0x2342)?, [ids[0x23]]);
+        assert_eq!(g.nodes_intersecting(0x2345, 0x2349)?.unwrap(), [ids[0x23]]);
+        assert_eq!(g.stats().loads - loads, 1);
+        Ok(())
+    }
+
+    #[test]
     fn nodes_edges_and_addr_index() {
         let mut g = Store::new(DEFAULT_WINDOW_SHIFT);
         let (a, _) = g.add_node(0x1000, 8).unwrap();
@@ -4155,6 +4293,7 @@ mod tests {
             cold.reach_of(slot).unwrap(),
             Reach {
                 end: 0x30,
+                max_size: 0x20,
                 unsized_node: false
             }
         );
