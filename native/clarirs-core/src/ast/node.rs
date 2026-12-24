@@ -86,6 +86,26 @@ impl<'c> AstNode<'c> {
         let depth = 1 + max_depth;
         let simplifiable = (symbolic || !blocking_here) && children_simplifiable;
 
+        // These unannotated leaves are fixed points of the simplifier.
+        // Seed the normal cache so their first parent can reuse them too.
+        // A zero-width symbol still needs the known-bits pass.
+        let simplified = if annotations.is_empty()
+            && matches!(
+                op,
+                AstOp::BVV(_)
+                    | AstOp::BVS(_, 1..)
+                    | AstOp::BoolV(_)
+                    | AstOp::BoolS(_)
+                    | AstOp::FPV(_)
+                    | AstOp::FPS(..)
+                    | AstOp::StringV(_)
+                    | AstOp::StringS(_)
+            ) {
+            hash
+        } else {
+            0
+        };
+
         Self {
             op,
             ctx,
@@ -97,7 +117,7 @@ impl<'c> AstNode<'c> {
             symbolic,
             simplifiable,
             has_blocking_annotations,
-            simplified: AtomicU64::new(0),
+            simplified: AtomicU64::new(simplified),
             simplified_dbz: AtomicBool::new(false),
             known: KnownSlot::default(),
         }
@@ -306,6 +326,43 @@ mod tests {
     use std::sync::Arc;
 
     use crate::prelude::*;
+
+    #[test]
+    fn plain_scalar_leaves_are_already_simplified() -> Result<(), ClarirsError> {
+        use std::sync::atomic::Ordering;
+
+        let ctx = Context::new();
+        let word = ctx.bvv(BitVec::from((0x41, 8)))?;
+        for leaf in [
+            word.clone(),
+            ctx.bvs("x", 8)?,
+            ctx.true_()?,
+            ctx.bools("b")?,
+            ctx.fpv_from_f64(1.5)?,
+            ctx.fps("f", FSort::f32())?,
+            ctx.stringv("text")?,
+            ctx.strings("s")?,
+        ] {
+            assert_eq!(leaf.simplified.load(Ordering::Acquire), leaf.hash());
+            for respect in [false, true] {
+                for dbz in [false, true] {
+                    assert!(Arc::ptr_eq(&leaf, &leaf.simplify_ext(respect, dbz)?));
+                }
+            }
+        }
+
+        let annotated = ctx.annotate(
+            &word,
+            [Annotation::new(AnnotationType::Uninitialized, false, false)],
+        )?;
+        assert_eq!(annotated.simplified.load(Ordering::Acquire), 0);
+        let div = ctx.udiv(&word, ctx.bvv(BitVec::zeros(8))?)?;
+        assert!(matches!(
+            div.simplify_ext(true, true),
+            Err(ClarirsError::DivisionByZero)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_borrowed_children_and_cached_metadata() -> Result<(), ClarirsError> {
