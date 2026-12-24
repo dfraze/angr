@@ -153,6 +153,17 @@ pub trait Solver<'c>: Clone + HasContext<'c> {
     fn eval_unique(&mut self, expr: &AstRef<'c>) -> Result<Vec<AstRef<'c>>, ClarirsError> {
         self.eval_n(expr, 2)
     }
+
+    /// Enumerate up to `limit` values. Below the limit the caller needs the
+    /// complete set. At the limit any distinct satisfying witnesses suffice.
+    /// Ordinary `eval_n` retains the backend's choice of values.
+    fn eval_for_cardinality(
+        &mut self,
+        expr: &AstRef<'c>,
+        limit: u32,
+    ) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        self.eval_n(expr, limit)
+    }
 }
 
 /// Width of `expr` in a packed row, or `None` if it has no fixed-width bit

@@ -17,6 +17,37 @@ def _deep_sp_expr(sp, depth):
 
 
 class TestImpliedValues(unittest.TestCase):
+    def test_bounded_value_sets(self):
+        x = claripy.BVS("count_x", 8)
+        y = claripy.BVS("count_y", 8)
+        for cls in (claripy.Solver, lambda: claripy.SolverReplacement(auto_replace=False)):
+            solver = cls()
+            solver.add(y == 4)
+            assert solver.satisfiable()
+            assert solver.eval_for_cardinality(x, 0) == []
+            for limit in (2, 3, 4, 8, 9):
+                values = solver.eval_for_cardinality((x & 7) + y, limit)
+                assert len(values) == len(set(values)) == min(8, limit)
+                assert set(values) <= set(range(4, 12))
+            assert set(solver.eval_for_cardinality(x & 1, 3)) == {0, 1}
+            assert set(solver.eval_for_cardinality(x == 4, 3)) == {False, True}
+            assert solver.eval_for_cardinality(x, 3, extra_constraints=[x == 7]) == [7]
+            assert solver.eval_for_cardinality(x, 3, extra_constraints=[y == 5]) == []
+            # An extra constraint belongs to the query and must not be retained.
+            solver.add(claripy.ULE(x, 1))
+            assert set(solver.eval_for_cardinality(x, 3)) == {0, 1}
+
+    def test_bounded_values_after_replacement(self):
+        x, y = claripy.BVS("replace_x", 8), claripy.BVS("replace_y", 8)
+        solver = claripy.SolverReplacement(auto_replace=False)
+        solver.add_replacement(x, y & 1)
+        assert set(solver.eval_for_cardinality(x, 3)) == {0, 1}
+        child = solver.branch()
+        child.clear_replacements()
+        child.add_replacement(x, claripy.BVV(1, 8))
+        assert child.eval_for_cardinality(x, 3) == [1]
+        assert set(solver.eval_for_cardinality(x, 3)) == {0, 1}
+
     def test_extract_equality_pins_deep_expression(self):
         sp = claripy.BVS("sp", 64)
         e = _deep_sp_expr(sp, 400)

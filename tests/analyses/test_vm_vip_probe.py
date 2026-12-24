@@ -21,6 +21,24 @@ def _engine(arch="X86"):
 
 
 class TestVipProbe(unittest.TestCase):
+    def test_cardinality_probe_preserves_small_sets_and_solver_hooks(self):
+        engine = _engine()
+        solver = engine.state.partial_symbolic_constraint_solver
+        x = claripy.BVS("candidate", 32)
+        sig = solver.query_signature()
+        assert sig is not None
+        triple = engine._vip_eval_upto(x & 7, 3, sig)
+        assert len(triple) == len(set(triple)) == 3
+        assert set(triple) <= set(range(8))
+        assert set(engine._vip_eval_upto(x & 1, 3, sig)) == {0, 1}
+        assert engine._vip_eval_upto(x ^ x, 3, sig) == [0]
+        solver.add(x == 6)
+        assert engine._vip_eval_upto(x & 7, 3, solver.query_signature()) == [6]
+        with patch.object(solver, "eval_upto", return_value=[2]) as evaluate:
+            probe = x + 1
+            assert engine._vip_eval_upto(probe, 3, solver.query_signature()) == [2]
+            evaluate.assert_called_once_with(probe, 3)
+
     def test_concrete_register_matches_normal_path(self):
         for arch, reg, value in (("X86", "eax", 0xF1234567), ("AMD64", "r9", 0xFEDCBA9876543210)):
             with self.subTest(arch=arch):

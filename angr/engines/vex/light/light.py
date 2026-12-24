@@ -3700,7 +3700,18 @@ class VEXMixin(SimEngine):
         if result is None:
             if len(cache) >= 200000:
                 cache.clear()
-            result = solver.eval_upto(reg_val, n)
+            # find_vip only inspects the solutions of one- and two-valued
+            # registers. Any three different witnesses rule the register out.
+            from angr.state_plugins.solver import SimSolver
+
+            if (
+                n == 3
+                and getattr(solver.eval_upto, "__func__", None) is SimSolver.eval_upto
+                and getattr(solver._eval, "__func__", None) is SimSolver._eval
+            ):
+                result = solver.eval_upto(reg_val, n, _cardinality_only=True)
+            else:
+                result = solver.eval_upto(reg_val, n)
             cache[key] = result
         return result
 

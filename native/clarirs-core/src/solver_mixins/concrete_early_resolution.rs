@@ -101,6 +101,17 @@ impl<'c, S: Solver<'c>> Solver<'c> for ConcreteEarlyResolutionMixin<'c, S> {
         self.inner.eval_unique(expr)
     }
 
+    fn eval_for_cardinality(
+        &mut self,
+        expr: &AstRef<'c>,
+        limit: u32,
+    ) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        if expr.concrete() {
+            return self.eval_n(expr, limit);
+        }
+        self.inner.eval_for_cardinality(expr, limit)
+    }
+
     fn batch_eval(&mut self, exprs: &[AstRef<'c>]) -> Result<Vec<AstRef<'c>>, ClarirsError> {
         // we forward the batch so that the backend draws every value from a single model
         self.inner.batch_eval(exprs)

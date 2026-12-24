@@ -285,6 +285,14 @@ impl Solver<'static> for DynSolver {
         dispatch!(self, eval_unique, expr)
     }
 
+    fn eval_for_cardinality(
+        &mut self,
+        expr: &AstRef<'static>,
+        limit: u32,
+    ) -> Result<Vec<AstRef<'static>>, ClarirsError> {
+        dispatch!(self, eval_for_cardinality, expr, limit)
+    }
+
     fn batch_eval(
         &mut self,
         exprs: &[AstRef<'static>],

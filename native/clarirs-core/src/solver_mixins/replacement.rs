@@ -358,6 +358,15 @@ impl<'c, S: Solver<'c>> Solver<'c> for ReplacementSolver<'c, S> {
         self.inner.eval_unique(&replaced)
     }
 
+    fn eval_for_cardinality(
+        &mut self,
+        expr: &AstRef<'c>,
+        limit: u32,
+    ) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        let replaced = self.apply_replacements(expr)?;
+        self.inner.eval_for_cardinality(&replaced, limit)
+    }
+
     fn batch_eval(&mut self, exprs: &[AstRef<'c>]) -> Result<Vec<AstRef<'c>>, ClarirsError> {
         let replaced = exprs
             .iter()

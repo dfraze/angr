@@ -546,7 +546,7 @@ class SimSolver(SimStatePlugin, SupportsMerge):
     @timed_function
     @ast_stripping_decorator
     @error_converter
-    def _eval(self, e, n, extra_constraints=(), exact=None):
+    def _eval(self, e, n, extra_constraints=(), exact=None, *, _cardinality_only=False):
         """
         Evaluate an expression, using the solver if necessary. Returns primitives.
 
@@ -557,6 +557,10 @@ class SimSolver(SimStatePlugin, SupportsMerge):
         :return: a tuple of the solutions, in the form of Python primitives
         :rtype: tuple
         """
+        if _cardinality_only:
+            bounded = getattr(self._solver, "eval_for_cardinality", None)
+            if bounded is not None:
+                return bounded(e, n, extra_constraints=extra_constraints, exact=exact)
         return self._solver.eval(e, n, extra_constraints=extra_constraints, exact=exact)
 
     @concrete_path_tuple

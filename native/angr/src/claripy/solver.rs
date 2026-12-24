@@ -168,17 +168,17 @@ impl PySolver {
         py: Python<'py>,
         expr: Bound<'py, Base>,
         n: u32,
-        unique: bool,
+        cardinality_only: bool,
         extra_constraints: Option<Vec<Bool>>,
         exact: Option<Bound<'py, PyAny>>,
     ) -> Result<Vec<Bound<'py, Base>>, ClaripyError> {
         let exact = Self::extract_exact(exact);
         let ast = expr.get().ast();
         self.with_extra_constraints(extra_constraints, exact, |solver| {
-            let solutions = if unique {
-                solver.eval_unique(&ast)?
-            } else {
-                solver.eval_n(&ast, n)?
+            let solutions = match (cardinality_only, n) {
+                (true, 2) => solver.eval_unique(&ast)?,
+                (true, _) => solver.eval_for_cardinality(&ast, n)?,
+                (false, _) => solver.eval_n(&ast, n)?,
             };
             solutions
                 .into_iter()
@@ -192,11 +192,11 @@ impl PySolver {
         py: Python<'py>,
         expr: Bound<'py, Base>,
         n: u32,
-        unique: bool,
+        cardinality_only: bool,
         extra_constraints: Option<Vec<Bool>>,
         exact: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        match self.eval_ast_impl(py, expr, n, unique, extra_constraints, exact) {
+        match self.eval_ast_impl(py, expr, n, cardinality_only, extra_constraints, exact) {
             Ok(results) => results
                 .into_iter()
                 .filter_map(|r| {
@@ -568,6 +568,22 @@ impl PySolver {
         exact: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         self.eval_values_impl(py, expr, 2, true, extra_constraints, exact)
+    }
+
+    /// Return all solutions below the limit, or any `limit` distinct solutions.
+    #[pyo3(signature = (expr, limit, extra_constraints = None, exact = None))]
+    fn eval_for_cardinality<'py>(
+        &mut self,
+        py: Python<'py>,
+        expr: Bound<'py, Base>,
+        limit: u32,
+        extra_constraints: Option<Vec<Bool>>,
+        exact: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.eval_values_impl(py, expr, limit, true, extra_constraints, exact)
     }
 
     /// Returns up to `n` distinct tuples, each holding one value per

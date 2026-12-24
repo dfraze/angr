@@ -6,6 +6,8 @@ use crate::algorithms::collect_vars::collect_vars;
 use crate::algorithms::replace::ReplaceMemo;
 use crate::prelude::*;
 
+mod completions;
+
 /// Upper bound on the number of distinct models retained. Bounds the work each
 /// query may do scanning the cache; once reached, no new models are stored
 /// (existing ones are still used).
@@ -122,10 +124,12 @@ pub struct ModelCacheMixin<'c, S: Solver<'c>> {
     models: Vec<Model<'c>>,
     /// Expressions, by hash, for which `eval_n` returned fewer values than requested. The values are all
     /// solutions. This map mirrors claripy's `_eval_exhausted`, and is valid until the constraints change.
-    eval_exhausted: HashMap<u64, Vec<AstRef<'c>>>,
+    /// Share entries on branches. A new fact separates the index without
+    /// allocating a fresh vector for every existing solution set.
+    eval_exhausted: Arc<HashMap<u64, Arc<[AstRef<'c>]>>>,
     /// Values that every model must give. The map has `t -> c` for each constraint `t == c` with a concrete
     /// `c`, and `b -> true` or `b -> false` for each Boolean constraint `b` or `!b`, also inside `And`.
-    implied: HashMap<u64, AstRef<'c>>,
+    implied: Arc<HashMap<u64, AstRef<'c>>>,
     /// Variables of the terms in `implied`.
     implied_vars: BTreeSet<InternedString>,
     /// For each variable hash, the bit ranges `(hi, lo, value)` that constraints `x[hi:lo] == value` pin.
@@ -136,7 +140,7 @@ pub struct ModelCacheMixin<'c, S: Solver<'c>> {
     implied_len: usize,
     /// Expressions that `implied_form` folded to a constant. We also keep these expressions in `implied` as
     /// derived facts, so the substitution of a larger expression stops at a derived fact.
-    derived: Vec<AstRef<'c>>,
+    derived: Arc<Vec<AstRef<'c>>>,
     /// The latest substituted expressions and their simplified forms. Clones share this list.
     kept: Arc<Mutex<VecDeque<(AstRef<'c>, AstRef<'c>)>>>,
     /// The results of the substitution walk under `implied`, which we keep across queries. Clones share the
@@ -150,12 +154,12 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             inner,
             sat: None,
             models: Vec::new(),
-            eval_exhausted: HashMap::new(),
-            implied: HashMap::new(),
+            eval_exhausted: Arc::default(),
+            implied: Arc::default(),
             implied_vars: BTreeSet::new(),
             implied_bits: HashMap::new(),
             implied_len: 0,
-            derived: Vec::new(),
+            derived: Arc::default(),
             kept: Arc::default(),
             implied_memo: Arc::default(),
         }
@@ -178,13 +182,24 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         }
     }
 
+    fn clear_exhausted(&mut self) {
+        // Clearing a branch never requires a copy of the old answers.
+        if !self.eval_exhausted.is_empty() {
+            if let Some(entries) = Arc::get_mut(&mut self.eval_exhausted) {
+                entries.clear();
+            } else {
+                self.eval_exhausted = Arc::default();
+            }
+        }
+    }
+
     fn reset_implied(&mut self) {
         self.implied_memo = Arc::default();
-        self.implied.clear();
+        self.implied = Arc::default();
         self.implied_vars.clear();
         self.implied_bits.clear();
         self.implied_len = 0;
-        self.derived.clear();
+        self.derived = Arc::default();
     }
 
     fn imply(&mut self, term: &AstRef<'c>, value: AstRef<'c>) {
@@ -194,7 +209,7 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         self.implied_vars.extend(term.variables().iter().cloned());
         if !self.implied.contains_key(&term.hash()) {
             self.implied_key_added(term.hash(), false);
-            self.implied.insert(term.hash(), value);
+            Arc::make_mut(&mut self.implied).insert(term.hash(), value);
         }
     }
 
@@ -360,7 +375,9 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         for (key, _) in &extra {
             self.implied_key_added(*key, false);
         }
-        self.implied.extend(extra);
+        if !extra.is_empty() {
+            Arc::make_mut(&mut self.implied).extend(extra);
+        }
         let (replaced, had_entry) = {
             let mut memo = self.implied_memo.lock().unwrap();
             if memo.len() > IMPLIED_MEMO_MAX {
@@ -386,8 +403,8 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 self.reset_implied();
             } else if !self.implied.contains_key(&expr.hash()) {
                 self.implied_key_added(expr.hash(), !had_entry);
-                self.implied.insert(expr.hash(), form.clone());
-                self.derived.push(expr.clone());
+                Arc::make_mut(&mut self.implied).insert(expr.hash(), form.clone());
+                Arc::make_mut(&mut self.derived).push(expr.clone());
             }
         }
         Ok(Some(form))
@@ -491,13 +508,13 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
 }
 
 impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
-    /// Implement `eval_n`. With `unique`, a verified model that is completed in two ways may replace the two
-    /// solutions of the backend. See [`Solver::eval_unique`].
+    /// Answer ordinary value queries and bounded cardinality queries. Only the
+    /// latter may use arbitrary witnesses when the requested limit is met.
     fn eval_n_impl(
         &mut self,
         expr: &AstRef<'c>,
         n: u32,
-        unique: bool,
+        cardinality_only: bool,
     ) -> Result<Vec<AstRef<'c>>, ClarirsError> {
         if n == 0 {
             return Ok(Vec::new());
@@ -517,6 +534,23 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         // With `n >= 2`, all models give the same value for a pinned expression, so we look up the pinned
         // value first and only prune the models.
         let pinned = if n >= 2 { Some(self.implied_form(expr, &constraints)?) } else { None };
+        // A satisfying assignment to the constraints can be extended with
+        // *any* assignment to variables absent from those constraints. Test
+        // common machine-word expressions without rebuilding a DAG per sample.
+        // Only reaching the entire limit is conclusive.
+        let unique = cardinality_only && n == 2;
+        if cardinality_only && (self.sat == Some(true) || constraints.is_empty()) {
+            let target = pinned.as_ref().and_then(Option::as_ref).unwrap_or(expr);
+            if target.symbolic()
+                && constraints
+                    .iter()
+                    .all(|c| c.variables().is_disjoint(target.variables()))
+                && let Ok(Some(values)) = completions::distinct_values(target, n)
+            {
+                self.sat = Some(true);
+                return Ok(values);
+            }
+        }
         let skip_evals = matches!(&pinned, Some(Some(form)) if matches!(form.op(), AstOp::BoolV(..) | AstOp::BVV(..)));
         let mut solutions: Vec<AstRef<'c>> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
@@ -569,12 +603,19 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             }
         };
         if results.len() < n as usize {
-            self.eval_exhausted.insert(expr.hash(), results.clone());
+            Arc::make_mut(&mut self.eval_exhausted)
+                .insert(expr.hash(), Arc::from(results.as_slice()));
         }
         if !results.is_empty() {
             // A solution exists, so the constraints are satisfiable.
             self.sat = Some(true);
-            self.cache_model();
+            // A pinned value tells us nothing new about a model. The loop
+            // above already verified each surviving model against the current
+            // constraints. Asking for another one can initialize a fresh
+            // backend on a branch just to rediscover the same assignment.
+            if !skip_evals || self.models.is_empty() {
+                self.cache_model();
+            }
         }
         Ok(results)
     }
@@ -616,7 +657,10 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         for pattern in 0..COMPLETION_PATTERNS {
             let mut completed = assignments.clone();
             for (i, var) in free.iter().enumerate() {
-                completed.insert(var.hash(), completion_value(expr.context(), var, pattern, i)?);
+                completed.insert(
+                    var.hash(),
+                    completion_value(expr.context(), var, pattern, i as u64)?,
+                );
             }
             let value = expr.replace_by_hash(&completed)?.simplify()?;
             if !matches!(value.op(), AstOp::BVV(..) | AstOp::BoolV(..)) {
@@ -641,23 +685,9 @@ fn completion_value<'c>(
     ctx: &'c Context<'c>,
     var: &AstRef<'c>,
     pattern: u64,
-    index: usize,
+    index: u64,
 ) -> Result<AstRef<'c>, ClarirsError> {
-    let word = |k: u64| -> u64 {
-        match pattern {
-            0 => 0,
-            1 => u64::MAX,
-            2 => 0x5555_5555_5555_5555,
-            3 => 0xaaaa_aaaa_aaaa_aaaa,
-            _ => {
-                // splitmix64
-                let mut z = (pattern << 32 ^ (index as u64) << 8 ^ k).wrapping_add(0x9e37_79b9_7f4a_7c15);
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                z ^ (z >> 31)
-            }
-        }
-    };
+    let word = |k: u64| completions::word(pattern, index, k);
     match var.op() {
         AstOp::BVS(_, size) => {
             let words = (0..size.div_ceil(64) as u64).map(word).collect();
@@ -683,14 +713,14 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         if self.sat == Some(true) {
             self.sat = None;
         }
-        self.eval_exhausted.clear();
+        self.clear_exhausted();
         self.inner.add(constraint)
     }
 
     fn clear(&mut self) -> Result<(), ClarirsError> {
         self.sat = None;
         self.models.clear();
-        self.eval_exhausted.clear();
+        self.clear_exhausted();
         self.reset_implied();
         self.inner.clear()
     }
@@ -704,7 +734,7 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         // than reason about whether each still applies. Equivalence-preserving
         // simplification cannot change satisfiability, so keep `sat`.
         self.models.clear();
-        self.eval_exhausted.clear();
+        self.clear_exhausted();
         self.reset_implied();
         self.inner.simplify()
     }
@@ -746,6 +776,14 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
 
     fn eval_unique(&mut self, expr: &AstRef<'c>) -> Result<Vec<AstRef<'c>>, ClarirsError> {
         self.eval_n_impl(expr, 2, true)
+    }
+
+    fn eval_for_cardinality(
+        &mut self,
+        expr: &AstRef<'c>,
+        limit: u32,
+    ) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        self.eval_n_impl(expr, limit, true)
     }
 
     fn batch_eval(&mut self, exprs: &[AstRef<'c>]) -> Result<Vec<AstRef<'c>>, ClarirsError> {
@@ -1168,6 +1206,7 @@ mod tests {
         constraints: Vec<AstRef<'c>>,
         sat: bool,
         eval_calls: Rc<Cell<usize>>,
+        batch_calls: usize,
         model: HashMap<u64, AstRef<'c>>,
         unique_targets: Rc<std::cell::RefCell<Vec<AstRef<'c>>>>,
     }
@@ -1229,6 +1268,7 @@ mod tests {
             self.eval_n(e, 2)
         }
         fn batch_eval(&mut self, exprs: &[AstRef<'c>]) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+            self.batch_calls += 1;
             exprs
                 .iter()
                 .map(|e| {
@@ -1248,6 +1288,7 @@ mod tests {
             constraints: Vec::new(),
             sat,
             eval_calls: calls.clone(),
+            batch_calls: 0,
             model: HashMap::new(),
             unique_targets: Default::default(),
         };
@@ -1256,6 +1297,139 @@ mod tests {
 
     fn bv<'c>(ctx: &'c Context<'c>, v: u64, w: u32) -> Result<AstRef<'c>, ClarirsError> {
         ctx.bvv(BitVec::from((v, w)))
+    }
+
+    #[test]
+    fn pinned_values_reuse_only_verified_models() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let (mut solver, calls) = stub(&ctx, true);
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let five = bv(&ctx, 5, 8)?;
+        let six = bv(&ctx, 6, 8)?;
+        solver.inner.model.insert(x.hash(), five.clone());
+        solver.add(&ctx.eq_(&x, &five)?)?;
+        assert_eq!(solver.eval_unique(&x)?, vec![five.clone()]);
+        assert_eq!(solver.inner.batch_calls, 1);
+
+        let mut branch = solver.clone();
+        let sum = ctx.add(&x, &six)?;
+        assert_eq!(branch.eval_unique(&sum)?, vec![bv(&ctx, 11, 8)?]);
+        assert_eq!(branch.inner.batch_calls, 1);
+
+        // The old model lacks y. A new assignment must be checked and cached.
+        branch.add(&ctx.eq_(&y, &six)?)?;
+        branch.inner.model.insert(y.hash(), six.clone());
+        assert_eq!(branch.eval_unique(&y)?, vec![six.clone()]);
+        assert_eq!(branch.inner.batch_calls, 2);
+        branch.add(&ctx.eq_(&x, &six)?)?;
+        branch.inner.sat = false;
+        assert!(branch.eval_unique(&y)?.is_empty());
+        assert_eq!(branch.inner.batch_calls, 2);
+        assert_eq!(solver.eval_unique(&sum)?, vec![bv(&ctx, 11, 8)?]);
+        assert_eq!(solver.inner.batch_calls, 1);
+        assert_eq!(calls.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn model_cache_forks_detach_on_new_answers() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let (mut parent, calls) = stub(&ctx, true);
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let one = bv(&ctx, 1, 8)?;
+        let two = bv(&ctx, 2, 8)?;
+        parent.add(&ctx.eq_(&x, &one)?)?;
+        let sum = ctx.add(&x, &one)?;
+        assert_eq!(parent.eval_unique(&sum)?, vec![two.clone()]);
+        let mut child = parent.clone();
+        let mut sibling = parent.clone();
+        assert_eq!(child.eval_unique(&sum)?, vec![two.clone()]);
+        assert!(Arc::ptr_eq(&parent.eval_exhausted, &child.eval_exhausted));
+        assert!(Arc::ptr_eq(&parent.implied, &child.implied));
+        assert!(Arc::ptr_eq(&parent.derived, &child.derived));
+
+        let diff = ctx.sub(&x, &one)?;
+        assert_eq!(child.eval_unique(&diff)?, vec![bv(&ctx, 0, 8)?]);
+        assert!(!Arc::ptr_eq(&parent.eval_exhausted, &child.eval_exhausted));
+        assert!(!Arc::ptr_eq(&parent.implied, &child.implied));
+        assert!(!Arc::ptr_eq(&parent.derived, &child.derived));
+        assert!(Arc::ptr_eq(
+            &parent.eval_exhausted[&sum.hash()],
+            &child.eval_exhausted[&sum.hash()]
+        ));
+        assert!(!parent.eval_exhausted.contains_key(&diff.hash()));
+        sibling.add(&ctx.eq_(&y, &two)?)?;
+        assert!(sibling.eval_exhausted.is_empty());
+        assert_eq!(sibling.eval_unique(&y)?, vec![two.clone()]);
+        assert!(!parent.implied.contains_key(&y.hash()));
+        sibling.clear()?;
+        child.simplify()?;
+        assert!(sibling.implied.is_empty() && child.implied.is_empty());
+        assert_eq!(parent.eval_unique(&sum)?, vec![two]);
+        assert_eq!(calls.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cardinality_requires_enough_witnesses() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let (mut solver, calls) = stub(&ctx, true);
+        let masked = ctx.and2(&x, &bv(&ctx, 3, 8)?)?;
+        let witnesses = solver.eval_for_cardinality(&masked, 3)?;
+        assert_eq!(witnesses.len(), 3);
+        let mut distinct = std::collections::HashSet::new();
+        for value in witnesses {
+            let AstOp::BVV(v) = value.op() else {
+                panic!("expected a constant")
+            };
+            let n = v.to_u64().unwrap();
+            assert!(n < 4 && distinct.insert(n));
+        }
+        assert_eq!(calls.get(), 0);
+        assert!(solver.eval_exhausted.is_empty());
+        // The ordinary API continues to request backend values.
+        assert!(solver.eval_n(&masked, 3).is_err());
+        assert_eq!(calls.get(), 1);
+        // A partial sample cannot prove the value set complete.
+        let one_bit = ctx.and2(&x, &bv(&ctx, 1, 8)?)?;
+        assert!(solver.eval_for_cardinality(&one_bit, 3).is_err());
+        assert_eq!(calls.get(), 2);
+        solver.add(&ctx.ult(&x, &bv(&ctx, 2, 8)?)?)?;
+        assert!(solver.satisfiable()?);
+        assert_eq!(solver.eval_for_cardinality(&y, 3)?.len(), 3);
+        assert!(solver.eval_for_cardinality(&x, 3).is_err());
+        assert_eq!(calls.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_disjoint_samples_need_a_satisfiable_persistent_set() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let four = bv(&ctx, 4, 8)?;
+        let (mut solver, calls) = stub(&ctx, true);
+        solver.add(&ctx.ult(&x, &four)?)?;
+        assert!(solver.satisfiable()?);
+        assert_eq!(solver.eval_unique(&ctx.add(&y, &four)?)?.len(), 2);
+        assert_eq!(calls.get(), 0);
+        // An assignment to a constrained variable cannot be chosen freely.
+        assert!(solver.eval_unique(&x).is_err());
+        assert_eq!(calls.get(), 1);
+        solver.add(&ctx.neq(&y, &four)?)?;
+        assert!(solver.eval_unique(&y).is_err());
+        assert_eq!(calls.get(), 2);
+
+        let (mut unsat, calls) = stub(&ctx, false);
+        unsat.add(&ctx.false_()?)?;
+        assert!(!unsat.satisfiable()?);
+        assert!(unsat.eval_unique(&y)?.is_empty());
+        assert_eq!(calls.get(), 0);
+        Ok(())
     }
 
     #[test]
