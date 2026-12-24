@@ -1,15 +1,35 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from typing import Any
 
-from angr.rustylib.function_core import FunctionCore, FunctionIndex
+from angr.rustylib.function_core import FunctionCore, FunctionIndex, FunctionRows
 from angr.rustylib.function_graph import FunctionGraph, NodeKind
 from angr.rustylib.recovery_functions import CallGraph, RecoveryFunctions
 
+from .block import BlockScanner
 from .graph import CfgGraph
 from .scan import LoaderSnapshot
 
 type BlockKey = tuple[int, int]
 type NodeSpec = tuple[NodeKind, int, int, bool]
+
+class TraversalKeys:
+    def __len__(self) -> int: ...
+
+class FunctionStarts:
+    def add(self, item: FunctionEntry) -> None: ...
+    def addresses(self) -> set[int]: ...
+    def isdisjoint(self, adjusted: set[FunctionEntry]) -> bool: ...
+    def as_set(self) -> set[FunctionEntry]: ...
+    def unique_order(self, extra: set[FunctionEntry]) -> TraversalKeys | None: ...
+
+class FunctionEntry:
+    def __init__(self, addr: int, size: int, simprocedure_name: str | None) -> None: ...
+    @property
+    def addr(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def simprocedure_name(self) -> str | None: ...
 
 class FunctionsBuilder:
     """
@@ -38,6 +58,7 @@ class FunctionsBuilder:
     def __setitem__(self, addr: int, func: int) -> None: ...
     def __delitem__(self, addr: int) -> None: ...
     def __len__(self) -> int: ...
+    def prepare_nonreturning_calls(self, views: dict[int, Any]) -> list[int]: ...
     def get(self, addr: int, default: int | None = None) -> int | None: ...
     def addr_to_funcaddr(self, addr: int) -> int:
         """CFGBase._addr_to_funcaddr()"""
@@ -45,6 +66,7 @@ class FunctionsBuilder:
     def add_predetermined(self, addr: int) -> None:
         """One iteration of the loop over predetermined_function_addrs in make_functions()."""
 
+    def register_predetermined(self, addrs: set[int]) -> None: ...
     def add_predetermined_all(self, addrs: list[int]) -> None:
         """The loop over predetermined_function_addrs in make_functions()."""
 
@@ -69,7 +91,10 @@ class FunctionsBuilder:
         """
 
     def traverse(
-        self, starts: list[BlockKey], has_return: set[Any], progress: Callable[[int], Any] | None = None
+        self,
+        starts: list[BlockKey] | set[FunctionEntry] | TraversalKeys,
+        has_return: set[int],
+        progress: Callable[[int], Any] | None = None,
     ) -> None:
         """_graph_bfs_custom() from each start in turn; progress(i) is called before each start."""
 
@@ -81,6 +106,26 @@ class FunctionsBuilder:
         (addr, size, SimProcedure name) of the CFG nodes, in node order, whose address is a known function or in
         removed.
         """
+
+    def adjacent_candidates(self, predetermined: set[int]) -> list[tuple[int, int]]:
+        """Filter merge candidates in the sorted sequence of non-hook, non-syscall functions."""
+
+    def merge_candidates(self, pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Adjacent functions whose first graph has one jump-out site transitioning to the second."""
+
+    def merge_plans(
+        self, scanner: BlockScanner, pairs: list[tuple[int, int]]
+    ) -> dict[int, tuple[int, int, bool] | None]: ...
+    def merge_blocks(self, first: int, second: int, joined: bool) -> None: ...
+    def merge_predecessors(self, first: int, second: int) -> int:
+        """Count qualifying live predecessors or return zero if any prevent the merge."""
+
+    def update_entries(self, entries: set[FunctionEntry] | FunctionStarts, removed: set[int] | None = None) -> None: ...
+    def register_thunk_targets(
+        self, heads: set[FunctionEntry] | FunctionStarts, discovered: set[FunctionEntry]
+    ) -> bool: ...
+    def thunk_candidates(self, keys: list[BlockKey] | set[FunctionEntry] | FunctionStarts) -> list[BlockKey]:
+        """Keep potential single-instruction thunks in input order."""
 
     def empty_functions(self) -> list[int]:
         """Addresses of the new functions without a startpoint."""
@@ -139,9 +184,41 @@ class FunctionsBuilder:
         FunctionManager._function_added() does. The addresses of the records are also added to the index.
         ``others`` are the Function objects of the functions that were not returned as records.
         """
+    def new_functions[T](self, cls: type[T], manager: Any, labels: Container[int] | None = None) -> list[T]:
+        """Build functions sharing their graphs with the builder."""
 
+    def _take_functions[T](self, cls: type[T], manager: Any, labels: Container[int] | None = None) -> list[T]:
+        """Transfer the builder's records to their final owners, consuming the records."""
+
+    def _defer_functions(self, cls: type, manager: Any, labels: Container[int]) -> tuple[list[Any], int]: ...
+    def _materialize_staged(self) -> list[Any]: ...
+    def _stage_functions(self, cls: type, manager: Any, labels: Container[int]) -> list[Any]: ...
+    def info_copies(self, skip_empty: bool = False) -> list[tuple[int, dict[str, Any]]]:
+        """Return info copies in order, optionally omitting empty copies that have no effect."""
+
+    def index_info_copies(self, index: FunctionIndex) -> dict[int, dict[str, Any] | bool]:
+        """Index copies in order and return the last per address. A boolean represents a lone bp_as_gpr flag."""
+
+    def _final_metadata(self, index: FunctionIndex, tracks_x87: bool, shared: dict) -> tuple[Any, dict[int, Any]]:
+        """Assign node owners and return a shared default plus per-function overrides."""
+
+    @staticmethod
+    def register_functions(
+        callgraph: CallGraph, index: FunctionIndex, data: dict, funcs: list, *, collect_empty: bool = False
+    ) -> list[int] | None: ...
+    @staticmethod
+    def _register_staged(
+        callgraph: CallGraph,
+        index: FunctionIndex,
+        data: dict,
+        builder: FunctionsBuilder,
+        cache: FunctionRows | None = None,
+    ) -> list[int]: ...
     def take_callgraph(self) -> CallGraph:
         """Give up the callgraph of the new functions."""
+
+    def update_node_function_map(self, tracks_x87: bool) -> dict[int, bool]:
+        """Assign node owners as in update_node_functions and return x87 flags keyed by function address."""
 
     def update_node_functions(self, tracks_x87: bool = False) -> list[tuple[int, bool]]:
         """Set the function address of every CFG node whose address is mapped. With tracks_x87, return

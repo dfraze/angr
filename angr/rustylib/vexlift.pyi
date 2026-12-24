@@ -107,6 +107,9 @@ class VexLifter:
         take the Python lifting path.
         """
 
+    def block_info(self, addr: int, max_size: int, hooks: dict) -> tuple[int, str, bool, bool, int | None] | None:
+        """Default block size, jumpkind, no-op and IMark flags, and the direct target of a trivial jump."""
+
     def lift_ir(
         self,
         addr: int,

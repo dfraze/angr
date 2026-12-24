@@ -1,3 +1,4 @@
+mod address_map;
 pub mod ailment;
 pub mod automaton;
 pub mod cfb_store;
@@ -29,6 +30,13 @@ pub mod x87;
 pub mod xrefs;
 
 use pyo3::prelude::*;
+
+// CFGFast creates millions of small, short-lived objects. Lift summaries
+// are allocated by Rayon workers and consumed on the scanning thread.
+// Use dynamic TLS for the extension, which Python loads with dlopen.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub(crate) fn import_submodule<'py>(
     py: Python<'py>,

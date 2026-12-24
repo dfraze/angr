@@ -6,6 +6,7 @@ import pickle
 import string
 import types
 from collections import defaultdict
+from contextlib import nullcontext
 from io import BytesIO, IOBase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -25,6 +26,7 @@ from .llm_client import LLMClient
 from .procedures import SIM_LIBRARIES, SIM_PROCEDURES
 from .sim_procedure import SimProcedure
 from .simos import SimOS, os_mapping
+from .utils.garbage_collection import large_young_generation
 
 if TYPE_CHECKING:
     from angr.go.utils.version import GoVersionRange
@@ -222,6 +224,7 @@ class Project:
 
         # Step 1: Load the binary
 
+        large = False
         if load_options is None:
             load_options = {}
 
@@ -246,7 +249,11 @@ class Project:
             # use angr's loader, provided by cle
             l.info("Loading binary %s", thing)
             self.filename = str(thing)
-            self.loader = cle.Loader(self.filename, **load_options)
+            # Most relocation and symbol records live as long as the image.
+            # Avoid repeatedly tracing them during a large load.
+            large = os.path.getsize(self.filename) > CFG_PAGED_EXECUTABLE_BYTES
+            with large_young_generation() if large else nullcontext():
+                self.loader = cle.Loader(self.filename, **load_options)
 
         # Step 2: determine its CPU architecture, ideally falling back to CLE's guess
         if isinstance(arch, str):
@@ -346,8 +353,11 @@ class Project:
             sim_proc_arch = self.simos.native_arch
         else:
             sim_proc_arch = self.arch
-        for obj in self.loader.initial_load_objects:
-            self._register_object(obj, sim_proc_arch)
+        # Imported stubs, calling conventions and their type graphs
+        # normally remain reachable for the lifetime of the project.
+        with large_young_generation() if large else nullcontext():
+            for obj in self.loader.initial_load_objects:
+                self._register_object(obj, sim_proc_arch)
 
         # Step 7: Run OS-specific configuration
         self.simos.configure_project()

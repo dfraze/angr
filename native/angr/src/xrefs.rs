@@ -3,7 +3,6 @@
 //! The store keeps one 32-byte record per xref and two sorted indexes, by instruction address and by destination.
 //! `XRef` objects are created when Python asks for them.
 
-use std::collections::BTreeMap;
 use std::ops::Bound as RangeBound;
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -394,54 +393,16 @@ impl XRec {
     }
 }
 
-/// The record ids of one key in insertion order. Nearly every instruction has a single xref.
-#[derive(Clone, Debug)]
-enum Ids {
-    One(u32),
-    Many(Vec<u32>),
-}
-
-impl Ids {
-    fn as_slice(&self) -> &[u32] {
-        match self {
-            Ids::One(i) => std::slice::from_ref(i),
-            Ids::Many(v) => v,
-        }
-    }
-
-    fn push(&mut self, id: u32) {
-        match self {
-            Ids::One(i) => *self = Ids::Many(vec![*i, id]),
-            Ids::Many(v) => v.push(id),
-        }
-    }
-
-    /// Removes `id`. Returns true when no id is left.
-    fn remove(&mut self, id: u32) -> bool {
-        match self {
-            Ids::One(i) => *i == id,
-            Ids::Many(v) => {
-                v.retain(|&i| i != id);
-                v.is_empty()
-            }
-        }
-    }
-}
-
-type Index = BTreeMap<u64, Ids>;
-
-fn index_add(index: &mut Index, key: u64, id: u32) {
-    match index.get_mut(&key) {
-        Some(ids) => ids.push(id),
-        None => {
-            index.insert(key, Ids::One(id));
-        }
-    }
-}
+/// One or two offsets per instruction are common. Keep both inline.
+type Ids = smallvec::SmallVec<[u32; 2]>;
+type Index = crate::address_map::AddressMap<Ids>;
 
 fn index_remove(index: &mut Index, key: u64, id: u32) {
-    if index.get_mut(&key).is_some_and(|ids| ids.remove(id)) {
-        index.remove(&key);
+    if let Some(ids) = index.get_mut(&key) {
+        ids.retain(|i| *i != id);
+        if ids.is_empty() {
+            index.remove(&key);
+        }
     }
 }
 
@@ -453,6 +414,16 @@ pub struct XStore {
     free: Vec<u32>,
     by_ins: Index,
     by_dst: Index,
+    // Replacements can remove an offset, never a non-offset. Remember the
+    // first non-offset to avoid walking the entire store on every tidy pass.
+    has_non_offset: bool,
+}
+
+impl crate::cfg::parallel::ScanTable for XStore {
+    type Item = XRec;
+    fn append(&mut self, item: XRec) {
+        self.add(item);
+    }
 }
 
 impl XStore {
@@ -470,8 +441,9 @@ impl XStore {
         let ty = rec.ty();
         let mut exists = false;
         let mut stale = None;
-        if let Some(ids) = self.by_ins.get(&rec.ins_addr) {
-            for &id in ids.as_slice() {
+        let entry = self.by_ins.entry(rec.ins_addr);
+        {
+            for &id in entry.as_slice() {
                 let old = &self.recs[id as usize];
                 if old.dst != rec.dst {
                     continue;
@@ -484,6 +456,7 @@ impl XStore {
             }
         }
         if !exists {
+            self.has_non_offset |= ty != Some(XREF_OFFSET);
             let id = match self.free.pop() {
                 Some(id) => {
                     self.recs[id as usize] = rec;
@@ -495,8 +468,8 @@ impl XStore {
                     id
                 }
             };
-            index_add(&mut self.by_ins, rec.ins_addr, id);
-            index_add(&mut self.by_dst, rec.dst, id);
+            entry.push(id);
+            self.by_dst.entry(rec.dst).push(id);
         }
         if let Some(id) = stale {
             index_remove(&mut self.by_ins, rec.ins_addr, id);
@@ -530,7 +503,7 @@ impl XStore {
         lo: RangeBound<u64>,
         hi: RangeBound<u64>,
     ) -> impl DoubleEndedIterator<Item = (&u64, &Ids)> {
-        // BTreeMap::range panics on an inverted range
+        // BTreeSet::range panics on an inverted range
         let empty = match (lo, hi) {
             (RangeBound::Included(a), RangeBound::Included(b)) => a > b,
             (RangeBound::Included(a), RangeBound::Excluded(b))
@@ -626,7 +599,7 @@ fn range_bound(v: Option<u64>, inclusive: bool) -> RangeBound<u64> {
 #[pyclass(module = "angr.rustylib.xrefs")]
 #[derive(Default)]
 pub struct XRefStore {
-    pub inner: XStore,
+    pub(crate) inner: crate::cfg::parallel::ScanIndex<XStore>,
 }
 
 #[pymethods]
@@ -640,6 +613,12 @@ impl XRefStore {
         self.inner.len()
     }
 
+    /// An offset-only store cannot change when an existing reference is
+    /// inserted a second time. A non-offset might supersede an offset.
+    fn only_offsets(&self) -> bool {
+        !self.inner.has_non_offset
+    }
+
     fn copy(&self) -> Self {
         XRefStore {
             inner: self.inner.clone(),
@@ -647,7 +626,7 @@ impl XRefStore {
     }
 
     fn clear(&mut self) {
-        self.inner = XStore::default();
+        self.inner = Default::default();
     }
 
     /// `XRefManager.add_xref`. Returns True when the xref was inserted.
@@ -772,7 +751,7 @@ impl XRefStore {
         if !state.len().is_multiple_of(REC_BYTES) {
             return Err(PyValueError::new_err("bad XRefStore state"));
         }
-        self.inner = XStore::default();
+        self.inner = Default::default();
         for chunk in state.as_chunks::<REC_BYTES>().0 {
             self.inner.add(XRec::from_bytes(chunk));
         }
@@ -817,12 +796,15 @@ mod tests {
     fn other_types_replace_offset_but_not_the_reverse() {
         let mut s = XStore::default();
         s.add(rec(0x10, 0x100, 0));
+        assert!(!s.has_non_offset);
         s.add(rec(0x10, 0x100, 1));
+        assert!(s.has_non_offset);
         assert_eq!(s.get(true, 0x100).map(|r| r.ty).collect::<Vec<_>>(), [1]);
         s.add(rec(0x10, 0x100, 0));
         assert_eq!(s.get(false, 0x10).map(|r| r.ty).collect::<Vec<_>>(), [1, 0]);
         // adding an equal xref again still drops the Offset one
         assert!(!s.add(rec(0x10, 0x100, 1)));
+        assert!(s.has_non_offset);
         assert_eq!(s.get(false, 0x10).map(|r| r.ty).collect::<Vec<_>>(), [1]);
         assert_eq!(s.len(), 1);
     }

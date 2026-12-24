@@ -1,0 +1,2 @@
+# Unified diff context and deletion lines preserve the exact upstream whitespace.
+*.patch text eol=lf -whitespace

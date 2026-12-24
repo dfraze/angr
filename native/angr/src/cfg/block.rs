@@ -15,6 +15,7 @@
 //! - Data references are buffered and written to the memory data, xref and instruction stores before any
 //!   Python code runs; their SegmentList effects happen here, in order.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -22,37 +23,42 @@ use indexmap::IndexMap;
 use pyo3::exceptions::PyTypeError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PySet, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet, PyTuple};
 use pyo3::{PyTraverseError, PyVisit};
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cfb_store::CfbStore;
 use crate::cfg::graph::{
-    BYTES_LOADER, BYTES_MANUAL, CfgGraph, FLAG_SYSCALL, FLAG_THUMB, NodeFields, uses_x87_stack_of,
+    BYTES_LOADER, BYTES_MANUAL, CfgGraph, FLAG_SYSCALL, FLAG_THUMB, NodeFields, ScanNode,
+    uses_x87_stack_of,
 };
 use crate::cfg::jobs::{
-    FuncEdge, JK_BORING, JK_CALL, JK_EXCEPTION, JK_FAKERET, JK_RET, JobRec, JobType, NodeRef,
-    PyIntSet, ScanState, SrcNode, cpython_set_order, jk_from_vex, jk_intern, jk_name, py_hash_u64,
+    DeferredEdges, FuncEdge, JK_BORING, JK_CALL, JK_EXCEPTION, JK_FAKERET, JK_RET, JobRec, JobType,
+    NodeRef, PyIntSet, ScanState, SrcNode, cpython_set_order, jk_from_vex, jk_intern, jk_name,
+    py_hash_u64,
 };
 use crate::cfg::mirror::{HookMirror, IntSetMirror, ThunkKind, ThunkMirror};
 use crate::cfg::returning::ReturningAnalyzer;
 use crate::cfg::scan::{
-    BackendKind, ByteSource, LinearSweepState, LoaderSnapshot, MemReq, Snapshot, addr_in_regions,
-    signed_distance,
+    BackendKind, ByteSource, LinearSweepState, LoaderSnapshot, MemReq, Snapshot, Sweep,
+    addr_in_regions, signed_distance,
 };
 use crate::function_graph::NodeKind;
 use crate::ijr::chain::{ResolverChain, TimelessScan};
 use crate::memory_data::{InsnDataMap, MemoryDataStore};
-use crate::recovery_functions::{NodeSpec, RecoveryFunctions};
+use crate::recovery_functions::{InfoValue, NodeSpec, RecoveryFunctions};
 use crate::segmentlist::SegmentList;
 use crate::shared_borrow::SharedBorrow;
 use crate::vexlift::{
-    DataRefWindows, IJK_BORING, IJK_NODECODE, LiftOptions, LiftSummary, NextExpr, VexLifter,
-    data_ref_type_str, jumpkind_from_name,
+    DataRefWindows, Fallback, IJK_BORING, IJK_NODECODE, LiftOptions, LiftSummary, NextExpr,
+    VexLifter, data_ref_type_str, jumpkind_from_name,
 };
 use crate::x86_frame;
 use crate::xrefs::{XRec, XRefStore};
+
+mod ready;
 
 const DEFAULT_STATEMENT: i64 = -2;
 const VEX_IRSB_MAX_SIZE: i64 = 400;
@@ -123,23 +129,31 @@ struct Config {
     big_endian: bool,
 }
 
-/// A data reference that `flush` records.
-enum DataRefRec {
-    /// `_add_data_reference` of a loadable address: (irsb_addr, stmt_idx, ins_addr, data_addr, data_size, sort)
-    Memory(u64, i64, u64, u64, Option<i64>, Option<String>),
-    /// A reference to the end of a main-object segment: (irsb_addr, stmt_idx, ins_addr, data_addr)
-    SegmentBoundary(u64, i64, u64, u64),
+/// Only the first reference to each address in a flush can supply
+/// metadata. The ordered xref and instruction indexes still see every use.
+enum Destination {
+    Memory(Option<i64>, Cow<'static, str>),
+    SegmentBoundary,
 }
+
+// Repeated references to the same few objects dominate some data-heavy
+// images. This small direct-mapped index is a subset of the current
+// batch's Memory destinations. A collision only costs a normal lookup.
+const RECENT_DESTINATIONS: usize = 128;
 
 /// Python containers of the CFGFast object, fetched at the start of every `run` (CFGFast reassigns some of them).
 struct Ctx<'py> {
     cfg: Bound<'py, PyAny>,
+    edge_refs: crate::cfg::jobs::Refs,
+    index_pool: Option<&'static rayon::ThreadPool>,
+    import_stub: Option<Bound<'py, pyo3::types::PyType>>,
     project: Bound<'py, PyAny>,
     sim_procedures: Bound<'py, PyDict>,
-    node_addrs: Option<Bound<'py, PyAny>>,
+    model: Bound<'py, PyAny>,
     updated_nonreturning: Option<Bound<'py, PySet>>,
+    queue_fields: Option<Bound<'py, PyDict>>,
     predecessor_dependent_calls: Bound<'py, PyDict>,
-    function_exits: Bound<'py, PyAny>,
+    propagations: Option<Bound<'py, PyDict>>,
     block_addrs_with_return: Bound<'py, PySet>,
     func_addrs_from_symbols: Bound<'py, PyAny>,
     eh_frame_boundary_addrs: Bound<'py, PyAny>,
@@ -283,14 +297,51 @@ impl QueueEmptyStats {
 /// How many jobs `run` processes between two checks of its time budget.
 const BUDGET_CHECK_JOBS: u64 = 64;
 
+/// Only copy the planning inputs off the queue. A lift can release
+/// the GIL, so there must be no outstanding queue borrow during plan().
+struct PlanInput {
+    addr: u64,
+    jumpkind: u16,
+    func_addr: u64,
+    orphan: bool,
+    has_source: bool,
+    job_type: JobType,
+    fakeret_source: Option<u64>,
+}
+
+impl From<&JobRec> for PlanInput {
+    fn from(rec: &JobRec) -> Self {
+        Self {
+            addr: rec.addr,
+            func_addr: rec.func_addr,
+            jumpkind: rec.jumpkind,
+            has_source: rec.src().is_some(),
+            orphan: rec
+                .src()
+                .is_some_and(|s| !matches!(s.node, NodeRef::Id(..))),
+            job_type: rec.job_type,
+            fakeret_source: if rec.jumpkind == JK_FAKERET {
+                rec.returning_source()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+enum Procedure {
+    Existing(u64),
+    Import { name: String, no_ret: bool },
+}
+
 /// What a job needs, decided before any of its side effects.
 enum Plan {
     /// Python processes the job.
     Escape(&'static str),
     /// A node exists at the job address already.
-    Existing { cur: u64, id: u64, func: u64 },
-    /// A hooked address whose node exists and is traced (`_scan_procedure` without its first-visit part).
-    Extern { cur: u64, id: u64 },
+    Existing { cur: u64, node: ScanNode, func: u64 },
+    /// A traced hook, or the first visit to an ordinary import.
+    Extern { cur: u64, procedure: Procedure },
     /// `_generate_cfgnode` gives up without creating a node; `occupy` is its only effect.
     NoNode {
         occupy: Option<(u64, u64, &'static str)>,
@@ -312,6 +363,8 @@ struct Succ {
     jk: u16,
 }
 
+type Successors = SmallVec<[Succ; 2]>;
+
 /// The block being processed.
 struct Block<'a> {
     addr: u64,
@@ -323,13 +376,24 @@ struct Block<'a> {
     summary: &'a LiftSummary,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    fn new(addr: u64, id: u64, func: u64, summary: &'a LiftSummary) -> Self {
+        Self {
+            addr,
+            id,
+            size: summary.size as u64,
+            ins_count: summary.instruction_addresses.len(),
+            last_ins: summary.instruction_addresses.last().copied(),
+            func,
+            summary,
+        }
+    }
+
     fn src(&self) -> SrcNode {
         SrcNode {
             addr: self.addr,
             size: self.size as i64,
-            simproc: false,
-            node: NodeRef::Id(self.id),
+            node: NodeRef::Id(self.id, false),
         }
     }
 }
@@ -394,12 +458,17 @@ const HOT_NAMES: [&str; 4] = ["rust", "lift:rust", "extern:known", "pending:retu
 
 #[pyclass(module = "angr.rustylib.cfg.block")]
 pub struct BlockScanner {
+    prefetch: Option<crate::vexlift::prefetch::Prefetch>,
+    consumed: crate::vexlift::prefetch::Consumption,
     scan: Py<ScanState>,
     graph: Py<CfgGraph>,
     store: Py<RecoveryFunctions>,
     lifter: Py<VexLifter>,
     snapshot: Py<LoaderSnapshot>,
     sweep: Py<LinearSweepState>,
+    // Only the resume cursor is mutable. Read regions and snapshot bytes
+    // without acquiring the Python sweep object on every queued job.
+    regions: Sweep,
     resolver: Py<PyAny>,
     /// `project.arch.registers`: name -> (offset, size)
     arch_registers: Py<PyAny>,
@@ -407,14 +476,18 @@ pub struct BlockScanner {
     /// The address ranges outside of which `add_data_reference` drops every data reference. None if the ranges
     /// cannot be data reference windows of libpyvex.
     data_ref_windows: Option<Vec<(u64, u64)>>,
-    data_refs: Vec<DataRefRec>,
+    scan_node: NodeFields,
+    data_refs: Vec<XRec>,
+    insn_refs: Vec<(u64, u64)>,
+    destinations: IndexMap<u64, Destination, rustc_hash::FxBuildHasher>,
+    recent_memory: [Option<u64>; RECENT_DESTINATIONS],
     /// Addresses of the memory data of the recorded references, for `CFGFast._new_memory_data_addrs`. CFGFast
     /// holds this list and empties it.
     new_memory_data_addrs: Py<PyList>,
     new_node_addrs: Vec<u64>,
     /// `(addr, lifted size)` of each new node in creation order, for the CFBlanket; None without a CFB.
     cfb_blocks: Option<Vec<(u64, u32)>>,
-    stats: IndexMap<String, u64>,
+    stats: IndexMap<String, u64, rustc_hash::FxBuildHasher>,
     hot: [u64; 4],
     abort: Py<AbortFlag>,
     /// Copies of `_function_addresses_from_symbols`, `_eh_frame_boundary_addrs`, `_used_function_prologue_addrs`,
@@ -447,11 +520,68 @@ pub struct BlockScanner {
 }
 
 impl BlockScanner {
+    pub(crate) fn has_worker_lifters(&self) -> bool {
+        self.prefetch.is_some()
+    }
+
+    /// Verified full-window VEX predictions only. A miss needs a fresh lift.
+    pub(crate) fn decoded_boundary(&self, addr: u64) -> Option<(u32, bool)> {
+        self.prefetch.as_ref()?.decoded_boundary(addr)
+    }
+
+    pub(crate) fn is_x86_padding(&self, py: Python<'_>, addr: u64, size: u32) -> Option<bool> {
+        let lifter = self.lifter.borrow(py);
+        let bytes = lifter.core.load(addr, size as usize)?;
+        Some(bytes.iter().all(|&b| b == 0x90) || bytes.iter().all(|&b| b == 0xcc))
+    }
+
+    /// The merge rule also checks Capstone when VEX reports effects.
+    /// An uncertain instruction must reach the original per-block test.
+    pub(crate) fn jumpout_padding(&self, py: Python<'_>, addr: u64, size: u32) -> Option<bool> {
+        let lifter = self.lifter.borrow(py);
+        let bytes = lifter.core.load(addr, size as usize)?;
+        if bytes.len() != size as usize {
+            return None;
+        }
+        if !bytes.is_empty() && bytes.iter().all(|&b| b == 0xcc) {
+            return Some(true);
+        }
+        crate::cfg::post::x86_all_nops(bytes, self.conf.arch == ArchKind::Amd64)
+    }
+
+    /// Worker-side VEX checks for post-analysis. A serial or unsupported
+    /// configuration simply leaves each decision to the regular lifter.
+    pub(crate) fn post_lifts<T: Send>(
+        &self,
+        py: Python<'_>,
+        blocks: &[(u64, u32)],
+        cross_insn_opt: bool,
+        map: impl Fn(&LiftSummary) -> Option<T> + Sync,
+    ) -> Option<Vec<Option<T>>> {
+        if blocks.len() < 16 {
+            return None;
+        }
+        self.prefetch
+            .as_ref()?
+            .map_blocks(py, blocks, &LiftOptions::post(cross_insn_opt), map)
+    }
+
     fn count(&mut self, key: &str) {
         match self.stats.get_mut(key) {
             Some(v) => *v += 1,
             None => {
                 self.stats.insert(key.to_owned(), 1);
+            }
+        }
+    }
+
+    fn count_batch(&mut self, key: &str, amount: u64) {
+        if amount != 0 {
+            match self.stats.get_mut(key) {
+                Some(v) => *v += amount,
+                None => {
+                    self.stats.insert(key.to_owned(), amount);
+                }
             }
         }
     }
@@ -558,7 +688,6 @@ impl BlockScanner {
             self.eh_list = Some(eh.unbind());
         }
         let model = cfg.getattr(intern!(py, "_model"))?;
-        let node_addrs = model.getattr(intern!(py, "_node_addrs"))?;
         let updated = cfg.getattr(intern!(py, "_updated_nonreturning_functions"))?;
         let progress = if cfg.getattr(intern!(py, "_show_progressbar"))?.is_truthy()?
             || !cfg.getattr(intern!(py, "_progress_callback"))?.is_none()
@@ -577,15 +706,39 @@ impl BlockScanner {
         };
         let project = cfg.getattr(intern!(py, "project"))?;
         Ok(Ctx {
+            index_pool: if self.has_worker_lifters() && progress.is_none() {
+                crate::cfg::parallel::pool()
+            } else {
+                None
+            },
+            edge_refs: self.scan.borrow(py).edge_refs(py)?,
+            import_stub: self.prefetch.as_ref().and_then(|_| {
+                py.import(intern!(py, "angr.procedures.stubs.ReturnUnconstrained"))
+                    .ok()?
+                    .getattr(intern!(py, "ReturnUnconstrained"))
+                    .ok()?
+                    .cast_into()
+                    .ok()
+            }),
             cfg: cfg.clone(),
+            propagations: if self.queue_empty.is_some() && progress.is_none() && self.ijr.is_some()
+            {
+                cfg.call_method0(intern!(py, "_scan_propagations"))?
+                    .extract()?
+            } else {
+                None
+            },
             sim_procedures: project
                 .getattr(intern!(py, "_sim_procedures"))?
                 .cast_into::<PyDict>()?,
             project,
-            node_addrs: if node_addrs.is_none() {
-                None
+            model: model.clone(),
+            queue_fields: if self.queue_empty.is_some() && progress.is_none() {
+                cfg.getattr(intern!(py, "__dict__"))?
+                    .cast_into_exact::<PyDict>()
+                    .ok()
             } else {
-                Some(node_addrs)
+                None
             },
             updated_nonreturning: if updated.is_none() {
                 None
@@ -595,7 +748,6 @@ impl BlockScanner {
             predecessor_dependent_calls: cfg
                 .getattr(intern!(py, "_predecessor_dependent_calls"))?
                 .cast_into::<PyDict>()?,
-            function_exits: cfg.getattr(intern!(py, "_function_exits"))?,
             block_addrs_with_return: model
                 .getattr(intern!(py, "_block_addrs_with_return"))?
                 .cast_into::<PySet>()?,
@@ -684,9 +836,16 @@ impl BlockScanner {
             }
         }
         if !self.new_node_addrs.is_empty() {
-            let addrs = std::mem::take(&mut self.new_node_addrs);
-            if let Some(na) = &ctx.node_addrs {
-                na.call_method1(intern!(py, "update"), (addrs,))?;
+            // A Python callback can materialize the address index at any flush.
+            // Resolve it here so later batches also keep the new index current.
+            let na = ctx.model.getattr(intern!(py, "_node_addrs"))?;
+            if !na.is_none() {
+                na.call_method1(
+                    intern!(py, "update"),
+                    (std::mem::take(&mut self.new_node_addrs),),
+                )?;
+            } else {
+                self.new_node_addrs.clear();
             }
         }
         if !self.data_refs.is_empty() {
@@ -721,45 +880,60 @@ impl BlockScanner {
     /// What `_add_data_reference` does with the model, the xref manager and `insn_addr_to_memory_data`. The segment
     /// list is already updated.
     fn record_data_refs(&mut self, ctx: &Ctx<'_>) -> PyResult<()> {
-        let is_arm = self.conf.arch == ArchKind::Arm;
-        let mut new_memory_data_addrs = Vec::new();
-        let data_refs = std::mem::take(&mut self.data_refs);
-        if !data_refs.is_empty() {
-            // Other threads can read these stores, so we must release the borrows before we run Python code below
-            let mut mds = ctx.md_store.shared_mut()?;
-            let mut xrefs = ctx.xref_store.shared_mut()?;
-            let mut insn_to_data = ctx.insn_to_data.shared_mut()?;
-            for r in data_refs {
-                match r {
-                    DataRefRec::SegmentBoundary(irsb_addr, stmt_idx, ins_addr, data_addr) => {
-                        mds.add_memory_data(data_addr, Some(SORT_SEGMENT_BOUNDARY), Some(0));
-                        xrefs.inner.add(XRec::offset(
-                            ins_addr,
-                            irsb_addr,
-                            stmt_idx as i32,
-                            data_addr,
-                        ));
+        let pool = ctx.index_pool;
+        let mut new_memory_data_addrs = Vec::with_capacity(self.destinations.len());
+        {
+            let mds = &mut ctx.md_store.shared_mut()?.inner;
+            let xrefs = &mut ctx.xref_store.shared_mut()?.inner;
+            let insn_to_data = &mut ctx.insn_to_data.shared_mut()?.inner;
+            let refs = &mut self.data_refs;
+            let data = &mut self.insn_refs;
+            let new_addrs = &mut new_memory_data_addrs;
+            // Record discovery order immediately. Each worker applies its
+            // own ordered stream. Readers join it before looking up a record.
+            for (addr, first) in self.destinations.drain(..) {
+                let (sort, size) = match first {
+                    Destination::Memory(size, sort) => {
+                        new_addrs.push(addr);
+                        (sort, size)
                     }
-                    DataRefRec::Memory(irsb_addr, stmt_idx, ins_addr, data_addr, size, sort) => {
-                        mds.add_memory_data(data_addr, sort.as_deref(), size.map(i128::from));
-                        new_memory_data_addrs.push(data_addr);
-                        xrefs.inner.add(XRec::offset(
-                            ins_addr,
-                            irsb_addr,
-                            stmt_idx as i32,
-                            data_addr,
-                        ));
-                        // an ARM literal pool load does not make its instruction a reference to the data
-                        let pool_load = is_arm
-                            && ((irsb_addr & 1 == 1
-                                && data_addr == (ins_addr & !1).wrapping_add(4))
-                                || data_addr == ins_addr.wrapping_add(8));
-                        if !pool_load {
-                            insn_to_data.inner.insert(ins_addr, data_addr);
-                        }
-                    }
+                    Destination::SegmentBoundary => (Cow::Borrowed(SORT_SEGMENT_BOUNDARY), Some(0)),
+                };
+                if let Some(pool) = pool {
+                    mds.enqueue_one(pool, (addr, sort, size));
+                } else {
+                    mds.add_memory_data(addr, Some(&sort), size.map(i128::from));
                 }
             }
+            if let Some(pool) = pool {
+                xrefs.enqueue(pool, refs);
+                insn_to_data.enqueue(pool, data);
+            } else {
+                let mut add_xrefs = || {
+                    for &x in refs.iter() {
+                        xrefs.add(x);
+                    }
+                };
+                let mut add_data = || {
+                    for &(ins, dst) in data.iter() {
+                        insn_to_data.insert(ins, dst);
+                    }
+                };
+                if refs.len() >= 1024
+                    && let Some(pool) = crate::cfg::parallel::pool()
+                {
+                    pool.in_place_scope(|scope| {
+                        scope.spawn(|_| add_xrefs());
+                        add_data();
+                    });
+                } else {
+                    add_xrefs();
+                    add_data();
+                }
+            }
+            self.data_refs.clear();
+            self.insn_refs.clear();
+            self.recent_memory.fill(None);
         }
         if !new_memory_data_addrs.is_empty() {
             self.new_memory_data_addrs
@@ -787,10 +961,10 @@ impl BlockScanner {
     // Planning (no side effects)
     // ------------------------------------------------------------------------------------------------------------
 
-    fn plan(&mut self, ctx: &Ctx<'_>, rec: &JobRec) -> PyResult<Plan> {
+    fn plan(&mut self, ctx: &Ctx<'_>, rec: &PlanInput) -> PyResult<Plan> {
         let py = ctx.cfg.py();
         let addr = rec.addr;
-        if !self.sweep.bind(py).borrow().inner.inside_regions(addr) {
+        let Some(region_end) = self.regions.region_end(addr) else {
             // _pre_job_handling lets only the jobs in pseudo objects and at hooks outside all objects through
             let snap = &self.snapshot.bind(py).get().inner;
             let allowed = snap
@@ -800,10 +974,8 @@ impl BlockScanner {
                 return Ok(plan);
             }
             return Ok(Plan::Escape("outside_regions"));
-        }
-        if let Some(src) = &rec.src
-            && !matches!(src.node, NodeRef::Id(_))
-        {
+        };
+        if rec.orphan {
             return Ok(Plan::Escape("orphan_source"));
         }
 
@@ -818,15 +990,13 @@ impl BlockScanner {
             }
             return Ok(Plan::Escape("hooked_or_syscall"));
         }
-        let sweep = self.sweep.bind(py).borrow();
-        let sweep = &sweep.inner;
+        let sweep = &self.regions;
 
         // _generate_cfgnode
         let graph = self.graph.bind(py).get();
-        if graph.has_addr(addr)? {
-            let id = graph.first_node_at_addr(addr)?.unwrap();
-            return Ok(match graph.node_func(id)? {
-                Some(func) => Plan::Existing { cur, id, func },
+        if let Some((node, func)) = graph.with_scan_nodes(|s| s.scan_node_at(addr))? {
+            return Ok(match func {
+                Some(func) => Plan::Existing { cur, node, func },
                 None => Plan::Escape("existing_node_without_function"),
             });
         }
@@ -839,11 +1009,20 @@ impl BlockScanner {
         }
 
         if self.conf.repeating_threshold > 0 {
-            let run = sweep.repeating_byte_run_length(
-                real_addr,
-                self.conf.repeating_threshold,
-                self.conf.nop_byte,
-            );
+            let run = if real_addr == addr {
+                sweep.repeating_before(
+                    addr,
+                    region_end,
+                    self.conf.repeating_threshold,
+                    self.conf.nop_byte,
+                )
+            } else {
+                sweep.repeating_byte_run_length(
+                    real_addr,
+                    self.conf.repeating_threshold,
+                    self.conf.nop_byte,
+                )
+            };
             if run > 0 {
                 let snap = &self.snapshot.bind(py).get().inner;
                 let is_padding = snap
@@ -868,7 +1047,9 @@ impl BlockScanner {
         }
 
         let snap = &self.snapshot.bind(py).get().inner;
-        if let Some(oi) = snap.find_object_containing(addr, false) {
+        if snap.hot_code.contains(&addr) {
+            distance = (snap.hot_code.end - real_addr).min(VEX_IRSB_MAX_SIZE as u64) as i64;
+        } else if let Some(oi) = snap.find_object_containing(addr, false) {
             let obj = &snap.objects[oi];
             if obj.kind == BackendKind::MachO {
                 return Ok(Plan::Escape("macho"));
@@ -907,7 +1088,7 @@ impl BlockScanner {
         }
 
         let store = self.store.bind(py).shared()?;
-        let next_func_addr = store.ceiling_addr(addr + 1);
+        let next_func_addr = store.next_head(addr, VEX_IRSB_MAX_SIZE as u64);
         let mut next_func_adj = 0u64;
         if let Some(nfa) = next_func_addr {
             if self.conf.instruction_alignment == 1 && self.used_prologues.contains(py, nfa)? {
@@ -933,12 +1114,7 @@ impl BlockScanner {
         if distance < 0 {
             return Ok(Plan::Escape("negative_distance"));
         }
-        let next_noncode = {
-            let seg = ctx.seg_list.shared()?;
-            let sorts: std::collections::HashSet<Option<String>> =
-                [Some(SORT_CODE.to_owned())].into_iter().collect();
-            seg.next_pos_with_sort_not_in(addr, sorts, Some(distance as u64))
-        };
+        let next_noncode = ctx.seg_list.shared()?.next_noncode(addr, distance as u64);
         if let Some(nc) = next_noncode {
             distance = distance.min(signed_distance(nc, real_addr));
         }
@@ -993,8 +1169,7 @@ impl BlockScanner {
         }
         if self.conf.arch == ArchKind::X86 {
             let store = self.store.bind(py).shared()?;
-            if rec.jumpkind == JK_FAKERET
-                && let Some(rs) = rec.returning_source
+            if let Some(rs) = rec.fakeret_source
                 && store.contains(rs)
                 && store.info_contains(rs, "get_pc")?
             {
@@ -1011,6 +1186,19 @@ impl BlockScanner {
             }
         }
 
+        if let Some(prefetch) = &self.prefetch
+            && let Some(summary) = prefetch.take(addr, distance, &mut self.consumed)
+            && (!summary.projected
+                || next_func_adj == 0
+                || next_func_addr.is_none_or(|a| addr.saturating_add(u64::from(summary.size)) < a))
+        {
+            return Ok(Plan::Lifted {
+                cur,
+                summary: Box::new(summary),
+                next_func_addr,
+                next_func_adj,
+            });
+        }
         let lifter = self.lifter.bind(py).borrow();
         let lock = lifter.lock.bind(py);
         lock.call_method0(intern!(py, "acquire"))?;
@@ -1022,11 +1210,69 @@ impl BlockScanner {
                 .lift_block_mips_gp(addr, distance, &initial_regs, &opts, g),
             None => lifter.core.lift_block(addr, distance, &initial_regs, &opts),
         };
+        let partial = if matches!(result, Err(Fallback::PartialNoDecode))
+            && self.conf.arch == ArchKind::Amd64
+            && next_func_adj == 0
+        {
+            lifter.core.retry_partial_amd64(addr, distance, &opts)
+        } else {
+            None
+        };
         self.t_lift.fetch_add(
             t0.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
         lock.call_method0(intern!(py, "release"))?;
+        if let Some(prefetch) = &self.prefetch
+            && let Ok(s) = &result
+        {
+            prefetch.record(s);
+        }
+        // PyVEX retries a failed first instruction with the remaining
+        // registered lifters. Only skip the round trip when none can
+        // recognize this prefix. A partial block also needs this check at
+        // the start of its undecodable suffix.
+        let rejected = match result {
+            Err(Fallback::NoInstructions | Fallback::LiftFailed) => Some(0),
+            _ => partial.as_ref().map(|s| u64::from(s.size)),
+        };
+        if let Some(size) = rejected
+            && self.conf.arch == ArchKind::Amd64
+            && let Some(suffix) = addr.checked_add(size)
+            && let Some(bytes) = lifter.core.load(suffix, 2)
+            && ctx
+                .cfg
+                .call_method1(
+                    intern!(py, "_empty_amd64_lift"),
+                    (
+                        bytes[0],
+                        bytes[1],
+                        if distance - size as i64 >= 3 {
+                            lifter.core.load(suffix, 3).map(|b| b[2])
+                        } else {
+                            None
+                        },
+                    ),
+                )?
+                .is_truthy()?
+        {
+            if let Some(summary) = partial {
+                return Ok(Plan::Lifted {
+                    cur,
+                    summary,
+                    next_func_addr,
+                    next_func_adj,
+                });
+            }
+            let occupied = ctx
+                .seg_list
+                .shared()?
+                .sort_at(addr)
+                .is_some_and(|sort| !sort.is_empty() && sort != SORT_CODE);
+            return Ok(Plan::NoNode {
+                occupy: (!occupied).then_some((addr, 1, SORT_NODECODE)),
+            });
+        }
         match result {
             Ok(summary) if is_arm && (summary.size == 0 || summary.jumpkind == IJK_NODECODE) => {
                 Ok(Plan::Escape("arm_nodecode"))
@@ -1052,26 +1298,57 @@ impl BlockScanner {
         }
     }
 
-    /// A job at a hooked address that `_scan_procedure` only adds edges for: the node exists and is traced. First
-    /// visits, syscall addresses without a hook and jobs without a source node in the graph stay in Python.
-    fn plan_extern(&self, ctx: &Ctx<'_>, rec: &JobRec) -> PyResult<Option<Plan>> {
+    /// Handle traced hooks as usual. On a first visit only an import in a
+    /// pseudo-object with static return behavior and no custom exits can
+    /// avoid the full Python procedure scan.
+    fn plan_extern(&mut self, ctx: &Ctx<'_>, rec: &PlanInput) -> PyResult<Option<Plan>> {
         let py = ctx.cfg.py();
         let addr = rec.addr;
-        if !self.conf.extern_jobs
-            || !matches!(rec.src.map(|s| s.node), Some(NodeRef::Id(_)))
-            || !self.is_hooked(ctx, addr)?
-            || !self.scan.bind(py).borrow().traced.contains(&addr)
+        if !self.conf.extern_jobs || !rec.has_source || rec.orphan || !self.is_hooked(ctx, addr)? {
+            return Ok(None);
+        }
+        let cur = if self.starts_function(ctx, addr)? {
+            addr
+        } else {
+            rec.func_addr
+        };
+        let id = self.graph.bind(py).get().first_node_at_addr(addr)?;
+        if self.scan.bind(py).shared()?.traced.contains(&addr) {
+            return Ok(id.map(|id| Plan::Extern {
+                cur,
+                procedure: Procedure::Existing(id),
+            }));
+        }
+        if id.is_some()
+            || !self.fn_ours
+            || ctx.progress.is_some()
+            || ctx.updated_nonreturning.is_none()
+            || !matches!(rec.jumpkind, JK_CALL | JK_BORING)
+            || cur != addr
+            || (rec.jumpkind == JK_CALL && !self.store.bind(py).shared()?.contains(addr))
+            || matches!(self.conf.syscall, SyscallCheck::Callback(_))
+            || self.is_syscall_addr(ctx, addr)?
         {
             return Ok(None);
         }
-        let Some(id) = self.graph.bind(py).get().first_node_at_addr(addr)? else {
-            return Ok(None);
-        };
-        let mut cur = rec.func_addr;
-        if self.starts_function(ctx, addr)? {
-            cur = addr;
+        let snapshot = &self.snapshot.bind(py).get().inner;
+        if snapshot
+            .find_object_containing(addr, true)
+            .is_some_and(|i| snapshot.objects[i].kind == BackendKind::Pseudo)
+            && let Some(hook) = ctx.sim_procedures.get_item(addr)?
+            && !hook.getattr(intern!(py, "ADDS_EXITS"))?.is_truthy()?
+            && !hook.getattr(intern!(py, "DYNAMIC_RET"))?.is_truthy()?
+            && let Ok(no_ret) = hook.getattr(intern!(py, "NO_RET"))?.extract::<bool>()
+            && let Ok(name) = hook
+                .getattr(intern!(py, "display_name"))?
+                .extract::<String>()
+        {
+            return Ok(Some(Plan::Extern {
+                cur,
+                procedure: Procedure::Import { name, no_ret },
+            }));
         }
-        Ok(Some(Plan::Extern { cur, id }))
+        Ok(None)
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -1081,11 +1358,11 @@ impl BlockScanner {
     fn seg_occupy(ctx: &Ctx<'_>, addr: u64, size: u64, sort: &str) -> PyResult<()> {
         ctx.seg_list
             .shared_mut()?
-            .occupy(addr, size, Some(sort.to_owned()));
+            .occupy_borrowed(addr, size, Some(sort));
         Ok(())
     }
 
-    /// The rest of `_generate_cfgnode` after the lift: returns the new node's id, or None.
+    /// The rest of `_generate_cfgnode` after the lift: returns the new node, or None.
     fn create_node(
         &mut self,
         ctx: &Ctx<'_>,
@@ -1094,7 +1371,7 @@ impl BlockScanner {
         summary: &mut LiftSummary,
         next_func_addr: Option<u64>,
         next_func_adj: u64,
-    ) -> PyResult<Option<u64>> {
+    ) -> PyResult<Option<(ScanNode, Option<Option<bool>>)>> {
         let py = ctx.cfg.py();
         let addr = rec.addr;
         let is_arm = self.conf.arch == ArchKind::Arm;
@@ -1102,7 +1379,7 @@ impl BlockScanner {
         let real_addr = if is_arm { addr & !1 } else { addr };
         if let Some(arm) = &ctx.arm {
             // track the decoding assumption of the block
-            let src_realaddr = match &rec.src {
+            let src_realaddr = match &rec.src() {
                 Some(src) => {
                     let a = src.addr & 0xFFFF_FFFE;
                     Self::py_set_contains(&arm.assumptions, a)?.then_some(Some(a))
@@ -1144,7 +1421,7 @@ impl BlockScanner {
             let mut nodecode_size = 1u64;
             // ud2 is decoded by VEX and counted towards the block size
             let snap = &self.snapshot.bind(py).get().inner;
-            if let Some(b) = snap.load_bytes(real_addr, irsb_size as usize)
+            if let Some(b) = snap.window(real_addr, irsb_size as usize)
                 && b.len() >= 2
                 && b[b.len() - 2..] == [0x0f, 0x0b]
             {
@@ -1172,7 +1449,7 @@ impl BlockScanner {
             && summary.instruction_addresses.contains(&nfa)
         {
             summary.size = ((if is_arm { nfa & !1 } else { nfa }) - real_addr) as u32;
-            summary.instruction_addresses.retain(|&a| a < nfa);
+            summary.instruction_addresses.retain(|a| *a < nfa);
             summary.data_refs.retain(|d| d.ins_addr < nfa);
             summary.exits.retain(|e| e.ins_addr < nfa);
             summary.next = NextExpr::Const(nfa);
@@ -1191,47 +1468,72 @@ impl BlockScanner {
         }
 
         // CFGNode(addr, size, ..., function_address=cur, irsb=summary, byte_string=<loader bytes>) + model.add_node
-        let ia = &summary.instruction_addresses;
-        let (ins_base, ins_sizes) = if ia.is_empty() {
-            (0, Vec::new())
-        } else {
-            let mut sizes = Vec::with_capacity(ia.len());
-            for w in ia.windows(2) {
-                let d = w[1].wrapping_sub(w[0]);
-                if d > 255 {
-                    return Err(PyTypeError::new_err(
-                        "instruction size does not fit in a byte",
-                    ));
-                }
-                sizes.push(d as u8);
-            }
-            sizes.push(0);
-            (ia[0], sizes)
-        };
-        let fields = NodeFields {
-            func: Some(cur),
-            ins_base,
-            ins_sizes,
-            thumb: is_thumb,
-            is_syscall: false,
-            no_ret: Some(false),
-            bytes_mode: BYTES_LOADER,
-            manual_bytes: None,
-            name: None,
-            simprocedure_name: None,
-            uses_x87_stack: Some(summary.uses_x87_stack),
-        };
+        self.scan_fields(summary, cur, is_thumb, None)?;
+        let fields = &self.scan_node;
         let size = summary.size as i64;
-        let id = self
-            .graph
-            .bind(py)
-            .get()
-            .add_model_node(addr, size, &fields)?;
+        let graph = self.graph.bind(py);
+        let node = |id| ScanNode {
+            id,
+            size: summary.size,
+            thumb: is_thumb,
+            ordinary: true,
+            x87: fields.uses_x87_stack,
+        };
+        let result = if self.conf.arch != ArchKind::X86
+            && ctx.progress.is_none()
+            && let Some(edge) = self.deferred(ctx, rec, cur)?
+        {
+            graph.get().with_scan_updates(py, |s| {
+                let target = node(s.add_node_rec(addr, size, fields)?.0);
+                s.set_block_id_node(target.id)?;
+                let status = edge.commit(py, s, target, self.conf.tracks_x87)?;
+                Ok((target, status))
+            })?
+        } else {
+            let target = node(graph.get().add_model_node(addr, size, fields)?);
+            (target, None)
+        };
         self.new_node_addrs.push(addr);
         if let Some(blocks) = &mut self.cfb_blocks {
             blocks.push((addr, lifted_size));
         }
-        Ok(Some(id))
+        Ok(Some(result))
+    }
+
+    /// A packed lift has already written the instruction sizes. All
+    /// other lifts derive them from the actual instruction addresses.
+    fn scan_fields(
+        &mut self,
+        summary: &LiftSummary,
+        cur: u64,
+        is_thumb: bool,
+        packed_base: Option<u64>,
+    ) -> PyResult<()> {
+        let fields = &mut self.scan_node;
+        fields.func = Some(cur);
+        fields.thumb = is_thumb;
+        fields.uses_x87_stack = Some(summary.uses_x87_stack);
+        if let Some(base) = packed_base {
+            fields.ins_base = base;
+            return Ok(());
+        }
+        let ia = &summary.instruction_addresses;
+        fields.ins_base = ia.first().copied().unwrap_or(0);
+        let ins_sizes = &mut fields.ins_sizes;
+        ins_sizes.clear();
+        for w in ia.windows(2) {
+            let d = w[1].wrapping_sub(w[0]);
+            if d > 255 {
+                return Err(PyTypeError::new_err(
+                    "instruction size does not fit in a byte",
+                ));
+            }
+            ins_sizes.push(d as u8);
+        }
+        if !ia.is_empty() {
+            ins_sizes.push(0);
+        }
+        Ok(())
     }
 
     /// The node spec and the flags of a node.
@@ -1279,17 +1581,42 @@ impl BlockScanner {
         Ok(())
     }
 
+    fn deferred<'a>(
+        &self,
+        ctx: &'a Ctx<'_>,
+        rec: &'a JobRec,
+        owner: u64,
+    ) -> PyResult<Option<crate::cfg::jobs::Deferred<'a>>> {
+        let py = ctx.cfg.py();
+        if !self.fn_ours || self.hooks.contains(py, rec.addr)? {
+            return Ok(None);
+        }
+        ctx.edge_refs
+            .deferred(py, self.graph.bind(py), rec, owner, |d, a| {
+                if d.is(&ctx.sim_procedures) {
+                    self.hooks.contains(py, a)
+                } else {
+                    d.contains(a)
+                }
+            })
+    }
+
     /// `cfg_job.apply_function_edges`
     fn apply_edges(&mut self, ctx: &Ctx<'_>, edges: &[FuncEdge]) -> PyResult<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
         let py = ctx.cfg.py();
         // an edge may create functions and node specs through Python
         let before = self.store.bind(py).shared()?.python_calls();
-        ScanState::apply_edges(
-            self.scan.bind(py),
-            &ctx.cfg,
-            edges,
-            Some((self.fn_ours, &self.hooks)),
-        )?;
+        let current;
+        let refs = if self.fn_ours {
+            &ctx.edge_refs
+        } else {
+            current = self.scan.bind(py).borrow().edge_refs(py)?;
+            &current
+        };
+        ScanState::apply_edges(self.scan.bind(py), &ctx.cfg, edges, refs)?;
         if !self.fn_ours || self.store.bind(py).shared()?.python_calls() != before {
             self.leave_python(ctx)?;
         }
@@ -1297,7 +1624,13 @@ impl BlockScanner {
     }
 
     /// One job, already planned; returns the jobs `_scan_block` returns.
-    fn commit(&mut self, ctx: &Ctx<'_>, rec: &JobRec, plan: Plan) -> PyResult<Vec<JobRec>> {
+    fn commit(
+        &mut self,
+        ctx: &Ctx<'_>,
+        rec: &JobRec,
+        plan: Plan,
+        entries: &mut Vec<JobRec>,
+    ) -> PyResult<()> {
         let py = ctx.cfg.py();
         match plan {
             Plan::Escape(_) => unreachable!(),
@@ -1305,27 +1638,60 @@ impl BlockScanner {
                 if let Some((a, s, sort)) = occupy {
                     Self::seg_occupy(ctx, a, s, sort)?;
                 }
-                Ok(Vec::new())
+                Ok(())
             }
-            Plan::Existing { cur, id, func } => {
-                let func = self.cxx_frame_handler3(ctx, rec.addr, id, func)?;
-                self.scan_tail(ctx, rec, cur, id, func, None)
+            Plan::Existing { cur, node, func } => {
+                let func = self.cxx_frame_handler3(ctx, rec.addr, node.id, func)?;
+                let py = ctx.cfg.py();
+                let graph = self.graph.bind(py);
+                let status = if self.conf.arch != ArchKind::X86
+                    && ctx.progress.is_none()
+                    && node.ordinary
+                    && let Some(edge) = self.deferred(ctx, rec, func)?
+                {
+                    graph
+                        .get()
+                        .with_scan_updates(py, |s| edge.commit(py, s, node, self.conf.tracks_x87))?
+                } else {
+                    None
+                };
+                self.scan_tail(ctx, rec, cur, node, func, status, None, entries)
             }
-            Plan::Extern { cur, id } => {
+            Plan::Extern { cur, procedure } => {
+                let (id, first) = match procedure {
+                    Procedure::Existing(id) => (id, None),
+                    Procedure::Import { name, no_ret } => {
+                        let fields = NodeFields {
+                            func: Some(cur),
+                            name: Some(name.clone()),
+                            simprocedure_name: Some(name),
+                            no_ret: Some(no_ret),
+                            uses_x87_stack: Some(false),
+                            ..Default::default()
+                        };
+                        let id = self
+                            .graph
+                            .bind(py)
+                            .get()
+                            .add_model_node(rec.addr, 0, &fields)?;
+                        self.new_node_addrs.push(rec.addr);
+                        (id, Some((no_ret, fields.name)))
+                    }
+                };
                 // _scan_procedure up to its traced check: CFG edge, function node, then the function edges
                 if let Some(SrcNode {
-                    node: NodeRef::Id(src_id),
+                    node: NodeRef::Id(src_id, _),
                     ..
-                }) = rec.src
+                }) = rec.src()
                 {
-                    self.graph.bind(py).get().add_edge(
+                    self.graph.bind(py).get()._record_edge(
                         py,
                         src_id,
                         id,
                         7,
                         Some(jk_name(rec.jumpkind)),
-                        rec.src_ins_addr,
-                        rec.src_stmt_idx,
+                        rec.src_ins_addr(),
+                        rec.src_stmt_idx(),
                     )?;
                 }
                 let (spec, flags) = self.node_spec(ctx, id)?;
@@ -1333,10 +1699,35 @@ impl BlockScanner {
                 self.with_functions(ctx, |me| {
                     RecoveryFunctions::add_scanned_node(me.store.bind(py), cur, spec, x87)
                 })?;
-                if !rec.func_edges.is_empty() {
-                    self.apply_edges(ctx, &rec.func_edges)?;
+                rec.with_edges(|edges| self.apply_edges(ctx, edges))?;
+                if let Some((no_ret, name)) = first {
+                    self.scan.bind(py).shared_mut()?.traced.insert(rec.addr);
+                    if rec.jumpkind == JK_BORING
+                        && let Some(src) = rec.src()
+                    {
+                        self.flush(ctx)?;
+                        let src = self.scan.bind(py).shared()?.resolve(py, src.node)?;
+                        self.call_cfg(ctx, |cfg| {
+                            cfg.call_method1(intern!(py, "_check_plt_stub"), (src, name))
+                                .map(drop)
+                        })?;
+                        self.count("hook:jump");
+                    }
+                    if no_ret {
+                        ctx.updated_nonreturning.as_ref().unwrap().add(cur)?;
+                        self.store
+                            .bind(py)
+                            .shared_mut()?
+                            .set_returning(cur, Some(false))?;
+                    } else {
+                        ctx.block_addrs_with_return.add(rec.addr)?;
+                        self.with_functions(ctx, |me| {
+                            RecoveryFunctions::add_return_from(me.store.bind(py), cur, spec)
+                        })?;
+                    }
+                    self.count("hook:import");
                 }
-                Ok(Vec::new())
+                Ok(())
             }
             Plan::Lifted {
                 cur,
@@ -1344,14 +1735,22 @@ impl BlockScanner {
                 next_func_addr,
                 next_func_adj,
             } => {
-                let Some(id) =
+                let Some((node, status)) =
                     self.create_node(ctx, rec, cur, &mut summary, next_func_addr, next_func_adj)?
                 else {
-                    return Ok(Vec::new());
+                    return Ok(());
                 };
-                let _ = py;
-                let func = self.cxx_frame_handler3(ctx, rec.addr, id, cur)?;
-                self.scan_tail(ctx, rec, cur, id, func, Some(*summary))
+                let func = self.cxx_frame_handler3(ctx, rec.addr, node.id, cur)?;
+                self.scan_tail(
+                    ctx,
+                    rec,
+                    cur,
+                    node,
+                    func,
+                    status,
+                    Some(&mut summary),
+                    entries,
+                )
             }
         }
     }
@@ -1361,7 +1760,7 @@ impl BlockScanner {
         if rec.jumpkind != JK_FAKERET {
             return Ok(false);
         }
-        let Some(callee) = rec.returning_source else {
+        let Some(callee) = rec.returning_source() else {
             return Ok(true);
         };
         let store = self.store.bind(py).shared()?;
@@ -1369,48 +1768,65 @@ impl BlockScanner {
     }
 
     /// `_scan_irsb` after `_generate_cfgnode`.
+    #[expect(clippy::too_many_arguments)]
     fn scan_tail(
         &mut self,
         ctx: &Ctx<'_>,
         rec: &JobRec,
         current_func_addr: u64,
-        id: u64,
+        node: ScanNode,
         function_addr: u64,
-        summary: Option<LiftSummary>,
-    ) -> PyResult<Vec<JobRec>> {
+        local: Option<Option<bool>>,
+        summary: Option<&mut LiftSummary>,
+        entries: &mut Vec<JobRec>,
+    ) -> PyResult<()> {
         let py = ctx.cfg.py();
         let addr = rec.addr;
         let scan = self.scan.bind(py).clone();
         let scan = &scan;
+        let id = node.id;
 
         // cfg_job.apply_function_edges
-        if !rec.func_edges.is_empty() {
-            self.apply_edges(ctx, &rec.func_edges)?;
+        if local.is_none() {
+            rec.with_edges(|edges| self.apply_edges(ctx, edges))?;
+            if let Some(src) = &rec.src() {
+                let NodeRef::Id(src_id, _) = src.node else {
+                    unreachable!()
+                };
+                self.graph.bind(py).get()._record_edge(
+                    py,
+                    src_id,
+                    id,
+                    7,
+                    Some(jk_name(rec.jumpkind)),
+                    rec.src_ins_addr(),
+                    rec.src_stmt_idx(),
+                )?;
+            }
         }
 
-        // _graph_add_edge
-        if let Some(src) = &rec.src {
-            let NodeRef::Id(src_id) = src.node else {
-                unreachable!()
+        let returning = if let Some(known) = local {
+            known
+        } else {
+            // The plan already read this block, including the x87 flag.
+            // Re-check hooks after edge callbacks and defer special nodes.
+            let (spec, x87) = if node.ordinary
+                && self.conf.arch != ArchKind::X86
+                && ctx.progress.is_none()
+                && !self.is_hooked(ctx, addr)?
+            {
+                ((NodeKind::Block, addr, node.size, node.thumb), node.x87)
+            } else {
+                let (spec, flags) = self.node_spec(ctx, id)?;
+                (spec, uses_x87_stack_of(flags))
             };
-            self.graph.bind(py).get().add_edge(
-                py,
-                src_id,
-                id,
-                7,
-                Some(jk_name(rec.jumpkind)),
-                rec.src_ins_addr,
-                rec.src_stmt_idx,
-            )?;
-        }
-
-        // _function_add_node
-        let (spec, flags) = self.node_spec(ctx, id)?;
-        // _function_add_x87_node
-        let x87 = self.conf.tracks_x87.then(|| uses_x87_stack_of(flags));
-        let returning = self.with_functions(ctx, |me| {
-            RecoveryFunctions::add_scanned_node(me.store.bind(py), function_addr, spec, x87)
-        })?;
+            RecoveryFunctions::add_scanned_node(
+                self.store.bind(py),
+                function_addr,
+                spec,
+                self.conf.tracks_x87.then_some(x87),
+            )?
+        };
         if returning != Some(true)
             && let Some(set) = &ctx.updated_nonreturning
             && self.nonret_added.insert(function_addr)
@@ -1443,35 +1859,56 @@ impl BlockScanner {
         let traced = !scan.borrow_mut().traced.insert(real_addr);
         if traced {
             if rec.jumpkind == JK_BORING {
-                return self.resolve_call_again(ctx, addr, id, function_addr);
+                entries.extend(self.resolve_call_again(ctx, addr, id, function_addr)?);
             }
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let Some(mut summary) = summary else {
-            return Ok(Vec::new());
+        let Some(summary) = summary else {
+            return Ok(());
         };
 
-        self.block_arch_specific(ctx, addr, id, function_addr, rec.gp, &mut summary)?;
-        let summary = &summary;
-
-        let block = Block {
-            addr,
-            id,
-            size: summary.size as u64,
-            ins_count: summary.instruction_addresses.len(),
-            last_ins: summary.instruction_addresses.last().copied(),
-            func: function_addr,
-            summary,
-        };
+        self.block_arch_specific(ctx, addr, id, function_addr, rec.gp(), summary)?;
+        let block = Block::new(addr, id, function_addr, summary);
 
         if self.conf.collect_data_ref && !summary.data_refs.is_empty() {
             self.process_data_refs(ctx, summary)?;
         }
 
-        // successors
-        let mut succs: Vec<Succ> = summary
+        self.create_successors(ctx, block, entries)
+    }
+
+    fn create_successors(
+        &mut self,
+        ctx: &Ctx<'_>,
+        block: Block<'_>,
+        entries: &mut Vec<JobRec>,
+    ) -> PyResult<()> {
+        let py = ctx.cfg.py();
+        let addr = block.addr;
+        let summary = block.summary;
+        let is_arm = self.conf.arch == ArchKind::Arm;
+        let real_addr = if is_arm { addr & !1 } else { addr };
+
+        // Most ordinary blocks have only the default successor. Let the
+        // same job creator consume that edge directly from the stack.
+        let default_ins = summary.block_branch_ins_addr(self.conf.branch_delay_slot);
+        let default = Succ {
+            stmt_idx: DEFAULT_STATEMENT,
+            ins_addr: default_ins,
+            target: match summary.next {
+                NextExpr::Const(v) => Some(v),
+                _ => None,
+            },
+            jk: jk_from_vex(summary.jumpkind),
+        };
+        let exception = addr
+            .checked_add(summary.size as u64)
+            .and_then(|end| self.conf.exc_by_end.get(&end));
+        if !is_arm && summary.exits.is_empty() && exception.is_none() {
+            return self.create_jobs(ctx, &block, std::slice::from_ref(&default), 0, entries);
+        }
+        let mut succs: Successors = summary
             .conditional_successors(self.conf.branch_delay_slot, is_arm)
-            .into_iter()
             .map(|s| Succ {
                 stmt_idx: s.stmt_idx as i64,
                 ins_addr: Some(s.ins_addr),
@@ -1479,18 +1916,8 @@ impl BlockScanner {
                 jk: jk_from_vex(s.jumpkind),
             })
             .collect();
-        let default_ins = summary.block_branch_ins_addr(self.conf.branch_delay_slot);
-        let next = match summary.next {
-            NextExpr::Const(v) => Some(v),
-            _ => None,
-        };
-        succs.push(Succ {
-            stmt_idx: DEFAULT_STATEMENT,
-            ins_addr: default_ins,
-            target: next,
-            jk: jk_from_vex(summary.jumpkind),
-        });
-        if let Some(handler) = self.conf.exc_by_end.get(&(addr + summary.size as u64)) {
+        succs.push(default);
+        if let Some(handler) = exception {
             succs.push(Succ {
                 stmt_idx: DEFAULT_STATEMENT,
                 ins_addr: default_ins,
@@ -1503,10 +1930,9 @@ impl BlockScanner {
             succs = self.arm_post_process_successors(ctx, &block, succs)?;
         }
 
-        let mut entries = Vec::new();
         for i in 0..succs.len() {
             let n = entries.len();
-            self.create_jobs(ctx, &block, &succs, i, &mut entries)?;
+            self.create_jobs(ctx, &block, &succs, i, entries)?;
             if let Some(arm) = &ctx.arm {
                 for e in &entries[n..] {
                     if e.jumpkind == JK_BORING || e.jumpkind == JK_FAKERET {
@@ -1520,7 +1946,7 @@ impl BlockScanner {
                 }
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     /// `CFGFast._mips_determine_function_gp` from the lift-time scan; None when Python must decide.
@@ -1610,6 +2036,38 @@ impl BlockScanner {
         Ok(addr)
     }
 
+    fn frame_test(
+        &self,
+        py: Python<'_>,
+        addr: u64,
+        size: u32,
+        addresses: impl Iterator<Item = u64>,
+    ) -> (bool, Option<bool>) {
+        // capstone finds `mov ebp/rbp, esp/rsp` or `lea ebp/rbp, [esp/rsp ...]` only where these opcode/ModRM
+        // pairs occur; without one, the answer is True without disassembling. Otherwise the Rust decoder
+        // decides, and capstone where the decoder is unsure.
+        // decided: None when only capstone can tell
+
+        let snap = &self.snapshot.bind(py).get().inner;
+        match snap.window(addr, size as usize) {
+            Some(bytes) => {
+                let candidate = x86_frame::has_frame_pair(&bytes);
+                let decided = if candidate {
+                    x86_frame::check_frame(
+                        &bytes,
+                        addr,
+                        addresses,
+                        self.conf.arch == ArchKind::Amd64,
+                    )
+                } else {
+                    Some(true)
+                };
+                (candidate, decided)
+            }
+            None => (true, None),
+        }
+    }
+
     /// `_process_block_arch_specific`
     fn block_arch_specific(
         &mut self,
@@ -1632,7 +2090,7 @@ impl BlockScanner {
             self.store
                 .bind(py)
                 .shared_mut()?
-                .info_set(func, "get_pc", ebx.as_any())?;
+                .info_set(func, "get_pc".to_owned(), ebx.as_any())?;
         }
         match self.conf.arch {
             ArchKind::Amd64 | ArchKind::X86 => {
@@ -1652,35 +2110,12 @@ impl BlockScanner {
                 // pairs occur; without one, the answer is True without disassembling. Otherwise the Rust decoder
                 // decides, and capstone where the decoder is unsure.
                 // decided: None when only capstone can tell
-                let (candidate, decided) = {
-                    let snap = &self.snapshot.bind(py).get().inner;
-                    match snap.load_bytes(addr, size as usize) {
-                        Some(bytes) => {
-                            let candidate = bytes.windows(2).any(|w| {
-                                matches!(
-                                    (w[0], w[1]),
-                                    (0x89, 0xE5)
-                                        | (0x8B, 0xEC)
-                                        | (0x8D, 0x2C)
-                                        | (0x8D, 0x6C)
-                                        | (0x8D, 0xAC)
-                                )
-                            });
-                            let decided = if candidate {
-                                x86_frame::bp_as_gpr(
-                                    &bytes,
-                                    addr,
-                                    &summary.instruction_addresses,
-                                    self.conf.arch == ArchKind::Amd64,
-                                )
-                            } else {
-                                Some(true)
-                            };
-                            (candidate, decided)
-                        }
-                        None => (true, None),
-                    }
-                };
+                let (candidate, decided) = self.frame_test(
+                    py,
+                    addr,
+                    summary.size,
+                    summary.instruction_addresses.iter().copied(),
+                );
                 let bp_as_gpr = match decided {
                     Some(v) => {
                         if candidate {
@@ -1696,11 +2131,11 @@ impl BlockScanner {
                         })?
                     }
                 };
-                let v = PyBool::new(py, bp_as_gpr).to_owned();
                 self.store
                     .bind(py)
                     .shared_mut()?
-                    .info_set(func, "bp_as_gpr", v.as_any())?;
+                    .rec_mut(func)?
+                    .set_bp_as_gpr(bp_as_gpr);
                 Ok(())
             }
             ArchKind::Mips => {
@@ -1728,17 +2163,18 @@ impl BlockScanner {
                     };
                     if let Some(v) = gp {
                         let v = v.into_pyobject(py)?;
-                        self.store
-                            .bind(py)
-                            .shared_mut()?
-                            .info_set(func, "gp", v.as_any())?;
+                        self.store.bind(py).shared_mut()?.info_set(
+                            func,
+                            "gp".to_owned(),
+                            v.as_any(),
+                        )?;
                     }
                     return Ok(());
                 }
                 // symbolic stepping in Python
                 self.count("callback:mips_gp");
                 self.enter_python(ctx, true)?;
-                let irsb = Py::new(py, summary.clone())?;
+                let irsb = self.callback_summary(py, summary)?;
                 let cfg_node = self.resolver.bind(py).call1((id,))?;
                 let kwargs = PyDict::new(py);
                 kwargs.set_item(intern!(py, "caller_gp"), job_gp)?;
@@ -1771,7 +2207,7 @@ impl BlockScanner {
                 }
                 self.count("callback:arm_arch_specific");
                 self.enter_python(ctx, true)?;
-                let irsb = Py::new(py, summary.clone())?;
+                let irsb = self.callback_summary(py, summary)?;
                 let cfg_node = self.resolver.bind(py).call1((id,))?;
                 ctx.cfg.call_method1(
                     intern!(py, "_process_block_arch_specific"),
@@ -1791,16 +2227,32 @@ impl BlockScanner {
 
     fn process_data_refs(&mut self, ctx: &Ctx<'_>, s: &LiftSummary) -> PyResult<()> {
         let py = ctx.cfg.py();
+        let assumption = match &ctx.arm {
+            Some(arm) => Some(
+                arm.assumptions
+                    .call_method1(intern!(py, "get"), (s.addr & !1,))?,
+            )
+            .filter(|a| !a.is_none()),
+            None => None,
+        };
+        self.record_refs(ctx, s, ctx.seg_list.shared_mut()?, assumption)
+            .map(drop)
+    }
+
+    /// Keep a single, exclusive segment view through the ordered scan.
+    /// Only the ARM handlers can call back while recording references.
+    fn record_refs<'py>(
+        &mut self,
+        ctx: &Ctx<'py>,
+        s: &LiftSummary,
+        mut segments: PyRefMut<'py, SegmentList>,
+        assumption: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<PyRefMut<'py, SegmentList>> {
+        let py = ctx.cfg.py();
         let max_addr: i128 = if self.conf.bits == 32 {
             0xFFFF_FFFF
         } else {
             0xFFFF_FFFF_FFFF_FFFF
-        };
-        let assumption = match &ctx.arm {
-            Some(arm) => arm
-                .assumptions
-                .call_method1(intern!(py, "get"), (s.addr & !1,))?,
-            None => py.None().into_bound(py),
         };
         for r in &s.data_refs {
             if r.data_addr as i128 + r.data_size as i128 > max_addr {
@@ -1813,7 +2265,8 @@ impl BlockScanner {
                 (ts, false)
             };
             self.add_data_reference(
-                ctx,
+                py,
+                &segments,
                 s.addr,
                 r.stmt_idx as i64,
                 r.ins_addr,
@@ -1821,18 +2274,15 @@ impl BlockScanner {
                 Some(r.data_size as i64),
                 dt,
             )?;
-            let occupied = ctx.seg_list.shared()?.is_occupied(r.data_addr);
-            if !occupied && r.data_size != 0 {
-                let exec = is_store && {
-                    let sweep = self.sweep.bind(py).borrow();
-                    addr_in_regions(&sweep.inner.exec_regions, r.data_addr)
-                };
+            if r.data_size != 0 && !segments.is_occupied(r.data_addr) {
+                let exec = is_store && addr_in_regions(&self.regions.exec_regions, r.data_addr);
                 if !exec {
                     if r.data_size < 0 {
                         return Err(PyTypeError::new_err("negative data reference size"));
                     }
-                    Self::seg_occupy(ctx, r.data_addr, r.data_size as u64, SORT_UNKNOWN)?;
-                    if !assumption.is_none() {
+                    segments.occupy_borrowed(r.data_addr, r.data_size as u64, Some(SORT_UNKNOWN));
+                    if let Some(assumption) = &assumption {
+                        drop(segments);
                         self.call_py(ctx, |_| {
                             assumption
                                 .call_method1(
@@ -1841,14 +2291,17 @@ impl BlockScanner {
                                 )
                                 .map(drop)
                         })?;
+                        segments = ctx.seg_list.shared_mut()?;
                     }
                 }
             }
             if self.conf.arch == ArchKind::Arm && r.data_size as i64 == self.conf.arch_bytes {
+                drop(segments);
                 self.arm_inlined_data(ctx, s.addr, r)?;
+                segments = ctx.seg_list.shared_mut()?;
             }
         }
-        Ok(())
+        Ok(segments)
     }
 
     /// `_process_irsb_data_ref_inlined_data`: ARM literal-pool pointers.
@@ -1878,7 +2331,8 @@ impl BlockScanner {
             && sec2.is_readable
         {
             self.add_data_reference(
-                ctx,
+                py,
+                &*ctx.seg_list.shared()?,
                 irsb_addr,
                 r.stmt_idx as i64,
                 r.ins_addr,
@@ -1912,7 +2366,8 @@ impl BlockScanner {
             && sec3.is_readable
         {
             self.add_data_reference(
-                ctx,
+                py,
+                &*ctx.seg_list.shared()?,
                 irsb_addr,
                 r.stmt_idx as i64,
                 actual_ref_ins_addr,
@@ -1929,8 +2384,8 @@ impl BlockScanner {
         &mut self,
         ctx: &Ctx<'_>,
         b: &Block<'_>,
-        succs: Vec<Succ>,
-    ) -> PyResult<Vec<Succ>> {
+        succs: Successors,
+    ) -> PyResult<Successors> {
         let py = ctx.cfg.py();
         let mut succs = succs;
         if b.addr % 2 == 1 {
@@ -1940,7 +2395,7 @@ impl BlockScanner {
                 && let Some(last) = b.last_ins
                 && succs.iter().all(|t| t.ins_addr == Some(last))
             {
-                let filtered: Vec<Succ> = succs
+                let filtered: Successors = succs
                     .iter()
                     .copied()
                     .filter(|t| {
@@ -1961,7 +2416,7 @@ impl BlockScanner {
                 for (i, t) in succs.iter().enumerate() {
                     all.append((t.stmt_idx, t.ins_addr, t.target, jk_name(t.jk), i))?;
                 }
-                let irsb = Py::new(py, b.summary.clone())?;
+                let irsb = self.callback_summary(py, b.summary)?;
                 let kept: Vec<usize> = ctx
                     .cfg
                     .call_method1(intern!(py, "_rust_post_process_successors"), (irsb, all))?
@@ -1983,20 +2438,68 @@ impl BlockScanner {
             .collect())
     }
 
+    /// Build both ordered batches directly in their worker format.
+    fn buffer_xref(&mut self, x: XRec, memory: bool) {
+        // All scanner records are Offset references. XRefManager keeps
+        // the first record for an instruction/destination pair.
+        if !self
+            .data_refs
+            .last()
+            .is_some_and(|prev| prev.ins_addr == x.ins_addr && prev.dst == x.dst)
+        {
+            self.data_refs.push(x);
+        }
+        // An ARM literal pool load does not reference the data itself.
+        let pool_load = self.conf.arch == ArchKind::Arm
+            && ((x.block_addr & 1 == 1 && x.dst == (x.ins_addr & !1).wrapping_add(4))
+                || x.dst == x.ins_addr.wrapping_add(8));
+        if memory && !pool_load {
+            // The instruction map keeps just the final
+            // destination. Fold consecutive assignments before dispatch.
+            if let Some((addr, dst)) = self.insn_refs.last_mut()
+                && *addr == x.ins_addr
+            {
+                *dst = x.dst;
+                return;
+            }
+            self.insn_refs.push((x.ins_addr, x.dst));
+        }
+    }
+
     /// `_add_data_reference`, minus the stores that `flush` writes.
     #[expect(clippy::too_many_arguments)]
     fn add_data_reference(
         &mut self,
-        ctx: &Ctx<'_>,
+        py: Python<'_>,
+        segments: &SegmentList,
         irsb_addr: u64,
         stmt_idx: i64,
         ins_addr: u64,
         data_addr: u64,
         data_size: Option<i64>,
-        data_type: &str,
+        data_type: &'static str,
     ) -> PyResult<()> {
-        let py = ctx.cfg.py();
         let snap = &self.snapshot.bind(py).get().inner;
+        let xref = XRec::offset(ins_addr, irsb_addr, stmt_idx as i32, data_addr);
+        // Loadability comes from an immutable snapshot. The first sort
+        // wins within a batch, even if the segment is reclassified later.
+        let slot =
+            (data_addr ^ (data_addr >> 7) ^ (data_addr >> 13)) as usize % RECENT_DESTINATIONS;
+        if self.recent_memory[slot] == Some(data_addr) {
+            self.buffer_xref(xref, true);
+            return Ok(());
+        }
+        let entry = match self.destinations.entry(data_addr) {
+            indexmap::map::Entry::Occupied(e) => {
+                let memory = matches!(e.get(), Destination::Memory(..));
+                if memory {
+                    self.recent_memory[slot] = Some(data_addr);
+                }
+                self.buffer_xref(xref, memory);
+                return Ok(());
+            }
+            indexmap::map::Entry::Vacant(e) => e,
+        };
         // loader.find_loadable_containing
         let loadable = match snap.find_object_containing(data_addr, false) {
             None => false,
@@ -2015,37 +2518,53 @@ impl BlockScanner {
             if let Some(main) = snap.objects.iter().find(|o| o.is_main) {
                 for seg in &main.segments {
                     if seg.vaddr.wrapping_add(seg.memsize) == data_addr {
-                        self.data_refs.push(DataRefRec::SegmentBoundary(
-                            irsb_addr, stmt_idx, ins_addr, data_addr,
-                        ));
+                        entry.insert(Destination::SegmentBoundary);
+                        self.buffer_xref(xref, false);
                         break;
                     }
                 }
             }
             return Ok(());
         }
-        let mut sort: Option<String> = Some(data_type.to_owned());
-        if data_type == SORT_INTEGER || data_type == SORT_UNKNOWN {
-            let seg = ctx.seg_list.shared()?;
-            if seg.is_occupied(data_addr) {
-                let existing = seg.occupied_by_sort(data_addr);
-                if let Some(e) = existing
-                    && e != SORT_UNKNOWN
-                    && self.conf.memory_data_sorts.contains(&e)
-                {
-                    sort = Some(e);
-                }
-            }
+        let mut sort = Cow::Borrowed(data_type);
+        if matches!(data_type, SORT_INTEGER | SORT_UNKNOWN)
+            && let Some(existing) = segments.sort_at(data_addr)
+            && existing != SORT_UNKNOWN
+            && self.conf.memory_data_sorts.contains(existing)
+        {
+            sort = Cow::Owned(existing.to_owned());
         }
-        self.data_refs.push(DataRefRec::Memory(
-            irsb_addr, stmt_idx, ins_addr, data_addr, data_size, sort,
-        ));
+        entry.insert(Destination::Memory(data_size, sort));
+        self.recent_memory[slot] = Some(data_addr);
+        self.buffer_xref(xref, true);
         Ok(())
     }
 
     // ------------------------------------------------------------------------------------------------------------
     // Jobs
     // ------------------------------------------------------------------------------------------------------------
+
+    fn callback_summary(&self, py: Python<'_>, s: &LiftSummary) -> PyResult<Py<LiftSummary>> {
+        if !s.projected {
+            return Py::new(py, s.clone());
+        }
+        let lifter = self.lifter.borrow(py);
+        let lock = lifter.lock.bind(py);
+        lock.call_method0(intern!(py, "acquire"))?;
+        let result = lifter.core.lift_block(
+            s.addr,
+            s.size as i64,
+            &[],
+            &LiftOptions::cfgfast_main(self.conf.fold_ro_const_loads),
+        );
+        lock.call_method0(intern!(py, "release"))?;
+        Py::new(
+            py,
+            result.map_err(|e| {
+                PyTypeError::new_err(format!("cannot restore block at {:#x}: {e:?}", s.addr))
+            })?,
+        )
+    }
 
     /// Hands one successor to `CFGFast._create_jobs`.
     fn create_jobs_py(
@@ -2083,7 +2602,7 @@ impl BlockScanner {
         for t in succs {
             all.append((t.stmt_idx, t.ins_addr, t.target, jk_name(t.jk)))?;
         }
-        let irsb = Py::new(py, b.summary.clone())?;
+        let irsb = self.callback_summary(py, b.summary)?;
         let cfg_node = self.resolver.bind(py).call1((b.id,))?;
         let jobs = ctx.cfg.call_method1(
             intern!(py, "_create_jobs"),
@@ -2127,7 +2646,7 @@ impl BlockScanner {
         self.enter_python(ctx, true)?;
         let t0 = Instant::now();
         let py = ctx.cfg.py();
-        let irsb = Py::new(py, b.summary.clone())?;
+        let irsb = self.callback_summary(py, b.summary)?;
         let cfg_node = self.resolver.bind(py).call1((b.id,))?;
         let jobs = ctx.cfg.call_method1(
             intern!(py, "_create_job_call"),
@@ -2311,22 +2830,13 @@ impl BlockScanner {
                         // a function thunk is at the start of its function
                         target_func_addr = t;
                     }
-                    let edge = FuncEdge::Transition {
-                        src: Some(b.src()),
-                        dst_addr: t,
-                        src_func_addr: b.func,
-                        to_outside,
-                        dst_func_addr: Some(target_func_addr),
-                        stmt_idx: Some(s.stmt_idx),
-                        ins_addr: s.ins_addr,
-                        is_exception: false,
-                    };
+                    let edge = DeferredEdges::transition(b.func, to_outside, false, None);
                     let mut job = JobRec::new(t, target_func_addr, jk);
-                    job.last_addr = Some(t);
-                    job.src = Some(b.src());
-                    job.src_stmt_idx = Some(s.stmt_idx);
-                    job.src_ins_addr = s.ins_addr;
-                    job.func_edges = vec![edge];
+                    job.set_last_addr(Some(t));
+                    job.set_src(Some(b.src()));
+                    job.set_src_stmt_idx(Some(s.stmt_idx));
+                    job.set_src_ins_addr(s.ins_addr);
+                    job.func_edges = edge;
                     out.push(job);
                 }
                 Ok(true)
@@ -2336,7 +2846,7 @@ impl BlockScanner {
             } => {
                 self.count("ijr:unresolved");
                 self.enter_python(ctx, true)?;
-                let irsb = Py::new(py, b.summary.clone())?;
+                let irsb = self.callback_summary(py, b.summary)?;
                 let cfg_node = self.resolver.bind(py).call1((b.id,))?;
                 let jobs = ctx.cfg.call_method1(
                     intern!(py, "_ijr_unresolved_jump"),
@@ -2437,22 +2947,13 @@ impl BlockScanner {
                         // a function thunk is at the start of its function
                         target_func_addr = t;
                     }
-                    let edge = FuncEdge::Transition {
-                        src: Some(b.src()),
-                        dst_addr: t,
-                        src_func_addr: b.func,
-                        to_outside,
-                        dst_func_addr: Some(target_func_addr),
-                        stmt_idx: Some(s.stmt_idx),
-                        ins_addr: s.ins_addr,
-                        is_exception: false,
-                    };
+                    let edge = DeferredEdges::transition(b.func, to_outside, false, None);
                     let mut job = JobRec::new(t, target_func_addr, jk);
-                    job.last_addr = Some(t);
-                    job.src = Some(b.src());
-                    job.src_stmt_idx = Some(s.stmt_idx);
-                    job.src_ins_addr = s.ins_addr;
-                    job.func_edges = vec![edge];
+                    job.set_last_addr(Some(t));
+                    job.set_src(Some(b.src()));
+                    job.set_src_stmt_idx(Some(s.stmt_idx));
+                    job.set_src_ins_addr(s.ins_addr);
+                    job.func_edges = edge;
                     out.push(job);
                 }
             }
@@ -2464,25 +2965,22 @@ impl BlockScanner {
                 {
                     let (to_outside, target_func_addr) =
                         self.branching_to_outside(ctx, b, t, jk, succs.len(), false)?;
-                    let edge = FuncEdge::Transition {
-                        src: Some(b.src()),
-                        dst_addr: t,
-                        src_func_addr: b.func,
-                        to_outside,
-                        dst_func_addr: Some(target_func_addr),
-                        stmt_idx: Some(s.stmt_idx),
-                        ins_addr: s.ins_addr,
-                        is_exception: jk == JK_EXCEPTION,
-                    };
+                    let edge =
+                        DeferredEdges::transition(b.func, to_outside, jk == JK_EXCEPTION, None);
                     let mut job = JobRec::new(t, target_func_addr, jk);
-                    job.last_addr = Some(b.addr);
-                    job.src = Some(b.src());
-                    job.src_ins_addr = s.ins_addr;
-                    job.src_stmt_idx = Some(s.stmt_idx);
-                    job.func_edges = vec![edge];
+                    job.set_last_addr(Some(b.addr));
+                    job.set_src(Some(b.src()));
+                    job.set_src_ins_addr(s.ins_addr);
+                    job.set_src_stmt_idx(Some(s.stmt_idx));
+                    job.func_edges = edge;
                     out.push(job);
                 } else if jk == JK_CALL || is_syscall {
                     if is_syscall {
+                        if let Some(job) = self.nonreturning_interrupt(ctx, b, &s)? {
+                            self.count("ijr:nonreturning_interrupt");
+                            out.push(job);
+                            return Ok(());
+                        }
                         return self.create_jobs_py(ctx, b, succs, i, "syscall", out);
                     }
                     return self.direct_call(ctx, b, succs, i, t, jk, false, out);
@@ -2490,6 +2988,85 @@ impl BlockScanner {
             }
         }
         Ok(())
+    }
+
+    /// SimWindows exposes its interrupt handler through a live dictionary.
+    /// Once its factory has run and the handler is known not to return,
+    /// the normal call builder only emits a single syscall edge. Resolve
+    /// the site with the configured chain, including the full IR checks.
+    fn nonreturning_interrupt(
+        &mut self,
+        ctx: &Ctx<'_>,
+        b: &Block<'_>,
+        s: &Succ,
+    ) -> PyResult<Option<JobRec>> {
+        let (SyscallCheck::Dict(handlers), Some(h)) = (&self.conf.syscall, &self.ijr) else {
+            return Ok(None);
+        };
+        let py = ctx.cfg.py();
+        let handlers = handlers.bind(py);
+        if self.conf.arch != ArchKind::Amd64
+            || !b.summary.exits.is_empty()
+            || jk_name(s.jk) != "Ijk_Sys_int"
+            || handlers.len() != 1
+            || h.indirect_jumps.bind(py).contains(b.addr)?
+            || !ctx
+                .cfg
+                .getattr(intern!(py, "_ijr_chain"))?
+                .is(h.chain.bind(py))
+        {
+            return Ok(None);
+        }
+        let Some((key, _)) = handlers.iter().next() else {
+            return Ok(None);
+        };
+        let Ok(target) = key.extract::<u64>() else {
+            return Ok(None);
+        };
+        {
+            let store = self.store.borrow(py);
+            if !store
+                .lookup(target)
+                .is_some_and(|f| f.is_syscall && f.returning == Some(false))
+                || !store.lookup(b.func).is_some_and(|f| !f.info_contains("gp"))
+            {
+                return Ok(None);
+            }
+        }
+        let chain = h.chain.clone_ref(py);
+        let r = self.call_py(ctx, |_| {
+            chain.bind(py).try_borrow_mut()?.scan_timeless(
+                py,
+                &ctx.cfg,
+                b.addr,
+                b.func,
+                b.summary.jumpkind,
+                b.size as u32,
+                Some(&b.summary.instruction_addresses),
+            )
+        })?;
+        if !matches!(r, TimelessScan::Resolved {
+            ref targets, predecessor_dependent: false, through_t9: false
+        } if targets.as_slice() == [target])
+        {
+            return Ok(None);
+        }
+        let mut job = JobRec::new(target, target, s.jk);
+        job.syscall = true;
+        job.set_src(Some(b.src()));
+        job.set_last_addr(Some(b.addr));
+        job.set_src_ins_addr(s.ins_addr);
+        job.set_src_stmt_idx(Some(s.stmt_idx));
+        job.func_edges = DeferredEdges::Explicit(Box::new([crate::cfg::jobs::FuncEdge::Call {
+            src: job.src(),
+            dst_addr: target,
+            ret_addr: Some(b.addr + b.size),
+            src_func_addr: b.func,
+            syscall: true,
+            stmt_idx: Some(s.stmt_idx),
+            ins_addr: s.ins_addr,
+        }]));
+        Ok(Some(job))
     }
 
     /// `_create_job_call` for a call with a known target, or Python when the callee needs it: `_create_jobs` for the
@@ -2508,74 +3085,68 @@ impl BlockScanner {
     ) -> PyResult<()> {
         let py = ctx.cfg.py();
         let s = succs[i];
-        {
+        let fallback = |this: &mut Self, reason: &str, out: &mut Vec<JobRec>| {
+            if call_py {
+                this.create_job_call_py(ctx, b, &s, t, jk, reason, out)
+            } else {
+                this.create_jobs_py(ctx, b, succs, i, reason, out)
+            }
+        };
+        if self.is_hooked(ctx, t)? {
+            if !self.conf.extern_jobs
+                || !self.fn_ours
+                || self.hooks.dynamic_ret(py, t)? != Some(false)
             {
-                {
-                    if self.is_hooked(ctx, t)? && !self.hooked_callee_known(ctx, t)? {
-                        if call_py {
-                            return self.create_job_call_py(
-                                ctx,
-                                b,
-                                &s,
-                                t,
-                                jk,
-                                "hooked_callee",
-                                out,
-                            );
-                        }
-                        return self.create_jobs_py(ctx, b, succs, i, "hooked_callee", out);
-                    }
-                    let (exists, is_plt, returning, gp) = {
-                        let store = self.store.bind(py).shared()?;
-                        let exists = store.contains(t);
-                        let is_plt = exists && store.is_plt(t)?;
-                        let returning = if exists { store.returning(t)? } else { None };
-                        let gp = if store.info_contains(b.func, "gp")? {
-                            match store.info_int(b.func, "gp")? {
-                                Some(v) if v >= 0 => Some(v as u64),
-                                _ => None,
-                            }
-                            .map(Some)
-                        } else {
-                            Some(None)
-                        };
-                        (exists, is_plt, returning, gp)
-                    };
-                    if is_plt && self.plt_dynamic_ret_target(ctx, t)? {
-                        if call_py {
-                            return self.create_job_call_py(
-                                ctx,
-                                b,
-                                &s,
-                                t,
-                                jk,
-                                "plt_dynamic_ret",
-                                out,
-                            );
-                        }
-                        return self.create_jobs_py(ctx, b, succs, i, "plt_dynamic_ret", out);
-                    }
-                    let Some(gp) = gp else {
-                        if call_py {
-                            return self.create_job_call_py(ctx, b, &s, t, jk, "gp", out);
-                        }
-                        return self.create_jobs_py(ctx, b, succs, i, "gp", out);
-                    };
-                    self.create_job_call(ctx, b, &s, t, jk, gp, exists, returning, out)?;
-                }
+                return fallback(self, "hooked_callee", out);
+            }
+            if !self.store.bind(py).shared()?.contains(t) {
+                // As in _create_job_call, create the callee before deciding
+                // whether its caller has a pending fake return.
+                self.flush(ctx)?;
+                self.with_functions(ctx, |me| {
+                    RecoveryFunctions::ensure_function(me.store.bind(py), t, false)
+                })?;
+                self.count("hook:factory");
             }
         }
+        let (is_plt, returning, gp) = {
+            let store = self.store.bind(py).shared()?;
+            // A missing callee and one with an undecided return status
+            // both get the same pending fake return.
+            let callee = store.lookup(t);
+            let gp = match store.rec(b.func)?.info().get("gp") {
+                None => Some(None),
+                Some(InfoValue::Int(v)) if *v >= 0 => Some(Some(*v as u64)),
+                Some(InfoValue::Bool(v)) => Some(Some(u64::from(*v))),
+                _ => None,
+            };
+            (
+                callee.is_some_and(|f| f.is_plt),
+                callee.and_then(|f| f.returning),
+                gp,
+            )
+        };
+        if is_plt && self.plt_dynamic_ret_target(ctx, t)? {
+            return fallback(self, "plt_dynamic_ret", out);
+        }
+        let Some(gp) = gp else {
+            return fallback(self, "gp", out);
+        };
+        let job = Self::direct_job(b, &s, t, jk, gp, usize::MAX);
+        Self::prepare_return(&mut self.scan.borrow_mut(ctx.cfg.py()), b, &job, returning);
+        out.push(job);
         Ok(())
     }
 
-    /// Whether a call to the hooked address `t` needs nothing from Python: the callee function exists and its
-    /// procedure does not decide at the call site whether it returns.
-    fn hooked_callee_known(&self, ctx: &Ctx<'_>, t: u64) -> PyResult<bool> {
-        let py = ctx.cfg.py();
-        if !self.store.bind(py).shared()?.contains(t) {
-            return Ok(false);
-        }
-        Ok(self.hooks.dynamic_ret(py, t)? == Some(false))
+    fn folded_target(summary: &LiftSummary) -> Option<u64> {
+        let NextExpr::Tmp(next_tmp) = summary.next else {
+            return None;
+        };
+        summary
+            .const_vals
+            .iter()
+            .find(|cv| cv.tmp as i64 == next_tmp as i64)
+            .map(|cv| cv.value)
     }
 
     /// `_resolve_const_folded_next`: the default-exit target constant-folded from a read-only region at lift time.
@@ -2594,10 +3165,7 @@ impl BlockScanner {
         else {
             return Ok(None);
         };
-        let exec = {
-            let sweep = self.sweep.bind(ctx.cfg.py()).borrow();
-            addr_in_regions(&sweep.inner.exec_regions, cv.value)
-        };
+        let exec = addr_in_regions(&self.regions.exec_regions, cv.value);
         if exec || self.is_hooked(ctx, cv.value)? {
             Ok(Some(cv.value))
         } else {
@@ -2611,7 +3179,7 @@ impl BlockScanner {
         let py = ctx.cfg.py();
         let target = {
             let store = self.store.bind(py).shared()?;
-            let g = store.funcs[&plt_addr].graph.bind(py).shared()?;
+            let g = store.rec(plt_addr)?.graph.try_borrow(py)?;
             if g.number_of_edges() != 1 {
                 return Ok(false);
             }
@@ -2625,95 +3193,53 @@ impl BlockScanner {
         Ok(self.hooks.dynamic_ret(py, target)? == Some(true))
     }
 
-    /// `_create_job_call` for a direct, non-syscall call to a function that is not a PLT stub. A hooked callee
-    /// exists already.
-    #[expect(clippy::too_many_arguments)]
-    fn create_job_call(
-        &mut self,
-        ctx: &Ctx<'_>,
+    fn direct_job(
         b: &Block<'_>,
         s: &Succ,
         target: u64,
         jk: u16,
         gp: Option<u64>,
-        callee_exists: bool,
-        callee_returning: Option<bool>,
-        out: &mut Vec<JobRec>,
-    ) -> PyResult<()> {
-        {
-            let py = ctx.cfg.py();
-            let return_site = b.addr + b.summary.size as u64;
-            let cur = b.func;
-            let edge = FuncEdge::Call {
-                src: Some(b.src()),
-                dst_addr: target,
-                ret_addr: Some(return_site),
-                src_func_addr: cur,
-                syscall: false,
-                stmt_idx: Some(s.stmt_idx),
-                ins_addr: s.ins_addr,
-            };
-            let mut job = JobRec::new(target, target, jk);
-            job.last_addr = Some(b.addr);
-            job.src = Some(b.src());
-            job.src_stmt_idx = Some(s.stmt_idx);
-            job.src_ins_addr = s.ins_addr;
-            job.func_edges = vec![edge];
-            job.gp = gp;
-            out.push(job);
+        caller: usize,
+    ) -> JobRec {
+        let return_site = b.addr + b.summary.size as u64;
+        let cur = b.func;
+        let edge = DeferredEdges::Call {
+            owner: cur,
+            return_site,
+            caller_row: u32::try_from(caller).unwrap_or(u32::MAX),
+        };
+        let mut job = JobRec::from_block(target, target, jk, b.src(), s.ins_addr, s.stmt_idx, edge);
+        if gp.is_some() {
+            job.set_gp(gp);
+        }
 
-            let callee_might_return = !callee_exists || callee_returning != Some(false);
-            if !callee_might_return {
-                return Ok(());
-            }
-            let call_returning = if callee_exists {
-                callee_returning
-            } else {
-                None
-            };
-            let scan = self.scan.bind(py);
-            let mut fr_job = JobRec::new(return_site, cur, JK_FAKERET);
-            fr_job.last_addr = Some(b.addr);
-            fr_job.src = Some(b.src());
-            fr_job.src_stmt_idx = Some(s.stmt_idx);
-            fr_job.src_ins_addr = s.ins_addr;
-            fr_job.returning_source = Some(target);
-            match call_returning {
-                Some(true) => {
-                    fr_job.func_edges = vec![
-                        FuncEdge::FakeRet {
-                            src: Some(b.src()),
-                            dst_addr: return_site,
-                            src_func_addr: cur,
-                            confirmed: Some(true),
-                        },
-                        FuncEdge::Return {
-                            ret_from_addr: target,
-                            ret_to_addr: return_site,
-                            dst_func_addr: cur,
-                        },
-                    ];
-                    let mut st = scan.borrow_mut();
-                    st.register_job(cur, &fr_job);
-                    st.pending.add(fr_job);
-                    st.pending.add_returning_function(Some(target));
-                }
-                None => {
-                    fr_job.func_edges = vec![FuncEdge::FakeRet {
-                        src: Some(b.src()),
-                        dst_addr: return_site,
-                        src_func_addr: cur,
-                        confirmed: None,
-                    }];
-                    let mut st = scan.borrow_mut();
-                    st.function_returns
-                        .add((Some(target), cur, b.addr, Some(return_site)));
-                    st.register_job(cur, &fr_job);
-                    st.pending.add(fr_job);
-                }
-                Some(false) => {}
-            }
-            Ok(())
+        job
+    }
+
+    /// Register the pending continuation before scheduling the call.
+    fn prepare_return(
+        st: &mut ScanState,
+        b: &Block<'_>,
+        job: &JobRec,
+        callee_returning: Option<bool>,
+    ) {
+        if callee_returning == Some(false) {
+            return;
+        }
+        let target = job.addr;
+        let return_site = b.addr + b.summary.size as u64;
+        let cur = b.func;
+        let confirmed = callee_returning == Some(true);
+        let fr_job = job.return_job(confirmed);
+
+        if !confirmed {
+            st.function_returns
+                .add((Some(target), cur, b.addr, Some(return_site)));
+        }
+        st.register_job(cur, &fr_job);
+        st.pending.add(fr_job);
+        if confirmed {
+            st.pending.add_returning_function(Some(target));
         }
     }
 
@@ -2721,22 +3247,17 @@ impl BlockScanner {
     fn ret_site(&mut self, ctx: &Ctx<'_>, b: &Block<'_>) -> PyResult<()> {
         let py = ctx.cfg.py();
         let cur = b.func;
-        // self._function_exits[cur].add(addr)
-        ctx.function_exits
-            .get_item(cur)?
-            .call_method1(intern!(py, "add"), (b.addr,))?;
         // _function_add_return_site
-        match self.graph.bind(py).get().first_node_at_addr(b.addr)? {
-            Some(n) => {
-                let (spec, _) = self.node_spec(ctx, n)?;
-                self.with_functions(ctx, |me| {
-                    RecoveryFunctions::add_return_from(me.store.bind(py), cur, spec)
-                })?;
-            }
-            None => {
-                return Err(PyTypeError::new_err("return site without a node"));
-            }
-        }
+        let g = self.graph.bind(py).get();
+        let Some((node, _)) = g.with_scan_nodes(|s| s.scan_node_at(b.addr))? else {
+            return Err(PyTypeError::new_err("return site without a node"));
+        };
+        let spec = if node.ordinary && !self.is_hooked(ctx, b.addr)? {
+            (NodeKind::Block, b.addr, node.size, node.thumb)
+        } else {
+            self.node_spec(ctx, node.id)?.0
+        };
+        RecoveryFunctions::add_return_from(self.store.bind(py), cur, spec)?;
         self.set_returning_true(py, cur)?;
         self.scan
             .bind(py)
@@ -2745,6 +3266,16 @@ impl BlockScanner {
             .add_returning_function(Some(cur));
         ctx.block_addrs_with_return.add(b.addr)?;
         Ok(())
+    }
+
+    fn within_symbol(snap: &crate::cfg::scan::Snapshot, cur: u64, target: u64) -> bool {
+        snap.symbol_at(cur).is_some_and(|s| {
+            s.is_function
+                && s.rebased_addr == cur
+                && s.size > 0
+                && cur <= target
+                && (target as u128) < cur as u128 + s.size as u128
+        })
     }
 
     /// `_is_branching_to_outside` (non-ARM).
@@ -2773,13 +3304,13 @@ impl BlockScanner {
         if traced {
             // model.get_any_node(target): on ARM an even target also finds the THUMB node at target + 1
             let g = self.graph.bind(py).get();
-            let mut n = g.first_node_at_addr(target)?;
-            if n.is_none() && is_arm && target.is_multiple_of(2) {
-                n = g.first_node_at_addr(target + 1)?;
-            }
-            if let Some(n) = n {
-                tfa = g.node_func(n)?;
-            }
+            tfa = g.with_scan_nodes(|s| {
+                let mut n = s.scan_node_at(target)?;
+                if n.is_none() && is_arm && target.is_multiple_of(2) {
+                    n = s.scan_node_at(target + 1)?;
+                }
+                Ok(n.and_then(|(_, func)| func))
+            })?;
         }
         // `CFGBase._is_single_jump_block`
         let single_jump = b.ins_count == 1
@@ -2802,7 +3333,7 @@ impl BlockScanner {
             && n_succs == 1
             && target != b.addr + b.size
             && !traced
-            && snap.load_bytes(target, marker.len()).as_deref() == Some(marker.as_slice())
+            && snap.window(target, marker.len()).as_deref() == Some(marker.as_slice())
         {
             tfa = Some(target);
         }
@@ -2817,7 +3348,7 @@ impl BlockScanner {
             } else {
                 self.count("callback:block_restores_lr");
                 self.enter_python(ctx, true)?;
-                let irsb = Py::new(py, b.summary.clone())?;
+                let irsb = self.callback_summary(py, b.summary)?;
                 let cfg_node = self.resolver.bind(py).call1((b.id,))?;
                 let r = ctx
                     .cfg
@@ -2935,6 +3466,14 @@ impl BlockScanner {
             .into_iter()
             .collect();
         padding.sort_unstable();
+        let image = &snapshot.bind(py).get().inner;
+        let min_data_addr = image
+            .objects
+            .iter()
+            .filter(|o| o.is_main)
+            .flat_map(|o| &o.segments)
+            .map(|s| s.vaddr.wrapping_add(s.memsize))
+            .fold(image.loader_min_addr, u64::min);
         let conf = Config {
             arch,
             bits: a.bits as u32,
@@ -2977,27 +3516,101 @@ impl BlockScanner {
             big_endian: a.big_endian,
         };
         let _ = conf.arch_bytes;
+        if cfg.getattr("_force_smart_scan")?.is_truthy()?
+            || cfg.getattr("_force_complete_scan")?.is_truthy()?
+        {
+            let segments = if conf.collect_data_ref {
+                snapshot
+                    .bind(py)
+                    .get()
+                    .inner
+                    .objects
+                    .iter()
+                    .find(|o| o.is_main)
+                    .map_or(&[][..], |o| o.segments.as_slice())
+            } else {
+                &[]
+            };
+            let dense = cfg
+                .getattr("_seg_list")?
+                .cast::<SegmentList>()?
+                .borrow_mut()
+                .enable_dense(&sweep.borrow(py).inner.regions, segments);
+            if let Some((start, end)) = dense {
+                scan.borrow_mut(py).enable_dense(start, end);
+                store.borrow_mut(py).index_heads(start, end);
+            }
+        }
         let data_ref_windows = if conf.collect_data_ref {
             data_ref_windows(&snapshot.bind(py).get().inner)
         } else {
             None
         };
+        let prefetch = if arch == ArchKind::Amd64
+            && (cfg.getattr("_force_smart_scan")?.is_truthy()?
+                || cfg.getattr("_force_complete_scan")?.is_truthy()?)
+        {
+            crate::vexlift::prefetch::Prefetch::start(
+                py,
+                &lifter.borrow(py).core,
+                &sweep.borrow(py).inner.regions,
+                data_ref_windows.as_deref().unwrap_or_default(),
+                if conf.fold_ro_const_loads {
+                    Some(cfg.getattr("_ro_region_cdata_cache")?)
+                } else {
+                    None
+                },
+                // An immediate can be either zero or sign extended. Neither
+                // interpretation can reference a loadable location here.
+                min_data_addr > u32::MAX as u64 && image.loader_max_addr <= i64::MAX as u64,
+                scan.borrow(py).queue.iter().map(|r| r.addr),
+                || {
+                    // Mirror pop() order, without consuming or modifying any hints.
+                    let Ok(hints) = cfg.getattr("_remaining_function_prologue_addrs") else {
+                        return Vec::new();
+                    };
+                    let Ok(hints) = hints.cast_exact::<PyList>() else {
+                        return Vec::new();
+                    };
+                    hints
+                        .iter()
+                        .rev()
+                        .take(128 * 1024)
+                        .filter_map(|a| a.extract().ok())
+                        .collect()
+                },
+            )
+        } else {
+            None
+        };
+        let regions = sweep.borrow(py).inner.clone();
         Ok(BlockScanner {
+            prefetch,
+            consumed: Default::default(),
             scan,
             graph,
             store,
             lifter,
             snapshot,
+            regions,
             sweep,
             resolver,
             arch_registers,
             conf,
             data_ref_windows,
+            scan_node: NodeFields {
+                bytes_mode: BYTES_LOADER,
+                no_ret: Some(false),
+                ..Default::default()
+            },
             data_refs: Vec::new(),
+            insn_refs: Vec::new(),
+            destinations: IndexMap::default(),
+            recent_memory: [None; RECENT_DESTINATIONS],
             new_memory_data_addrs: PyList::empty(py).unbind(),
             new_node_addrs: Vec::new(),
             cfb_blocks: None,
-            stats: IndexMap::new(),
+            stats: IndexMap::default(),
             hot: [0; 4],
             abort,
             symbols: IntSetMirror::default(),
@@ -3123,6 +3736,7 @@ impl BlockScanner {
         let mut this = slf.borrow_mut();
         let ctx = this.fetch(cfg)?;
         this.sync_mirrors(&ctx)?;
+        let py = cfg.py();
         let deadline =
             budget_ns.map(|ns| std::time::Instant::now() + std::time::Duration::from_nanos(ns));
         let _windows = this
@@ -3132,8 +3746,38 @@ impl BlockScanner {
         let queue_empty =
             queue_empty && this.queue_empty.is_some() && ctx.updated_nonreturning.is_some();
         let resume = if queue_empty { resume } else { 0 };
+        if ctx.index_pool.is_some() && this.hot[Hot::Rust as usize] == 0 && deadline.is_none() {
+            // code and the number of existing hints. These are reservations
+            // only: all indexes grow normally as new addresses are found.
+            let scan = this.scan.borrow(py);
+            let mut entries = scan.queue.len();
+            for attr in [
+                "_remaining_function_prologue_addrs",
+                "_remaining_eh_frame_addrs",
+            ] {
+                if let Ok(hints) = cfg.getattr(attr)
+                    && let Ok(list) = hints.cast_exact::<PyList>()
+                {
+                    entries = entries.saturating_add(list.len());
+                }
+            }
+            let code = &this.snapshot.bind(py).get().inner.hot_code;
+            let size = code.end.saturating_sub(code.start) as usize;
+            let count = entries.min(256 * 1024).min(size / 64);
+            if count >= 4096 {
+                this.store.borrow_mut(py).reserve_entries(py, count);
+            }
+        }
         let r = this.run_inner(&ctx, deadline, queue_empty, resume);
         let f = this.flush(&ctx);
+        if this.has_worker_lifters() {
+            ctx.xref_store.shared_mut()?.inner.finish();
+            ctx.insn_to_data.shared_mut()?.inner.finish();
+            this.graph
+                .bind(ctx.cfg.py())
+                .get()
+                .sync_jumpkinds(ctx.cfg.py())?;
+        }
         drop(this);
         let r = r?;
         f?;
@@ -3144,6 +3788,111 @@ impl BlockScanner {
     #[getter]
     fn new_memory_data_addrs(&self, py: Python<'_>) -> Py<PyList> {
         self.new_memory_data_addrs.clone_ref(py)
+    }
+
+    /// Filter single-block functions in input order. Exclude nodes already
+    /// known to contain more than one instruction. Return direct targets and
+    /// the unresolved addresses, which still need the Python path.
+    fn thunk_candidates(
+        &self,
+        py: Python<'_>,
+        mut addrs: Vec<u64>,
+        hooks: std::collections::HashSet<u64>,
+    ) -> PyResult<Vec<(u64, Option<u64>)>> {
+        addrs = self.graph.bind(py).get().with_store(|s| {
+            if s.all_resident() {
+                return Ok(s.filter_entries(
+                    addrs,
+                    |&a| (a, None),
+                    |node| node.instruction_count() < 2,
+                ));
+            }
+            let mut n = 0;
+            for i in 0..addrs.len() {
+                let addr = addrs[i];
+                if let Some(id) = s.first_node_at_addr(addr)?
+                    && s.node_brief(id)?.3 >= 2
+                {
+                    continue;
+                }
+                addrs[n] = addr;
+                n += 1;
+            }
+            addrs.truncate(n);
+            Ok(addrs)
+        })?;
+        // A single call or return cannot be a boring jump thunk.
+        addrs.retain(|&a| !matches!(self.decoded_boundary(a), Some((_, true))));
+        // A direct JMP has the same destination with and without VEX
+        // cross-instruction optimization. Resolve it from the live backer
+        // and preserve the input order of the remaining requests.
+        let lifter = self.lifter.borrow(py);
+        let mut requests = Vec::new();
+        let mut targets = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            if self.conf.arch == ArchKind::Amd64
+                && let Some(bytes) = lifter.core.load(addr, 5)
+            {
+                if let Some((len, delta)) = crate::cfg::post::amd64_jump(bytes) {
+                    let dst = addr.wrapping_add(len as u64).wrapping_add_signed(delta);
+                    targets.push((addr, Some(dst)));
+                    continue;
+                }
+                // A one-byte alignment NOP and a complete following
+                // instruction cannot be a single-instruction thunk.
+                // A hook at that boundary can end the factory block.
+                if bytes.first() == Some(&0x90)
+                    && let Some(next) = addr.checked_add(1)
+                    && !hooks.contains(&next)
+                    && self
+                        .prefetch
+                        .as_ref()
+                        .is_some_and(|p| p.decoded_after_byte(addr))
+                {
+                    continue;
+                }
+                // As in _trivial_jump_target, two zero-filled ADDs rule
+                // out a single instruction unless the second is hooked.
+                if bytes.starts_with(&[0; 4]) && !hooks.contains(&addr.wrapping_add(2)) {
+                    continue;
+                }
+            }
+            targets.push((addr, None));
+            requests.push((addr, VEX_IRSB_MAX_SIZE as u32));
+        }
+        drop(lifter);
+        let verdicts = self.post_lifts(py, &requests, true, |s| {
+            if s.instruction_addresses
+                .iter()
+                .skip(1)
+                .any(|a| hooks.contains(a))
+            {
+                return None;
+            }
+            Some(
+                if s.jumpkind == IJK_BORING && s.instruction_addresses.len() == 1 {
+                    s.next()
+                } else {
+                    None
+                },
+            )
+        });
+        if let Some(verdicts) = verdicts {
+            let mut results = verdicts.into_iter();
+            targets.retain_mut(|(_, target)| {
+                if target.is_some() {
+                    return true;
+                }
+                match results.next().unwrap() {
+                    Some(None) => false,
+                    answer => {
+                        *target = answer.flatten();
+                        true
+                    }
+                }
+            });
+        }
+        Ok(targets)
     }
 
     /// Counters of Rust-handled jobs and of escapes/callbacks by reason.
@@ -3157,6 +3906,23 @@ impl BlockScanner {
             for (k, v) in self.qe.items() {
                 d.set_item(k, v)?;
             }
+        }
+        if let Some(prefetch) = &self.prefetch {
+            d.set_item("gap:requests", prefetch.gap_requests)?;
+            d.set_item("lift:padding", self.consumed.padding)?;
+            d.set_item("lift:on_demand", self.consumed.on_demand)?;
+            d.set_item("lift:predictions", prefetch.predictions())?;
+            d.set_item("lift:peak_producers", prefetch.peak_producers())?;
+            d.set_item("lift:peak_workers", prefetch.peak_workers())?;
+            d.set_item(
+                "lift:peak_prediction_bytes",
+                prefetch.peak_prediction_bytes(),
+            )?;
+            d.set_item("lift:projected", self.consumed.projected)?;
+            d.set_item("lift:outlined", self.consumed.outlined)?;
+            d.set_item("lift:repeated", prefetch.repeated())?;
+            d.set_item("gap:hits", self.consumed.gap_hits)?;
+            d.set_item("lift:prefetched", self.consumed.hits)?;
         }
         d.set_item(
             "ns:lift",
@@ -3177,15 +3943,20 @@ impl BlockScanner {
 impl BlockScanner {
     /// `_pop_pending_job`
     fn pop_pending_job(&mut self, ctx: &Ctx<'_>, returning: bool) -> PyResult<Option<JobRec>> {
-        let py = ctx.cfg.py();
-        let scan = self.scan.bind(py);
+        let mut st = self.scan.bind(ctx.cfg.py()).borrow_mut();
+        Self::take_pending(ctx, &mut st, returning)
+    }
+
+    fn take_pending(
+        ctx: &Ctx<'_>,
+        st: &mut ScanState,
+        returning: bool,
+    ) -> PyResult<Option<JobRec>> {
         loop {
-            let mut st = scan.borrow_mut();
             if st.pending.is_empty() {
                 return Ok(None);
             }
             let job = st.pending.pop(returning);
-            drop(st);
             if let Some(j) = &job
                 && j.job_type == JobType::DatarefHints
                 && ctx.seg_list.shared()?.is_occupied(j.addr)
@@ -3213,12 +3984,11 @@ impl BlockScanner {
         let Some(filter) = self.queue_empty.as_ref().map(|q| q.completed_filter) else {
             return Ok(());
         };
-        let completed = self.scan.bind(py).borrow_mut().take_completed(
-            py,
-            &self.snapshot.bind(py).get().inner,
-            filter,
-            Some(self.fn_ours),
-        )?;
+        let completed =
+            self.scan
+                .bind(py)
+                .borrow_mut()
+                .take_completed(py, self.snapshot.bind(py), filter)?;
         let Some((candidates, newly_completed)) = completed else {
             // kb.functions is not the scan-time manager any more
             return self.call_cfg(ctx, |cfg| {
@@ -3228,7 +3998,19 @@ impl BlockScanner {
         };
         self.qe.b_newly_completed += newly_completed.len() as u64;
         self.qe.b_candidates += candidates.len() as u64;
-        if !newly_completed.is_empty() {
+        if !newly_completed.is_empty()
+            && let (Some(cache), Some(hook)) = (&ctx.propagations, &self.ijr)
+            && cache.is_empty()
+            && ctx
+                .cfg
+                .getattr(intern!(py, "_ijr_chain"))?
+                .is(hook.chain.bind(py))
+        {
+            hook.chain
+                .bind(py)
+                .try_borrow_mut()?
+                .functions_completed(newly_completed);
+        } else if !newly_completed.is_empty() {
             self.call_cfg(ctx, |cfg| {
                 cfg.call_method1(
                     intern!(py, "_discard_constant_propagations"),
@@ -3255,6 +4037,33 @@ impl BlockScanner {
         };
         if let Some(id) = node {
             return Ok(self.node_spec(ctx, id)?.0);
+        }
+        // Reuse a verified boundary only. The main lift has a different
+        // optimization policy from the factory, so never reuse its IR here.
+        if let Some(addr) = return_to
+            && self.fn_ours
+            && self.prefetch.is_some()
+            && !matches!(self.conf.syscall, SyscallCheck::Callback(_))
+            && !self.is_syscall_addr(ctx, addr)?
+            && ctx
+                .cfg
+                .call_method0(intern!(py, "_return_site_lifter"))?
+                .is(self.lifter.bind(py))
+            && let Some((size, insts)) = self
+                .prefetch
+                .as_ref()
+                .and_then(|prefetch| prefetch.factory_boundary(py, addr))
+        {
+            let mut hooked = false;
+            for a in insts {
+                if self.is_hooked(ctx, a)? {
+                    hooked = true;
+                    break;
+                }
+            }
+            if !hooked {
+                return Ok((NodeKind::Block, addr, size, false));
+            }
         }
         self.call_cfg(ctx, |cfg| {
             let kwargs = PyDict::new(py);
@@ -3360,15 +4169,8 @@ impl BlockScanner {
     fn queue_empty_step(&mut self, ctx: &Ctx<'_>, resume: u8) -> PyResult<Step> {
         let py = ctx.cfg.py();
         if resume == 0 {
-            // _queue_empty_returning_stage
-            self.qe.calls += 1;
+            // run_inner already tried to promote a returning job.
             if self.pending_len(py) > 0 {
-                self.qe.a_pending_nonempty += 1;
-                if let Some(job) = self.pop_pending_job(ctx, true)? {
-                    self.count_hot(Hot::PendingReturning);
-                    self.scan.bind(py).borrow_mut().push_job(job);
-                    return Ok(Step::Queued);
-                }
                 self.qe.a_clean1 += 1;
                 self.qe.a_clean1_removed_jobs += self.clean_pending_exits(py)?;
             }
@@ -3428,12 +4230,7 @@ impl BlockScanner {
                 self.remaining_addrs(ctx, intern!(py, "_remaining_eh_frame_addrs"))?
         {
             self.qe.h_enter += 1;
-            while !addrs.is_empty() {
-                let addr: u64 = addrs.call_method0(intern!(py, "pop"))?.extract()?;
-                if ctx.seg_list.shared()?.is_occupied(addr) {
-                    self.qe.h_skipped += 1;
-                    continue;
-                }
+            if let Some(addr) = Self::next_hint(&ctx.seg_list, &addrs, &mut self.qe.h_skipped)? {
                 self.qe.h_job += 1;
                 self.queue_seed_job(py, addr, JobType::EhFrameHints);
                 return Ok(Step::Queued);
@@ -3445,12 +4242,7 @@ impl BlockScanner {
                 self.remaining_addrs(ctx, intern!(py, "_remaining_function_prologue_addrs"))?
         {
             self.qe.i_enter += 1;
-            while !addrs.is_empty() {
-                let addr: u64 = addrs.call_method0(intern!(py, "pop"))?.extract()?;
-                if ctx.seg_list.shared()?.is_occupied(addr) {
-                    self.qe.i_skipped += 1;
-                    continue;
-                }
+            if let Some(addr) = Self::next_hint(&ctx.seg_list, &addrs, &mut self.qe.i_skipped)? {
                 self.qe.i_job += 1;
                 self.used_prologues.add(&ctx.used_prologue_addrs, addr)?;
                 self.queue_seed_job(py, addr, JobType::FunctionPrologue);
@@ -3485,6 +4277,62 @@ impl BlockScanner {
         Ok(Step::Return(RUN_DEFERRED_IJR_STAGE))
     }
 
+    fn pop_plain_hint(segments: &SegmentList, list: &Bound<'_, PyList>) -> PyResult<Option<u64>> {
+        let high = list.len();
+        if high == 0 {
+            return Ok(None);
+        }
+        let mut low = high;
+        let mut found = None;
+        while low != 0 {
+            let value = list.get_item(low - 1)?;
+            if value.cast_exact::<pyo3::types::PyInt>().is_err() {
+                break;
+            }
+            let Ok(addr) = value.extract::<u64>() else {
+                break;
+            };
+            low -= 1;
+            if !segments.is_occupied(addr) {
+                found = Some(addr);
+                break;
+            }
+        }
+        if low != high {
+            list.del_slice(low, high)?;
+        }
+        Ok(found)
+    }
+
+    /// Consume the exact integer suffix with a single segment borrow
+    /// and one list edit. For custom lists or non-integer entries, call
+    /// pop before converting, preserving callbacks and exceptions.
+    fn next_hint(
+        segments: &Bound<'_, SegmentList>,
+        list: &Bound<'_, PyList>,
+        skipped: &mut u64,
+    ) -> PyResult<Option<u64>> {
+        if list.is_exact_instance_of::<PyList>()
+            && let Ok(segments) = segments.shared()
+        {
+            let before = list.len();
+            let found = Self::pop_plain_hint(&segments, list)?;
+            *skipped += (before - list.len() - usize::from(found.is_some())) as u64;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        let py = list.py();
+        while !list.is_empty() {
+            let addr: u64 = list.call_method0(intern!(py, "pop"))?.extract()?;
+            if !segments.shared()?.is_occupied(addr) {
+                return Ok(Some(addr));
+            }
+            *skipped += 1;
+        }
+        Ok(None)
+    }
+
     /// The list of remaining addresses in an attribute of CFGFast, or None if the attribute is None or the list is
     /// empty.
     fn remaining_addrs<'py>(
@@ -3513,45 +4361,87 @@ impl BlockScanner {
     fn force_scan_addr(&mut self, ctx: &Ctx<'_>, smart: bool) -> PyResult<Option<u64>> {
         let py = ctx.cfg.py();
         self.flush(ctx)?;
-        if !self.new_memory_data_addrs.bind(py).is_empty()
-            || ctx
-                .cfg
-                .getattr(intern!(py, "_new_memory_data_addrs"))?
-                .len()?
-                > 0
-        {
-            let tidied: u64 = self.call_cfg(ctx, |cfg| {
-                cfg.call_method0(intern!(py, "_tidy_new_memory_data"))?
-                    .extract()
-            })?;
+        let scanned = self.new_memory_data_addrs.bind(py);
+        let attr = intern!(py, "_new_memory_data_addrs");
+        let known = ctx.cfg.getattr(attr)?.cast_into::<PySet>()?;
+        if !scanned.is_empty() || !known.is_empty() {
+            let mut keys: Vec<u64> = scanned.extract()?;
+            for addr in known.iter() {
+                keys.push(addr.extract()?);
+            }
+            // The tidier works in address order. A target it discovers is
+            // considered only at the next sweep, as in _tidy_new_memory_data.
+            keys.sort_unstable();
+            keys.dedup();
+            let tidied = keys.len();
+            let (_, extra) = crate::memory_data::tidy_data_references(
+                &ctx.md_store,
+                self.snapshot.bind(py),
+                Some(keys),
+                None,
+                Some(&ctx.seg_list),
+                false,
+                None,
+                None,
+                None,
+                false,
+            )?;
+            scanned.del_slice(0, scanned.len())?;
+            ctx.cfg.setattr(attr, PySet::new(py, extra)?)?;
             self.qe.j_tidy_calls += 1;
-            self.qe.j_tidy_addrs += tidied;
+            self.qe.j_tidy_addrs += tidied as u64;
         }
 
-        // _next_code_addr and _next_code_addr_smart
-        let mut requests: Vec<MemReq> = Vec::new();
+        if let Some(prefetch) = &mut self.prefetch {
+            let seg = ctx.seg_list.shared()?;
+            let store = self.store.bind(py).shared()?;
+            prefetch.prepare_gaps(&seg, &store, || {
+                ctx.used_prologue_addrs
+                    .cast_exact::<PySet>()
+                    .map(|s| s.iter().filter_map(|a| a.extract().ok()).collect())
+                    .unwrap_or_default()
+            });
+        }
+        let (addr, requests) = self.advance_sweep(py, smart, &mut *ctx.seg_list.shared_mut()?)?;
+        self.apply_sweep_requests(ctx, requests)?;
+        Ok(addr)
+    }
+
+    /// The sweep only reads the immutable loader image. Defer publishing
+    /// memory data until after the graph, segments and functions are free.
+    fn advance_sweep(
+        &self,
+        py: Python<'_>,
+        smart: bool,
+        seg_list: &mut SegmentList,
+    ) -> PyResult<(Option<u64>, Vec<MemReq>)> {
+        let mut requests = Vec::new();
         let addr = {
             let mut sweep = self.sweep.bind(py).borrow_mut();
-            let mut seg_list = ctx.seg_list.shared_mut()?;
             let snap = sweep.inner.snap.clone();
             let bytes = ByteSource::from_snapshot(&snap);
             if smart {
                 sweep
                     .inner
-                    .next_code_addr_smart(&mut seg_list, &bytes, &mut requests)?
+                    .next_code_addr_smart(seg_list, &bytes, &mut requests)?
             } else {
                 sweep
                     .inner
-                    .next_code_addr(&mut seg_list, &bytes, &mut requests)?
+                    .next_code_addr(seg_list, &bytes, &mut requests)?
             }
         };
+        Ok((addr, requests))
+    }
+
+    fn apply_sweep_requests(&mut self, ctx: &Ctx<'_>, requests: Vec<MemReq>) -> PyResult<()> {
+        let py = ctx.cfg.py();
         if !requests.is_empty() {
             self.call_cfg(ctx, |cfg| {
                 cfg.call_method1(intern!(py, "_apply_memory_data_requests"), (requests,))
                     .map(drop)
             })?;
         }
-        Ok(addr)
+        Ok(())
     }
 
     fn run_inner(
@@ -3567,28 +4457,61 @@ impl BlockScanner {
         {
             return Ok(code);
         }
+        // Keep one staging buffer during the run. Register the full set of
+        // successors before publishing any jobs, including after callbacks.
+        let mut entries = Vec::new();
+        let scan = self.scan.bind(py).clone();
+        let mut scratch = LiftSummary::scratch();
         let mut processed: u64 = 0;
         let result = loop {
             if self.abort.get().0.load(Ordering::Relaxed) {
                 break RUN_SLICE_END;
             }
-            let front = self.scan.bind(py).borrow().queue.front().cloned();
-            let rec = match front {
-                Some(rec) => rec,
-                None if queue_empty => match self.queue_empty_step(ctx, 0)? {
-                    Step::Queued => continue,
-                    Step::Return(code) => break code,
-                },
-                None => {
-                    // the fast path of _job_queue_empty: a pending job returning from a returning function
-                    match self.pop_pending_job(ctx, true)? {
-                        Some(job) => {
-                            self.count_hot(Hot::PendingReturning);
-                            self.scan.bind(py).borrow_mut().push_job(job);
+            let planned =
+                if deadline.is_none() && self.ready_enabled(ctx) && !scan.borrow().queue.is_empty()
+                {
+                    let before = self.hot[Hot::Rust as usize];
+                    let action = self.run_ready(ctx, &mut entries, &mut scratch, queue_empty)?;
+                    processed += self.hot[Hot::Rust as usize] - before;
+                    match action {
+                        std::ops::ControlFlow::Continue(Step::Queued) => continue,
+                        std::ops::ControlFlow::Continue(Step::Return(code)) => break code,
+                        std::ops::ControlFlow::Break(plan) => plan,
+                    }
+                } else {
+                    None
+                };
+            // Leave the job visible in the queue until planning succeeds.
+            // Release the scan-state borrow before callbacks and planning.
+            let (input, saved_job) = {
+                let mut state = scan.borrow_mut();
+                if state.queue.is_empty() {
+                    if queue_empty {
+                        self.qe.calls += 1;
+                        self.qe.a_pending_nonempty += u64::from(!state.pending.is_empty());
+                    }
+                    if let Some(job) = Self::take_pending(ctx, &mut state, true)? {
+                        state.push_job(job);
+                        self.count_hot(Hot::PendingReturning);
+                        if deadline.is_some() || ctx.progress.is_some() {
                             continue;
                         }
-                        None => break RUN_QUEUE_EMPTY,
+                        (PlanInput::from(state.queue.front().unwrap()), None)
+                    } else if queue_empty {
+                        drop(state);
+                        match self.queue_empty_step(ctx, 0)? {
+                            Step::Queued => continue,
+                            Step::Return(code) => break code,
+                        }
+                    } else {
+                        break RUN_QUEUE_EMPTY;
                     }
+                } else {
+                    let rec = state.queue.front().unwrap();
+                    (
+                        PlanInput::from(rec),
+                        ctx.progress.is_some().then(|| rec.clone()),
+                    )
                 }
             };
             if let Some(d) = deadline
@@ -3598,18 +4521,18 @@ impl BlockScanner {
             {
                 break RUN_SLICE_END;
             }
-            let plan = self.plan(ctx, &rec)?;
+            let plan = match planned {
+                Some(p) => p,
+                None => self.plan(ctx, &input)?,
+            };
             if let Plan::Escape(reason) = plan {
                 self.count(&format!("escape:{reason}"));
                 break RUN_FRONT_JOB;
             }
             // _pre_job_handling
-            {
-                let mut s = self.scan.bind(py).borrow_mut();
-                s.deregister_job(rec.func_addr, &rec);
-            }
-            if let Some((perf_counter, interval)) = &ctx.progress {
-                // _calculate_progress_and_notify's own throttle, checked here to save the call
+            let rec = if let Some((perf_counter, interval)) = &ctx.progress {
+                let rec = saved_job.expect("retained job across progress callback");
+                self.scan.borrow_mut(py).deregister_job(rec.func_addr, &rec);
                 let now: f64 = perf_counter.call0()?.extract()?;
                 let last: f64 = ctx
                     .cfg
@@ -3621,22 +4544,36 @@ impl BlockScanner {
                             .map(drop)
                     })?;
                 }
-            }
-            self.scan.bind(py).borrow_mut().pop_front(rec.addr);
+                self.scan.borrow_mut(py).pop_front(rec.addr);
+                rec
+            } else {
+                let mut state = self.scan.borrow_mut(py);
+                let rec = state
+                    .pop_front(input.addr)
+                    .expect("planned job is still queued");
+                state.deregister_job(rec.func_addr, &rec);
+                rec
+            };
             processed += 1;
             self.count_hot(Hot::Rust);
             match plan {
                 Plan::Lifted { .. } => self.count_hot(Hot::LiftRust),
-                Plan::Extern { .. } => self.count_hot(Hot::ExternKnown),
+                Plan::Extern {
+                    procedure: Procedure::Existing(_),
+                    ..
+                } => self.count_hot(Hot::ExternKnown),
                 _ => {}
             }
 
-            let entries = self.commit(ctx, &rec, plan)?;
+            self.commit(ctx, &rec, plan, &mut entries)?;
+            if entries.is_empty() {
+                continue;
+            }
             let mut s = self.scan.bind(py).borrow_mut();
             for e in &entries {
                 s.register_job(e.func_addr, e);
             }
-            for e in entries {
+            for e in entries.drain(..) {
                 s.push_job(e);
             }
         };
@@ -3662,4 +4599,28 @@ pub fn import(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = jk_intern;
     let _ = JK_CALL;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hint_suffix_leaves_unexamined_entries_and_stops_on_bad_values() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut seg = SegmentList::new();
+            seg.occupy_borrowed(10, 10, Some("code"));
+            let segments = Bound::new(py, seg).unwrap();
+            let list = PyList::new(py, [9, 12, -1, 14, 7, 10, 13]).unwrap();
+            let mut skipped = 0;
+            let mut next = || BlockScanner::next_hint(&segments, &list, &mut skipped);
+            assert_eq!(next().unwrap(), Some(7));
+            assert_eq!(list.extract::<Vec<i32>>().unwrap(), [9, 12, -1, 14]);
+            assert!(next().is_err());
+            assert_eq!(list.extract::<Vec<i32>>().unwrap(), [9, 12]);
+            assert_eq!(next().unwrap(), Some(9));
+            assert_eq!(next().unwrap(), None);
+            assert_eq!(skipped, 4);
+        });
+    }
 }

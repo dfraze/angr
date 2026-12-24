@@ -166,3 +166,6 @@ def backer_exec_slices_py(
 ) -> list[tuple[int, int]]: ...
 def regex_find_all(pattern: bytes, blob: bytes) -> list[int] | None:
     """Match starts of a Python byte regex over ``blob``; None when the pattern needs Python's ``re``."""
+
+def marker_offsets(blob: bytes | bytearray, needles: list[bytes]) -> list[int | None]:
+    """Return each literal's first offset in the backer, in input order."""

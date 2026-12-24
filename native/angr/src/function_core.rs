@@ -11,37 +11,97 @@
 //!   `FunctionManager` (returning sets, block counts, names, signature sources, key functions, binary-name and
 //!   PLT ranges), and an opt-in log of address-set changes (`changes_cursor` / `changes_since`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound as RangeBound;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use indexmap::{IndexMap, IndexSet};
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PySet, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PySet, PyTuple, PyType};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::function_graph::FunctionGraph;
+use crate::function_graph::{FunctionGraph, StoredGraph};
 use crate::recovery_functions::RecoveryFunctions;
+
 use crate::shared_borrow::SharedBorrow;
+
+mod spill;
+
+// Skipped keys, candidate keys and matching functions.
+type AlignmentChunk<'py> = (
+    Vec<Bound<'py, PyAny>>,
+    Vec<Bound<'py, PyAny>>,
+    Vec<Bound<'py, PyAny>>,
+);
+// Original eviction order, records in write order, and their optional
+// LMDB keys. Without a sort, the two orders are identical.
+type Victims<'py> = (
+    Vec<Bound<'py, PyAny>>,
+    Vec<Bound<'py, PyAny>>,
+    Option<Vec<Bound<'py, PyBytes>>>,
+);
+
+// Parallel lists in the byte order used for the first LMDB append.
+type InitialWrite<'py> = (Vec<Bound<'py, PyBytes>>, Vec<Bound<'py, PyAny>>);
+
+/// LMDB compares the ASCII decimal keys lexicographically. A zero
+/// byte orders before every digit, so a fixed array also preserves
+/// the order of prefixes. Carry it inline through the parallel sort.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SpillKey {
+    digits: [u8; 20],
+    len: u8,
+}
+
+impl SpillKey {
+    fn new(addr: u64) -> Self {
+        use std::io::Write;
+        let mut digits = [0; 20];
+        let mut dst = &mut digits[..];
+        write!(dst, "{addr}").expect("a u64 has at most 20 digits");
+        let len = (20 - dst.len()) as u8;
+        Self { digits, len }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.digits[..self.len as usize]
+    }
+}
+
+/// Store the original address so that changing addr or is_default_name
+/// does not change the spelling. An explicit assignment always replaces it.
+pub(crate) enum FuncName {
+    Generated(u64),
+    // Names are replaced wholesale. Spare String capacity would also
+    // enlarge the generated representation of every ordinary function.
+    Text(Box<str>),
+}
+
+// Neither string is populated for an ordinary CFGFast record. Store
+// one optional pointer per function until a signature or a library is set.
+#[derive(Default)]
+struct PrototypeOrigin {
+    signature: Option<String>,
+    library: Option<String>,
+}
 
 #[pyclass(subclass, module = "angr.rustylib.function_core")]
 pub struct FunctionCore {
     #[pyo3(get, set)]
     pub addr: u64,
-    #[pyo3(get, set, name = "_name")]
-    pub name: String,
+    pub(crate) name: FuncName,
     #[pyo3(get, set, name = "_is_default_name")]
     pub is_default_name: bool,
     /// A Python list so that in-place changes (`func.previous_names.append(...)`) stick; created on demand.
     pub previous_names: Option<Py<PyList>>,
-    #[pyo3(get, set, name = "_binary_name")]
-    pub binary_name: Option<String>,
-    #[pyo3(get, set, name = "_from_signature")]
-    pub from_signature: Option<String>,
-    #[pyo3(get, set, name = "_prototype_libname")]
-    pub prototype_libname: Option<String>,
+    // Most functions belong to the same object. Keep the index's allocation
+    // through recovery and materialization, replacing only this field on edits.
+    pub binary_name: Option<Arc<str>>,
+    origin: Option<Box<PrototypeOrigin>>,
     #[pyo3(get, set, name = "_is_syscall")]
     pub is_syscall: bool,
     #[pyo3(get, set, name = "_is_simprocedure")]
@@ -68,20 +128,18 @@ pub struct FunctionCore {
     pub read_only: bool,
     #[pyo3(get, set)]
     pub evicted: bool,
-    /// A meta-only function does not have a graph. Use `checked_graph` to read the graph for Python callers.
-    pub graph: Option<Py<FunctionGraph>>,
+    pub(crate) graph: Option<StoredGraph>,
 }
 
 impl Default for FunctionCore {
     fn default() -> Self {
         FunctionCore {
             addr: 0,
-            name: String::new(),
+            name: FuncName::Text(Box::default()),
             is_default_name: false,
             previous_names: None,
             binary_name: None,
-            from_signature: None,
-            prototype_libname: None,
+            origin: None,
             is_syscall: false,
             is_simprocedure: false,
             is_plt: false,
@@ -103,18 +161,250 @@ impl Default for FunctionCore {
 /// The fields a bulk-created function gets; everything else keeps its default.
 pub struct CoreRecord {
     pub addr: u64,
-    pub name: String,
+    pub(crate) name: FuncName,
     pub is_default_name: bool,
-    pub binary_name: Option<String>,
+    pub binary_name: Option<Arc<str>>,
     pub is_syscall: bool,
     pub is_simprocedure: bool,
     pub is_plt: bool,
     pub is_alignment: bool,
     pub returning: Option<bool>,
-    pub graph: Py<FunctionGraph>,
+    pub(crate) graph: StoredGraph,
+}
+
+/// Private records of a single build. The batch dictionary stores
+/// their offsets until a Python caller needs the corresponding object.
+/// Offsets never escape the batch and do not change on first eviction.
+#[pyclass(module = "angr.rustylib.function_core")]
+#[derive(Default)]
+pub(crate) struct FunctionRows {
+    pub(crate) rows: Vec<FunctionCore>,
+}
+
+impl FunctionRows {
+    fn get(&self, i: usize) -> PyResult<&FunctionCore> {
+        self.rows
+            .get(i)
+            .filter(|f| f.graph.is_some())
+            .ok_or_else(|| PyValueError::new_err("missing function record"))
+    }
+}
+
+#[pymethods]
+impl FunctionRows {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn address(&self, i: usize) -> PyResult<u64> {
+        Ok(self.get(i)?.addr)
+    }
+
+    /// Inspect a private record before allocating a FunctionCore wrapper.
+    /// Leave recency to the usual lookup if the full matcher has to run.
+    fn _skip_cookie_reader(
+        &self,
+        data: &Bound<'_, PyDict>,
+        order: &Bound<'_, PyDict>,
+        addr: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Some(row) = data.get_item(addr)?
+            && row.is_exact_instance_of::<pyo3::types::PyInt>()
+            && !self
+                .get(row.extract()?)?
+                ._possible_cookie_initializer(data.py())?
+            && order.contains(addr)?
+        {
+            FunctionIndex::_touch_order(order, addr)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// After a successful initial write, retire the next run of private
+    /// row numbers. Stop before a published object so the caller can
+    /// preserve its weak reference and any concurrent promotion, in order.
+    #[staticmethod]
+    fn _drop_private(
+        data: &Bound<'_, PyDict>,
+        spilled: &Bound<'_, PySet>,
+        keys: &Bound<'_, PyList>,
+        start: usize,
+    ) -> PyResult<usize> {
+        use pyo3::types::PyInt;
+        let mut i = start;
+        while i < keys.len() {
+            let key = keys.get_item(i)?;
+            if !key.is_exact_instance_of::<PyInt>()
+                || !data
+                    .get_item(&key)?
+                    .is_some_and(|row| row.is_exact_instance_of::<PyInt>())
+            {
+                break;
+            }
+            spilled.add(&key)?;
+            data.del_item(&key)?;
+            i += 1;
+        }
+        Ok(i)
+    }
+
+    fn redirty(&mut self, i: usize) -> PyResult<()> {
+        self.get(i)?;
+        self.rows[i].evicted = false;
+        self.rows[i].dirty = true;
+        Ok(())
+    }
+
+    fn promote<'py>(&mut self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, FunctionCore>> {
+        self.get(i)?;
+        let obj = Bound::new(py, FunctionCore::default())?;
+        obj.try_borrow_mut()?.take_record(py, &mut self.rows[i])?;
+        Ok(obj)
+    }
+
+    /// Move a row directly into the already initialized Python subclass.
+    /// In-flight writers retain their view until they commit or roll back.
+    fn promote_into(&mut self, py: Python<'_>, i: usize, dst: &mut FunctionCore) -> PyResult<()> {
+        self.get(i)?;
+        if dst.graph.is_some() {
+            return Err(PyValueError::new_err("expected a fresh function"));
+        }
+        dst.take_record(py, &mut self.rows[i])
+    }
+
+    fn finish(&mut self) {
+        use rayon::prelude::*;
+        let rows = std::mem::take(&mut self.rows);
+        if rows.len() >= 8192
+            && let Some(pool) = crate::cfg::parallel::pool()
+        {
+            pool.install(|| rows.into_par_iter().for_each(drop));
+        }
+    }
+}
+
+pub(crate) enum CoreRef<'a, 'py> {
+    Row(&'a FunctionCore),
+    Object(PyRef<'py, FunctionCore>),
+}
+
+impl std::ops::Deref for CoreRef<'_, '_> {
+    type Target = FunctionCore;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            CoreRef::Row(r) => r,
+            CoreRef::Object(o) => o,
+        }
+    }
+}
+
+impl<'a, 'py> CoreRef<'a, 'py> {
+    pub(crate) fn read(obj: &Bound<'py, PyAny>, rows: Option<&'a FunctionRows>) -> PyResult<Self> {
+        if let Some(store) = rows
+            && obj.is_exact_instance_of::<pyo3::types::PyInt>()
+        {
+            Ok(Self::Row(store.get(obj.extract()?)?))
+        } else {
+            Ok(Self::Object(obj.cast::<FunctionCore>()?.try_borrow()?))
+        }
+    }
+}
+
+pub(crate) fn update_core<T>(
+    obj: &Bound<'_, PyAny>,
+    rows: Option<&mut FunctionRows>,
+    update: impl FnOnce(&mut FunctionCore) -> T,
+) -> PyResult<T> {
+    if let Some(store) = rows
+        && obj.is_exact_instance_of::<pyo3::types::PyInt>()
+    {
+        let i = obj.extract()?;
+        store.get(i)?;
+        Ok(update(&mut store.rows[i]))
+    } else {
+        let mut f = obj.cast::<FunctionCore>()?.try_borrow_mut()?;
+        Ok(update(&mut f))
+    }
+}
+
+/// What the function index records of a function that `take_records` stored as a record.
+pub(crate) struct RecordMeta {
+    pub(crate) name: Option<String>,
+    pub(crate) returning: Option<bool>,
+    pub(crate) block_count: usize,
+    pub(crate) size: u64,
+    pub(crate) cyclomatic_complexity: i64,
+}
+
+/// The independent index passes read only these fields. For a private
+/// generated record no Python object or borrow guard is required.
+pub(crate) struct IndexRow<'a> {
+    pub(crate) addr: u64,
+    pub(crate) blocks: usize,
+    pub(crate) flags: u8,
+    pub(crate) returning: Option<bool>,
+    pub(crate) object: Option<&'a FunctionCore>,
+    /// Borrow the serialized record's metadata. Most rows are generated
+    /// or public and need no space for its name or graph metrics.
+    pub(crate) stored: Option<&'a RecordMeta>,
+}
+
+impl<'a> IndexRow<'a> {
+    pub(crate) fn new(f: &'a FunctionCore, blocks: usize, flags: u8) -> Self {
+        Self {
+            addr: f.addr,
+            blocks,
+            flags,
+            returning: f.returning,
+            object: Some(f),
+            stored: None,
+        }
+    }
 }
 
 impl FunctionCore {
+    // FLAG_SYSCALL, FLAG_SIMPROCEDURE, FLAG_ALIGNMENT in function_index.py
+    pub(crate) fn index_flags(&self) -> u8 {
+        u8::from(self.is_syscall)
+            | (u8::from(self.is_simprocedure) << 1)
+            | (u8::from(self.is_alignment) << 2)
+    }
+
+    pub(crate) fn recovered(rec: CoreRecord) -> Self {
+        let mut f = Self::default();
+        f.apply(rec);
+        f
+    }
+
+    fn take_record(&mut self, py: Python<'_>, rec: &mut FunctionCore) -> PyResult<()> {
+        if rec.graph.is_none() {
+            return Err(PyValueError::new_err("record already published"));
+        }
+        if rec.evicted {
+            // The writer may still be holding this (already stale)
+            // record. Preserve its graph until the transaction commits.
+            let graph = rec.graph.as_mut().unwrap().publish(py)?;
+            self.apply(CoreRecord {
+                addr: rec.addr,
+                name: FuncName::Generated(rec.addr),
+                is_default_name: true,
+                binary_name: rec.binary_name.clone(),
+                is_syscall: false,
+                is_simprocedure: false,
+                is_plt: false,
+                is_alignment: rec.is_alignment,
+                returning: rec.returning,
+                graph: StoredGraph::Shared(graph),
+            });
+            self.evicted = true;
+        } else {
+            *self = std::mem::take(rec);
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, rec: CoreRecord) {
         self.addr = rec.addr;
         self.name = rec.name;
@@ -127,7 +417,9 @@ impl FunctionCore {
         self.returning = rec.returning;
         self.graph = Some(rec.graph);
     }
+}
 
+impl FunctionCore {
     /// Sets a field. A new value marks the function as modified. Raises AngrReadOnlyFunctionError when a
     /// read-only function gets a new value.
     fn set_field<T: PartialEq>(
@@ -154,16 +446,16 @@ impl FunctionCore {
     }
 
     /// Returns the graph. Raises AngrMetaOnlyFunctionError for a meta-only function.
-    pub fn checked_graph(&self, py: Python<'_>) -> PyResult<Option<&Py<FunctionGraph>>> {
+    pub(crate) fn checked_graph(&self, py: Python<'_>) -> PyResult<Option<&StoredGraph>> {
         self.graph_or_meta_only().map_err(|e| e.into_pyerr(py))
     }
 
     /// Returns the graph, or a `MetaOnly` error for a meta-only function. A caller that holds a borrow of the function
     /// must release the borrow before it calls `into_pyerr`, because creating the exception runs Python code.
-    fn graph_or_meta_only(&self) -> Result<Option<&Py<FunctionGraph>>, MetaOnly> {
+    fn graph_or_meta_only(&self) -> Result<Option<&StoredGraph>, MetaOnly> {
         if self.meta_only {
             return Err(MetaOnly {
-                name: self.name.clone(),
+                name: self.name().into_owned(),
                 addr: self.addr,
             });
         }
@@ -199,6 +491,16 @@ pub fn new_function_objects<'py>(
     cls: &Bound<'py, PyType>,
     records: Vec<CoreRecord>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    recover_objects(cls, records, false)
+}
+
+/// A fresh spillable batch may keep ordinary functions as private
+/// records until a Python reader first needs their extended state.
+pub(crate) fn recover_objects<'py>(
+    cls: &Bound<'py, PyType>,
+    records: Vec<CoreRecord>,
+    stage: bool,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let py = cls.py();
     if !cls.is_subclass_of::<FunctionCore>()? {
         return Err(PyValueError::new_err(
@@ -209,6 +511,10 @@ pub fn new_function_objects<'py>(
     let args = PyTuple::new(py, [cls])?;
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
+        if stage && rec.is_default_name && !rec.is_plt {
+            out.push(Bound::new(py, FunctionCore::recovered(rec))?.into_any());
+            continue;
+        }
         let obj = new.call1(&args)?;
         obj.cast::<FunctionCore>()?.borrow_mut().apply(rec);
         out.push(obj);
@@ -234,6 +540,56 @@ type RecordTuple = (
 
 #[pymethods]
 impl FunctionCore {
+    /// Move an unobserved record into its Python Function on first access.
+    fn _take_record(&mut self, src: &Bound<'_, Self>) -> PyResult<()> {
+        if !src.is_exact_instance_of::<Self>() || self.graph.is_some() {
+            return Err(PyValueError::new_err(
+                "expected a fresh function and a private record",
+            ));
+        }
+        let mut rec = src.try_borrow_mut()?;
+        self.take_record(src.py(), &mut rec)
+    }
+
+    /// Cheap necessary conditions from is_function_security_init_cookie.
+    /// Read the native graph of a private function before constructing its
+    /// Python views. Potential matches still use the complete matcher.
+    fn _possible_cookie_initializer(&self, py: Python<'_>) -> PyResult<bool> {
+        use crate::function_graph::SiteKind;
+        let Some(graph) = &self.graph else {
+            return Ok(false);
+        };
+        let graph = graph.read(py)?;
+        let mut sites = graph.iter_sites(SiteKind::Ret);
+        let Some(first) = sites.next() else {
+            return Ok(false);
+        };
+        if sites.next().is_none() {
+            return Ok(graph.local_predecessors(first)?.len() == 2);
+        }
+        Ok(sites.next().is_none())
+    }
+
+    /// Finalize native graphs directly. An existing Python wrapper is
+    /// borrowed exclusively, exactly as in FunctionGraph.finalize_call_batch.
+    #[staticmethod]
+    fn _finalize_calls(
+        py: Python<'_>,
+        mut funcs: Vec<PyRefMut<'_, Self>>,
+        index: &FunctionIndex,
+    ) -> PyResult<Vec<(usize, bool)>> {
+        let mut graphs = funcs
+            .iter_mut()
+            .map(|f| {
+                f.graph
+                    .as_mut()
+                    .ok_or_else(|| PyValueError::new_err("missing function graph"))?
+                    .write(py)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        FunctionGraph::finalize_batch(graphs.iter_mut().map(|g| &mut **g), index)
+    }
+
     /// Arguments are accepted and ignored so that subclass constructors keep their own signatures.
     #[new]
     #[pyo3(signature = (*_args, **_kwargs))]
@@ -242,7 +598,7 @@ impl FunctionCore {
     }
 
     fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
-        if let Some(g) = &self.graph {
+        if let Some(StoredGraph::Shared(g)) = &self.graph {
             visit.call(g)?;
         }
         if let Some(l) = &self.previous_names {
@@ -259,10 +615,13 @@ impl FunctionCore {
     #[getter(_graph)]
     fn get_graph(slf: &Bound<'_, Self>) -> PyResult<Option<Py<FunctionGraph>>> {
         let py = slf.py();
-        let graph = slf
-            .shared()?
-            .graph_or_meta_only()
-            .map(|g| g.map(|g| g.clone_ref(py)));
+        let graph = {
+            let mut core = slf.shared_mut()?;
+            match core.graph_or_meta_only() {
+                Ok(_) => Ok(core.graph.as_mut().map(|g| g.publish(py)).transpose()?),
+                Err(e) => Err(e),
+            }
+        };
         graph.map_err(|e| e.into_pyerr(py))
     }
 
@@ -271,7 +630,10 @@ impl FunctionCore {
         let old = {
             let mut core = slf.shared_mut()?;
             match core.graph_or_meta_only() {
-                Ok(_) => Ok(std::mem::replace(&mut core.graph, graph)),
+                Ok(_) => Ok(std::mem::replace(
+                    &mut core.graph,
+                    graph.map(StoredGraph::Shared),
+                )),
                 Err(e) => Err(e),
             }
         };
@@ -311,8 +673,21 @@ impl FunctionCore {
     }
 
     #[getter]
-    fn name(&self) -> &str {
-        &self.name
+    pub(crate) fn name(&self) -> Cow<'_, str> {
+        match &self.name {
+            FuncName::Text(s) => Cow::Borrowed(s),
+            FuncName::Generated(a) => Cow::Owned(format!("sub_{a:x}")),
+        }
+    }
+
+    #[getter(_name)]
+    fn raw_name(&self) -> Cow<'_, str> {
+        self.name()
+    }
+
+    #[setter(_name)]
+    fn set_raw_name(&mut self, value: String) {
+        self.name = FuncName::Text(value.into_boxed_str());
     }
 
     #[getter]
@@ -321,13 +696,37 @@ impl FunctionCore {
     }
 
     #[getter(from_signature)]
-    fn get_from_signature(&self) -> Option<&str> {
-        self.from_signature.as_deref()
+    pub(crate) fn get_from_signature(&self) -> Option<&str> {
+        self.origin.as_ref()?.signature.as_deref()
+    }
+
+    #[getter(_from_signature)]
+    fn stored_signature(&self) -> Option<&str> {
+        self.get_from_signature()
+    }
+
+    #[setter(_from_signature)]
+    fn assign_signature(&mut self, value: Option<String>) {
+        if self.origin.is_some() || value.is_some() {
+            self.origin.get_or_insert_default().signature = value;
+        }
     }
 
     #[getter]
     fn prototype_libname(&self) -> Option<&str> {
-        self.prototype_libname.as_deref()
+        self.origin.as_ref()?.library.as_deref()
+    }
+
+    #[getter(_prototype_libname)]
+    fn stored_library(&self) -> Option<&str> {
+        self.prototype_libname()
+    }
+
+    #[setter(_prototype_libname)]
+    fn assign_library(&mut self, value: Option<String>) {
+        if self.origin.is_some() || value.is_some() {
+            self.origin.get_or_insert_default().library = value;
+        }
     }
 
     #[getter]
@@ -362,7 +761,9 @@ impl FunctionCore {
             }
             format!(
                 "Function {} ({:#x}) is read-only. Get it with kb.functions.get_by_addr({:#x}) to modify it.",
-                core.name, core.addr, core.addr
+                core.name(),
+                core.addr,
+                core.addr
             )
         };
         // We create the exception after the borrow is released
@@ -409,7 +810,17 @@ impl FunctionCore {
 
     #[setter]
     fn set_binary_name(slf: &Bound<'_, Self>, v: Option<String>) -> PyResult<()> {
-        Self::set_field(slf, |core| &mut core.binary_name, v)
+        Self::set_field(slf, |core| &mut core.binary_name, v.map(Arc::from))
+    }
+
+    #[getter(_binary_name)]
+    fn raw_binary_name(&self) -> Option<&str> {
+        self.binary_name.as_deref()
+    }
+
+    #[setter(_binary_name)]
+    fn set_raw_binary_name(&mut self, name: Option<String>) {
+        self.binary_name = name.map(Arc::from);
     }
 
     #[getter]
@@ -469,18 +880,18 @@ impl FunctionCore {
         let state = {
             let mut core = slf.shared_mut()?;
             match core.graph_or_meta_only() {
-                Ok(graph) => {
-                    let graph = graph.map(|g| g.clone_ref(py));
+                Ok(_) => {
+                    let graph = core.graph.as_mut().map(|g| g.publish(py)).transpose()?;
                     let previous_names = core.previous_names(py);
                     Ok((
                         graph,
                         previous_names,
                         core.addr,
-                        core.name.clone(),
+                        core.name().into_owned(),
                         core.is_default_name,
                         core.binary_name.clone(),
-                        core.from_signature.clone(),
-                        core.prototype_libname.clone(),
+                        core.get_from_signature().map(str::to_owned),
+                        core.prototype_libname().map(str::to_owned),
                         [
                             core.is_syscall,
                             core.is_simprocedure,
@@ -530,7 +941,7 @@ impl FunctionCore {
         d.set_item(intern!(py, "_name"), name)?;
         d.set_item(intern!(py, "is_default_name"), is_default_name)?;
         d.set_item(intern!(py, "previous_names"), previous_names)?;
-        d.set_item(intern!(py, "binary_name"), binary_name)?;
+        d.set_item(intern!(py, "binary_name"), binary_name.as_deref())?;
         d.set_item(intern!(py, "_from_signature"), from_signature)?;
         d.set_item(intern!(py, "_prototype_libname"), prototype_libname)?;
         d.set_item(intern!(py, "_is_syscall"), is_syscall)?;
@@ -560,15 +971,15 @@ impl FunctionCore {
             .into_iter()
             .map(|r| CoreRecord {
                 addr: r.0,
-                name: r.1,
+                name: FuncName::Text(r.1.into_boxed_str()),
                 is_default_name: r.2,
-                binary_name: r.3,
+                binary_name: r.3.map(Arc::from),
                 is_syscall: r.4,
                 is_simprocedure: r.5,
                 is_plt: r.6,
                 is_alignment: r.7,
                 returning: r.8,
-                graph: r.9,
+                graph: StoredGraph::Shared(r.9),
             })
             .collect();
         new_function_objects(cls, recs)
@@ -584,31 +995,27 @@ impl FunctionCore {
         addrs: Option<Vec<u64>>,
     ) -> PyResult<BulkFunctions<'py>> {
         let py = cls.py();
-        let mut recs = Vec::new();
-        let mut extra = Vec::new();
-        // Creating the functions runs Python code, so we only borrow the store while we copy the records
-        let store = store.try_borrow()?;
-        let addrs = addrs.unwrap_or_else(|| store.funcs.keys().copied().collect());
-        recs.reserve(addrs.len());
-        extra.reserve(addrs.len());
+        let mut store = store.try_borrow_mut()?;
+        let addrs = addrs.unwrap_or_else(|| store.addrs());
+        let mut recs = Vec::with_capacity(addrs.len());
+        let mut extra = Vec::with_capacity(addrs.len());
         for addr in addrs {
             let r = store
-                .funcs
-                .get(&addr)
+                .lookup_mut(addr)
                 .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(addr))?;
             recs.push(CoreRecord {
                 addr,
-                name: r.name.clone(),
+                name: FuncName::Text(r.name(addr).into()),
                 is_default_name: r.is_default_name,
-                binary_name: r.binary_name.as_deref().map(str::to_owned),
+                binary_name: r.binary_name.clone(),
                 is_syscall: r.is_syscall,
                 is_simprocedure: r.is_simprocedure,
                 is_plt: r.is_plt,
                 is_alignment: r.is_alignment,
                 returning: r.returning,
-                graph: r.graph.clone_ref(py),
+                graph: StoredGraph::Shared(r.publish(py, addr)?),
             });
-            extra.push((r.previous_names.clone(), store.info_dict(py, addr)?));
+            extra.push((r.previous_names().to_vec(), store.info_dict(py, addr)?));
         }
         drop(store);
         let objs = new_function_objects(cls, recs)?;
@@ -624,103 +1031,54 @@ impl FunctionCore {
     }
 }
 
-/// The addresses of a name in insertion order. Nearly every name has one address, which needs no allocation.
+/// A plain recovered function usually needs both a generated name
+/// and a place in signature insertion order. Store the common state
+/// once. A name-only assignment must not establish signature order.
+#[derive(Clone, Copy, Default)]
+struct LabelState {
+    signature_position: Option<std::num::NonZeroU64>,
+    generated: bool,
+}
+
 #[derive(Clone, Default)]
-enum AddrSet {
-    #[default]
-    Empty,
-    One(u64),
-    Many(Box<IndexSet<u64>>),
-}
-
-impl AddrSet {
-    fn insert(&mut self, addr: u64) {
-        match self {
-            AddrSet::Empty => *self = AddrSet::One(addr),
-            AddrSet::One(first) => {
-                if *first != addr {
-                    let mut set = IndexSet::new();
-                    set.insert(*first);
-                    set.insert(addr);
-                    *self = AddrSet::Many(Box::new(set));
-                }
-            }
-            AddrSet::Many(set) => {
-                set.insert(addr);
-            }
-        }
-    }
-
-    fn shift_remove(&mut self, addr: &u64) {
-        match self {
-            AddrSet::One(first) if first == addr => *self = AddrSet::Empty,
-            AddrSet::Many(set) => {
-                set.shift_remove(addr);
-            }
-            _ => {}
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            AddrSet::Empty => true,
-            AddrSet::One(_) => false,
-            AddrSet::Many(set) => set.is_empty(),
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let (one, many) = match self {
-            AddrSet::Empty => (None, None),
-            AddrSet::One(addr) => (Some(*addr), None),
-            AddrSet::Many(set) => (None, Some(set.iter().copied())),
-        };
-        one.into_iter().chain(many.into_iter().flatten())
-    }
-}
-
-/// An address-keyed map that iterates in insertion order like a Python dict (re-inserting a removed key moves it
-/// to the end; updating a key keeps its place), with O(1) removal.
-#[derive(Clone)]
-struct SeqMap<V> {
-    map: FxHashMap<u64, (u64, V)>,
+struct LabelIndex {
+    states: FxHashMap<u64, LabelState>,
     next: u64,
+    signatures: FxHashMap<u64, String>,
 }
 
-impl<V> Default for SeqMap<V> {
-    fn default() -> Self {
-        SeqMap {
-            map: FxHashMap::default(),
-            next: 0,
+impl LabelIndex {
+    fn is_generated(&self, addr: u64) -> bool {
+        self.states.get(&addr).is_some_and(|row| row.generated)
+    }
+
+    fn set_signature(&mut self, addr: u64, label: Option<String>) -> &mut LabelState {
+        let row = self.states.entry(addr).or_default();
+        if row.signature_position.is_none() {
+            self.next += 1;
+            row.signature_position = std::num::NonZeroU64::new(self.next);
         }
-    }
-}
-
-impl<V> SeqMap<V> {
-    fn insert(&mut self, k: u64, v: V) {
-        match self.map.get_mut(&k) {
-            Some(e) => e.1 = v,
-            None => {
-                self.map.insert(k, (self.next, v));
-                self.next += 1;
-            }
+        if let Some(label) = label {
+            self.signatures.insert(addr, label);
+        } else if !self.signatures.is_empty() {
+            self.signatures.remove(&addr);
         }
+        row
     }
 
-    fn get(&self, k: u64) -> Option<&V> {
-        self.map.get(&k).map(|e| &e.1)
+    fn remove(&mut self, addr: u64) {
+        self.states.remove(&addr);
+        self.signatures.remove(&addr);
     }
 
-    fn remove(&mut self, k: u64) {
-        self.map.remove(&k);
-    }
-
-    /// Entries in insertion order.
-    fn ordered(&self) -> Vec<(u64, &V)> {
-        let mut v: Vec<(u64, u64, &V)> =
-            self.map.iter().map(|(&k, (seq, v))| (*seq, k, v)).collect();
-        v.sort_unstable_by_key(|e| e.0);
-        v.into_iter().map(|(_, k, v)| (k, v)).collect()
+    fn matching(&self, label: &str) -> Vec<u64> {
+        let mut matches: Vec<_> = self
+            .signatures
+            .iter()
+            .filter_map(|(&a, s)| (s == label).then_some(a))
+            .collect();
+        matches.sort_unstable_by_key(|addr| self.states[addr].signature_position);
+        matches
     }
 }
 
@@ -804,6 +1162,90 @@ impl ChangeLog {
     }
 }
 
+/// Most function names identify a single address. Allocate an ordered set
+/// only when two functions actually share a name.
+#[derive(Clone)]
+struct NameAddrs {
+    first: u64,
+    others: Option<Box<IndexSet<u64>>>,
+}
+
+impl NameAddrs {
+    fn insert(&mut self, addr: u64) {
+        if addr != self.first {
+            self.others.get_or_insert_default().insert(addr);
+        }
+    }
+
+    /// Return true when removing the last address of this name.
+    fn remove_and_check_empty(&mut self, addr: u64) -> bool {
+        if self.first == addr {
+            let Some(next) = self
+                .others
+                .as_mut()
+                .and_then(|set| set.shift_remove_index(0))
+            else {
+                return true;
+            };
+            self.first = next;
+        } else if let Some(set) = &mut self.others {
+            set.shift_remove(&addr);
+        }
+        false
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.first).chain(self.others.iter().flat_map(|set| set.iter().copied()))
+    }
+}
+
+// Membership is independent of the cached properties. In particular,
+// discarding an address leaves the cached flags and return state alone.
+// Block-count insertion order is independent of address membership
+// and of the first status or flag assignment. Keep its own rank.
+#[derive(Clone, Copy)]
+struct Attributes {
+    active: bool,
+    flags: Option<u8>,
+    returning: Option<bool>,
+    block_count: usize,
+    block_order: Option<std::num::NonZeroU64>,
+}
+
+impl Attributes {
+    fn new(active: bool) -> Self {
+        Self {
+            active,
+            flags: None,
+            returning: Some(true),
+            block_count: 0,
+            block_order: None,
+        }
+    }
+
+    fn set_count(&mut self, count: usize, next: &mut u64) {
+        if self.block_order.is_none() {
+            *next += 1;
+            self.block_order = std::num::NonZeroU64::new(*next);
+        }
+        self.block_count = count;
+    }
+
+    fn recover(
+        &mut self,
+        active: bool,
+        flags: u8,
+        returning: Option<bool>,
+        blocks: usize,
+        next: &mut u64,
+    ) {
+        self.active = active;
+        self.flags = Some(flags);
+        self.returning = returning;
+        self.set_count(blocks, next);
+    }
+}
+
 /// The ordered address set of a function map and the address-keyed caches of its FunctionManager.
 ///
 /// The caches follow the Python containers they replace: dict-like caches keep insertion order, and set results
@@ -812,20 +1254,21 @@ impl ChangeLog {
 #[derive(Clone, Default)]
 pub struct FunctionIndex {
     addrs: BTreeSet<u64>,
-    nonreturning: FxHashSet<u64>,
-    unknown_returning: FxHashSet<u64>,
-    block_counts: SeqMap<usize>,
-    names: FxHashMap<u64, String>,
-    name_to_addrs: FxHashMap<String, AddrSet>,
-    old_name_to_addrs: FxHashMap<String, AddrSet>,
-    from_signature: SeqMap<Option<String>>,
-    /// The FLAG_* bits of each function.
-    flags: FxHashMap<u64, u8>,
+    attributes: FxHashMap<u64, Attributes>,
+    next_count: u64,
+    /// Only explicit names and aliases need to own a string.
+    labels: LabelIndex,
+    names: FxHashMap<u64, Arc<str>>,
+    name_to_addrs: FxHashMap<Arc<str>, NameAddrs>,
+    // Only an explicit sub_* name could alias a new generated name.
+    // Remain conservative if one is later removed.
+    has_sub_labels: bool,
+    old_name_to_addrs: FxHashMap<String, IndexSet<u64>>,
     /// (size, cyclomatic complexity) of each function that is not in memory.
     size_info: FxHashMap<u64, (u64, i64)>,
     key_funcs: IndexMap<String, IndexSet<u64>>,
     /// min_addr -> (max_addr, binary basename) of objects whose binary name was looked up.
-    binnames: BTreeMap<u64, (u64, Option<String>)>,
+    binnames: BTreeMap<u64, (u64, Option<Arc<str>>)>,
     /// min_addr -> max_addr of objects whose PLT stubs were collected, and the stubs.
     plt_ranges: BTreeMap<u64, u64>,
     plt_addrs: FxHashSet<u64>,
@@ -841,6 +1284,248 @@ fn set_of<'py>(
         s.add(a)?;
     }
     Ok(s)
+}
+
+impl FunctionIndex {
+    fn eviction_order<'a>(
+        &mut self,
+        py: Python<'_>,
+        functions: impl ExactSizeIterator<Item = &'a FunctionCore>,
+        first_write: bool,
+    ) -> PyResult<Option<Vec<(SpillKey, usize)>>> {
+        use rayon::prelude::*;
+        let mut graphs = Vec::with_capacity(functions.len());
+        for f in functions {
+            let graph = f
+                .graph
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("missing graph"))?;
+            graphs.push((f.addr, graph.read(py)?));
+        }
+        // The first spill can sort the keys as part of this pass. Keep
+        // the cached property updates in eviction order, even for duplicate
+        // keys. A subsequent write may need arbitrary metadata and order.
+        if first_write && let Some(pool) = crate::cfg::parallel::pool() {
+            let results = crate::cfg::parallel::filter_map_graphs(&graphs, |addr, g| {
+                Some((
+                    addr,
+                    (g.local_size(), g.cyclomatic_complexity()),
+                    SpillKey::new(addr),
+                ))
+            });
+            let mut order = Vec::with_capacity(results.len());
+            self.size_info.reserve(results.len());
+            for (i, (addr, values, key)) in results.into_iter().enumerate() {
+                self.size_info.insert(addr, values);
+                order.push((key, i));
+            }
+            pool.install(|| order.par_sort_unstable());
+            return Ok(Some(order));
+        }
+        self.size_info
+            .extend(crate::cfg::parallel::filter_map_graphs(
+                &graphs,
+                |addr, g| Some((addr, (g.local_size(), g.cyclomatic_complexity()))),
+            ));
+        Ok(None)
+    }
+
+    fn mark_alignment(&mut self, f: &mut FunctionCore, flag: u8) {
+        if !f.is_alignment {
+            f.set_is_alignment(true);
+            self.set_flag(f.addr, flag, true);
+        }
+    }
+
+    pub(crate) fn contains_addr(&self, addr: u64) -> bool {
+        self.attributes
+            .get(&addr)
+            .map_or_else(|| self.addrs.contains(&addr), |a| a.active)
+    }
+
+    /// Addresses without cached return information default to returning.
+    pub(crate) fn status(&self, addr: u64) -> Option<bool> {
+        self.attributes
+            .get(&addr)
+            .map_or(Some(true), |a| a.returning)
+    }
+
+    fn ordered_counts(&self, filter: Option<usize>) -> impl Iterator<Item = (u64, usize)> {
+        let mut items: Vec<_> = self
+            .attributes
+            .iter()
+            .filter_map(|(&addr, row)| {
+                let rank = row.block_order?;
+                filter
+                    .is_none_or(|n| row.block_count == n)
+                    .then_some((rank, addr, row.block_count))
+            })
+            .collect();
+        items.sort_unstable_by_key(|&(rank, ..)| rank);
+        items.into_iter().map(|(_, addr, count)| (addr, count))
+    }
+
+    /// An absent function is distinct from an active function with unknown status.
+    pub(crate) fn jump_status(&self, addr: u64) -> Option<Option<bool>> {
+        match self.attributes.get(&addr) {
+            Some(a) => a.active.then_some(a.returning),
+            None => self.addrs.contains(&addr).then_some(Some(true)),
+        }
+    }
+
+    /// A missing callee, like an undecided one, cannot justify a conclusion.
+    pub(crate) fn active_status(&self, addr: u64) -> Option<bool> {
+        self.jump_status(addr).flatten()
+    }
+
+    fn matching_status(&self, status: Option<bool>) -> Vec<u64> {
+        let mut addrs: Vec<_> = self
+            .attributes
+            .iter()
+            .filter_map(|(&addr, a)| (a.returning == status).then_some(addr))
+            .collect();
+        addrs.sort_unstable();
+        addrs
+    }
+}
+
+impl FunctionIndex {
+    pub(crate) fn shared_binary_name(&self, addr: u64) -> Option<Option<Arc<str>>> {
+        let (_, (end, name)) = self.binnames.range(..=addr).next_back()?;
+        (addr < *end).then(|| name.clone())
+    }
+
+    pub(crate) fn add_generated(&mut self, addr: u64, signature: Option<String>) {
+        let state = self.labels.set_signature(addr, signature);
+        if !self.has_sub_labels && !state.generated && !self.names.contains_key(&addr) {
+            state.generated = true;
+        } else {
+            self.name_changed(addr, None, &format!("sub_{addr:x}"));
+        }
+    }
+
+    pub(crate) fn reserve_labels(&mut self, count: usize) {
+        let states = &mut self.labels.states;
+        states.reserve(count.saturating_sub(states.len()));
+    }
+
+    pub(crate) fn reserve_functions(&mut self, count: usize) {
+        self.attributes.reserve(count);
+        self.labels.states.reserve(count);
+    }
+
+    /// Build independent indexes concurrently. Every ordered map still
+    /// sees the records in creation order. The address set alone sorts.
+    pub(crate) fn index_recovered(&mut self, rows: &[IndexRow<'_>]) {
+        let mut membership = Self {
+            addrs: std::mem::take(&mut self.addrs),
+            changes: std::mem::take(&mut self.changes),
+            ..Default::default()
+        };
+        let mut next_count = self.next_count;
+        let mut attributes = std::mem::take(&mut self.attributes);
+        rayon::scope(|scope| {
+            scope.spawn(|_| {
+                if membership.addrs.is_empty() && !membership.changes.enabled {
+                    membership.addrs = rows.iter().map(|f| f.addr).collect();
+                } else {
+                    for f in rows {
+                        membership.add(f.addr);
+                    }
+                }
+            });
+            scope.spawn(|_| {
+                for f in rows {
+                    attributes
+                        .entry(f.addr)
+                        .or_insert_with(|| Attributes::new(true))
+                        .recover(true, f.flags, f.returning, f.blocks, &mut next_count);
+                }
+            });
+            for f in rows {
+                let Some(f) = f.object else {
+                    if let Some(meta) = f.stored {
+                        self.set_size_info(f.addr, meta.size, meta.cyclomatic_complexity);
+                        if let Some(name) = meta.name.as_deref() {
+                            self.labels.set_signature(f.addr, None);
+                            self.name_changed(f.addr, None, name);
+                            continue;
+                        }
+                    }
+                    self.add_generated(f.addr, None);
+                    continue;
+                };
+                if matches!(f.name, FuncName::Generated(a) if a == f.addr) {
+                    self.add_generated(f.addr, f.get_from_signature().map(str::to_owned));
+                } else {
+                    self.labels
+                        .set_signature(f.addr, f.get_from_signature().map(str::to_owned));
+                    self.name_changed(f.addr, None, &f.name());
+                }
+            }
+        });
+        self.addrs = membership.addrs;
+        self.changes = membership.changes;
+        self.next_count = next_count;
+        self.attributes = attributes;
+    }
+
+    fn default_addr(name: &str) -> Option<u64> {
+        let hex = name.strip_prefix("sub_")?;
+        if (hex.len() > 1 && hex.starts_with('0'))
+            || !hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    }
+
+    fn implicit_addr(&self, name: &str) -> Option<u64> {
+        Self::default_addr(name).filter(|&a| self.labels.is_generated(a))
+    }
+
+    fn index_name(&mut self, name: Arc<str>, addr: u64) {
+        self.has_sub_labels |= name.starts_with("sub_");
+        // A label or bulk-loaded alias may have the same spelling as an
+        // existing default name. Preserve the original insertion order.
+        if let Some(first) = self.implicit_addr(&name) {
+            self.labels.states.get_mut(&first).unwrap().generated = false;
+            self.names.insert(first, name.clone());
+            self.name_to_addrs.insert(
+                name.clone(),
+                NameAddrs {
+                    first,
+                    others: None,
+                },
+            );
+        }
+        self.name_to_addrs
+            .entry(name)
+            .and_modify(|addrs| addrs.insert(addr))
+            .or_insert(NameAddrs {
+                first: addr,
+                others: None,
+            });
+    }
+
+    fn remove_name_addr(&mut self, name: &str, addr: u64) {
+        if self
+            .name_to_addrs
+            .get_mut(name)
+            .is_some_and(|addrs| addrs.remove_and_check_empty(addr))
+        {
+            self.name_to_addrs.remove(name);
+        }
+    }
+
+    fn current_addrs(&self, name: &str) -> impl Iterator<Item = u64> + '_ {
+        self.implicit_addr(name).into_iter().chain(
+            self.name_to_addrs
+                .get(name)
+                .into_iter()
+                .flat_map(NameAddrs::iter),
+        )
+    }
 }
 
 #[pymethods]
@@ -860,6 +1545,9 @@ impl FunctionIndex {
     pub fn add(&mut self, addr: u64) -> bool {
         let new = self.addrs.insert(addr);
         if new {
+            if let Some(a) = self.attributes.get_mut(&addr) {
+                a.active = true;
+            }
             self.changes.record(addr, true);
         }
         new
@@ -869,6 +1557,9 @@ impl FunctionIndex {
     pub fn discard(&mut self, addr: u64) -> bool {
         let present = self.addrs.remove(&addr);
         if present {
+            if let Some(a) = self.attributes.get_mut(&addr) {
+                a.active = false;
+            }
             self.changes.record(addr, false);
         }
         present
@@ -877,6 +1568,9 @@ impl FunctionIndex {
     /// Also starts a new change log: cursors taken before are invalid.
     pub fn clear_addrs(&mut self) {
         self.addrs.clear();
+        for a in self.attributes.values_mut() {
+            a.active = false;
+        }
         self.changes = ChangeLog::default();
     }
 
@@ -893,7 +1587,7 @@ impl FunctionIndex {
 
     pub fn __contains__(&self, addr: &Bound<'_, PyAny>) -> bool {
         match addr.extract::<u64>() {
-            Ok(a) => self.addrs.contains(&a),
+            Ok(a) => self.contains_addr(a),
             Err(_) => false,
         }
     }
@@ -963,57 +1657,163 @@ impl FunctionIndex {
     // --- returning status -----------------------------------------------------------------------
 
     pub fn set_returning(&mut self, addr: u64, v: Option<bool>) {
-        match v {
-            Some(false) => {
-                self.nonreturning.insert(addr);
-                self.unknown_returning.remove(&addr);
+        if let Some(a) = self.attributes.get_mut(&addr) {
+            if a.flags.is_none() && a.block_order.is_none() && v == Some(true) {
+                self.attributes.remove(&addr);
+            } else {
+                a.returning = v;
             }
-            Some(true) => {
-                self.nonreturning.remove(&addr);
-                self.unknown_returning.remove(&addr);
-            }
-            None => {
-                self.unknown_returning.insert(addr);
-                self.nonreturning.remove(&addr);
-            }
+        } else if v != Some(true) {
+            self.attributes.insert(
+                addr,
+                Attributes {
+                    returning: v,
+                    ..Attributes::new(self.addrs.contains(&addr))
+                },
+            );
         }
     }
 
     pub fn is_nonreturning(&self, addr: u64) -> bool {
-        self.nonreturning.contains(&addr)
+        self.status(addr) == Some(false)
+    }
+
+    /// Apply a run of known-positive results in the same order as the
+    /// Function.is_alignment setter, including its clean no-op case.
+    #[pyo3(signature=(funcs,flag,rows=None))]
+    fn mark_alignments(
+        &mut self,
+        funcs: &Bound<'_, PyList>,
+        flag: u8,
+        mut rows: Option<&mut FunctionRows>,
+    ) -> PyResult<()> {
+        for obj in funcs.iter() {
+            update_core(&obj, rows.as_deref_mut(), |f| self.mark_alignment(f, flag))?;
+        }
+        Ok(())
+    }
+
+    /// The resident passes encounter long runs of ordinary private
+    /// records. Validate the whole run before the first LRU or flag
+    /// change. Any published, duplicate or borrowed record can still
+    /// go through the manager's usual checked lookup.
+    fn _mark_staged_alignments(
+        &mut self,
+        data: &Bound<'_, PyDict>,
+        order: &Bound<'_, PyDict>,
+        addresses: &Bound<'_, PyList>,
+        flag: u8,
+    ) -> PyResult<bool> {
+        if !data.is_exact_instance_of::<PyDict>() || !order.is_exact_instance_of::<PyDict>() {
+            return Ok(false);
+        }
+        let mut selected = Vec::with_capacity(addresses.len());
+        for key in addresses.iter() {
+            let Some(obj) = data.get_item(&key)? else {
+                return Ok(false);
+            };
+            let Ok(core) = obj.cast_exact::<FunctionCore>() else {
+                return Ok(false);
+            };
+            let Ok(f) = core.try_borrow_mut() else {
+                return Ok(false);
+            };
+            selected.push(f);
+        }
+        Self::_touch_all(order, addresses)?;
+        for mut f in selected {
+            self.mark_alignment(&mut f, flag);
+        }
+        Ok(true)
+    }
+
+    /// Commit the batch in order only if all decisions are local. A call
+    /// to the unresolved target can require reachability through other
+    /// functions, so leave the original order and LRU intact in that case.
+    #[pyo3(signature = (funcs, unresolved=None,rows=None))]
+    fn finish_returns(
+        &mut self,
+        funcs: &Bound<'_, PyList>,
+        unresolved: Option<u64>,
+        mut rows: Option<&mut FunctionRows>,
+    ) -> PyResult<bool> {
+        let mut results = Vec::with_capacity(funcs.len());
+        for obj in funcs.iter() {
+            let f = CoreRef::read(&obj, rows.as_deref())?;
+            if f.returning.is_some() {
+                results.push(None);
+                continue;
+            }
+            let graph = f
+                .graph
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("missing graph"))?
+                .read(funcs.py())?;
+            let returns = graph.has_any_endpoint();
+            if !returns && unresolved.is_some_and(|target| graph.has_call_to(target)) {
+                return Ok(false);
+            }
+            results.push(Some(returns));
+        }
+        for (obj, result) in funcs.iter().zip(results) {
+            if result.is_some() {
+                update_core(&obj, rows.as_deref_mut(), |f| {
+                    f.returning = result;
+                    f.dirty = true;
+                    self.set_returning(f.addr, result);
+                })?;
+            }
+        }
+        Ok(true)
     }
 
     pub fn is_returning_unknown(&self, addr: u64) -> bool {
-        self.unknown_returning.contains(&addr)
+        self.status(addr).is_none()
     }
 
     pub fn nonreturning_addrs(&self) -> Vec<u64> {
-        let mut v: Vec<u64> = self.nonreturning.iter().copied().collect();
-        v.sort_unstable();
-        v
+        self.matching_status(Some(false))
     }
 
     pub fn unknown_returning_addrs(&self) -> Vec<u64> {
-        let mut v: Vec<u64> = self.unknown_returning.iter().copied().collect();
-        v.sort_unstable();
-        v
+        self.matching_status(None)
     }
 
     // --- block counts ---------------------------------------------------------------------------
 
     pub fn set_block_count(&mut self, addr: u64, count: usize) {
-        self.block_counts.insert(addr, count);
+        self.attributes
+            .entry(addr)
+            .or_insert_with(|| Attributes::new(self.addrs.contains(&addr)))
+            .set_count(count, &mut self.next_count);
     }
 
     pub fn block_count(&self, addr: u64) -> Option<usize> {
-        self.block_counts.get(addr).copied()
+        let row = self.attributes.get(&addr)?;
+        row.block_order.map(|_| row.block_count)
+    }
+
+    /// Live addresses only, in the same order as the function map's cursor.
+    fn active_addrs_with_block_count(&self, count: usize) -> Vec<u64> {
+        // The count lives with membership. Scan those rows once and
+        // order only matches, without probing the map for every address.
+        let mut matches: Vec<_> = self
+            .attributes
+            .iter()
+            .filter_map(|(&addr, row)| {
+                (row.active && row.block_order.is_some() && row.block_count == count)
+                    .then_some(addr)
+            })
+            .collect();
+        matches.sort_unstable();
+        matches
     }
 
     /// The block counts as a dict, in insertion order.
     pub fn block_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        for (a, c) in self.block_counts.ordered() {
-            d.set_item(a, *c)?;
+        for (a, c) in self.ordered_counts(None) {
+            d.set_item(a, c)?;
         }
         Ok(d)
     }
@@ -1023,14 +1823,7 @@ impl FunctionIndex {
         py: Python<'py>,
         count: usize,
     ) -> PyResult<Bound<'py, PySet>> {
-        set_of(
-            py,
-            self.block_counts
-                .ordered()
-                .into_iter()
-                .filter(|&(_, &c)| c == count)
-                .map(|(a, _)| a),
-        )
+        set_of(py, self.ordered_counts(Some(count)).map(|(a, _)| a))
     }
 
     // --- names ----------------------------------------------------------------------------------
@@ -1038,31 +1831,36 @@ impl FunctionIndex {
     /// `FunctionManager.function_name_changed`
     #[pyo3(signature = (addr, old_name, new_name))]
     pub fn name_changed(&mut self, addr: u64, old_name: Option<&str>, new_name: &str) {
-        if let Some(old) = old_name {
-            if let Some(addrs) = self.name_to_addrs.get_mut(old) {
-                addrs.shift_remove(&addr);
-                if addrs.is_empty() {
-                    self.name_to_addrs.remove(old);
-                }
+        if let Some(state) = self.labels.states.get_mut(&addr)
+            && std::mem::take(&mut state.generated)
+        {
+            // Replacing the forward entry without supplying its old name
+            // leaves the previous reverse entry intact, as for named labels.
+            if old_name.and_then(Self::default_addr) != Some(addr) {
+                self.index_name(Arc::from(format!("sub_{addr:x}")), addr);
             }
+        }
+        if let Some(old) = old_name {
+            self.remove_name_addr(old, addr);
             self.old_name_to_addrs
                 .entry(old.to_owned())
                 .or_default()
                 .insert(addr);
         }
-        self.name_to_addrs
-            .entry(new_name.to_owned())
-            .or_default()
-            .insert(addr);
-        self.names.insert(addr, new_name.to_owned());
+        if Self::default_addr(new_name) == Some(addr) && !self.name_to_addrs.contains_key(new_name)
+        {
+            self.names.remove(&addr);
+            self.labels.states.entry(addr).or_default().generated = true;
+            return;
+        }
+        let name = Arc::<str>::from(new_name);
+        self.index_name(name.clone(), addr);
+        self.names.insert(addr, name);
     }
 
     /// Adds an address under a name without touching the address-to-name cache (bulk loading).
     pub fn add_name_addr(&mut self, name: &str, addr: u64) {
-        self.name_to_addrs
-            .entry(name.to_owned())
-            .or_default()
-            .insert(addr);
+        self.index_name(Arc::from(name), addr);
     }
 
     /// Adds an address under a previous name.
@@ -1073,25 +1871,27 @@ impl FunctionIndex {
             .insert(addr);
     }
 
-    pub fn name(&self, addr: u64) -> Option<&str> {
-        self.names.get(&addr).map(String::as_str)
+    pub fn name(&self, addr: u64) -> Option<Cow<'_, str>> {
+        if let Some(name) = self.names.get(&addr) {
+            Some(Cow::Borrowed(name.as_ref()))
+        } else {
+            self.labels
+                .is_generated(addr)
+                .then(|| Cow::Owned(format!("sub_{addr:x}")))
+        }
     }
 
     /// Addresses of the functions named `name` (and, optionally, previously named `name`), in ascending order.
     #[pyo3(signature = (name, check_previous_names=false))]
     pub fn addrs_by_name(&self, name: &str, check_previous_names: bool) -> Vec<u64> {
-        let mut out: Vec<u64> = self
-            .name_to_addrs
-            .get(name)
-            .into_iter()
-            .flat_map(AddrSet::iter)
-            .collect();
+        let mut out: Vec<_> = self.current_addrs(name).collect();
         if check_previous_names {
             out.extend(
                 self.old_name_to_addrs
                     .get(name)
                     .into_iter()
-                    .flat_map(AddrSet::iter),
+                    .flatten()
+                    .copied(),
             );
             out.sort_unstable();
             out.dedup();
@@ -1110,18 +1910,15 @@ impl FunctionIndex {
         name: &str,
         check_previous_names: bool,
     ) -> PyResult<Bound<'py, PySet>> {
-        let cur = self
-            .name_to_addrs
-            .get(name)
-            .into_iter()
-            .flat_map(AddrSet::iter);
+        let cur = self.current_addrs(name);
         if check_previous_names {
             set_of(
                 py,
                 self.old_name_to_addrs
                     .get(name)
                     .into_iter()
-                    .flat_map(AddrSet::iter)
+                    .flatten()
+                    .copied()
                     .chain(cur),
             )
         } else {
@@ -1133,11 +1930,11 @@ impl FunctionIndex {
 
     #[pyo3(signature = (addr, from_signature))]
     pub fn set_from_signature(&mut self, addr: u64, from_signature: Option<String>) {
-        self.from_signature.insert(addr, from_signature);
+        self.labels.set_signature(addr, from_signature);
     }
 
     pub fn from_signature(&self, addr: u64) -> Option<&str> {
-        self.from_signature.get(addr).and_then(|s| s.as_deref())
+        self.labels.signatures.get(&addr).map(String::as_str)
     }
 
     pub fn addrs_from_signature<'py>(
@@ -1145,14 +1942,7 @@ impl FunctionIndex {
         py: Python<'py>,
         from_signature: &str,
     ) -> PyResult<Bound<'py, PySet>> {
-        set_of(
-            py,
-            self.from_signature
-                .ordered()
-                .into_iter()
-                .filter(|(_, s)| s.as_deref() == Some(from_signature))
-                .map(|(a, _)| a),
-        )
+        set_of(py, self.labels.matching(from_signature))
     }
 
     // --- key functions --------------------------------------------------------------------------
@@ -1203,16 +1993,23 @@ impl FunctionIndex {
 
     /// The FLAG_* bits of a function, or None if the function's flags were never recorded.
     pub fn flags(&self, addr: u64) -> Option<u8> {
-        self.flags.get(&addr).copied()
+        self.attributes.get(&addr).and_then(|a| a.flags)
     }
 
     pub fn set_flags(&mut self, addr: u64, flags: u8) {
-        self.flags.insert(addr, flags);
+        self.attributes
+            .entry(addr)
+            .or_insert_with(|| Attributes::new(self.addrs.contains(&addr)))
+            .flags = Some(flags);
     }
 
     /// Sets or clears one flag of a function whose flags are recorded.
     pub fn set_flag(&mut self, addr: u64, flag: u8, v: bool) {
-        if let Some(f) = self.flags.get_mut(&addr) {
+        if let Some(f) = self
+            .attributes
+            .get_mut(&addr)
+            .and_then(|a| a.flags.as_mut())
+        {
             if v {
                 *f |= flag;
             } else {
@@ -1230,6 +2027,194 @@ impl FunctionIndex {
 
     pub fn set_size_info(&mut self, addr: u64, size: u64, complexity: i64) {
         self.size_info.insert(addr, (size, complexity));
+    }
+
+    /// Partition a fully resident chunk before changing the LRU. Keep
+    /// the original keys for the touches and retain only candidate graphs.
+    /// Custom records must use the Python properties and lookup path.
+    #[staticmethod]
+    #[pyo3(signature=(data,addresses,cls,manager,rows=None))]
+    fn _alignment_chunk<'py>(
+        data: &Bound<'py, PyDict>,
+        addresses: &Bound<'py, PyList>,
+        cls: &Bound<'py, PyType>,
+        manager: &Bound<'py, PyAny>,
+        rows: Option<&FunctionRows>,
+    ) -> PyResult<Option<AlignmentChunk<'py>>> {
+        let mut skipped = Vec::new();
+        let mut candidates = Vec::with_capacity(addresses.len());
+        let mut graphs = Vec::with_capacity(addresses.len());
+        for key in addresses.iter() {
+            let Some(obj) = data.get_item(&key)? else {
+                return Ok(None);
+            };
+            if !(rows.is_some() && obj.is_exact_instance_of::<pyo3::types::PyInt>())
+                && !obj.is_exact_instance_of::<FunctionCore>()
+                && (!obj.get_type().is(cls)
+                    || !obj
+                        .getattr(intern!(data.py(), "_function_manager"))?
+                        .is(manager))
+            {
+                return Ok(None);
+            }
+            let f = CoreRef::read(&obj, rows)?;
+            if f.is_simprocedure || f.is_syscall || f.is_plt {
+                skipped.push(key);
+            } else {
+                candidates.push(key);
+                graphs.push(obj);
+            }
+        }
+        Ok(Some((skipped, candidates, graphs)))
+    }
+
+    /// A new batch needs only insertion order until its first spill.
+    /// Move an integer key to the end under the GIL. Keep the ordinary
+    /// OrderedDict for stale, public or already evicting maps.
+    #[staticmethod]
+    pub(crate) fn _touch_order(order: &Bound<'_, PyDict>, addr: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !order.is_exact_instance_of::<PyDict>() {
+            return Err(PyValueError::new_err("expected a private insertion order"));
+        }
+        order.del_item(addr)?;
+        order.set_item(addr, order.py().None())
+    }
+
+    #[staticmethod]
+    fn _touch_all(order: &Bound<'_, PyDict>, addresses: &Bound<'_, PyList>) -> PyResult<()> {
+        if !order.is_exact_instance_of::<PyDict>() {
+            return Err(PyValueError::new_err("expected a private insertion order"));
+        }
+        let none = order.py().None();
+        for key in addresses.iter() {
+            order.del_item(&key)?;
+            order.set_item(&key, &none)?;
+        }
+        Ok(())
+    }
+
+    /// Select a full batch from the first, private recovery map. Check
+    /// every entry before changing the LRU. Stale keys, clean records
+    /// and subclasses need the ordinary per-function eviction path.
+    #[pyo3(signature=(data, order, count, cls, rows=None))]
+    fn _initial_victims<'py>(
+        &mut self,
+        data: &Bound<'py, PyDict>,
+        order: &Bound<'py, PyAny>,
+        count: usize,
+        cls: &Bound<'py, PyType>,
+        rows: Option<&mut FunctionRows>,
+    ) -> PyResult<Option<Victims<'py>>> {
+        if count > data.len() || count > order.len()? {
+            return Ok(None);
+        }
+        enum Victim<'py> {
+            Row(usize),
+            Object(PyRefMut<'py, FunctionCore>),
+        }
+        impl Victim<'_> {
+            fn core<'a>(&'a self, rows: &'a FunctionRows) -> &'a FunctionCore {
+                match self {
+                    Self::Row(i) => &rows.rows[*i],
+                    Self::Object(f) => f,
+                }
+            }
+        }
+        let mut empty = FunctionRows::default();
+        let rows = rows.unwrap_or(&mut empty);
+        let mut selected = Vec::with_capacity(count);
+        for key in order.try_iter()?.take(count) {
+            let key = key?;
+            if !key.is_exact_instance_of::<pyo3::types::PyInt>() {
+                return Ok(None);
+            }
+            let Some(obj) = data.get_item(&key)? else {
+                return Ok(None);
+            };
+            let victim = if obj.is_exact_instance_of::<pyo3::types::PyInt>() {
+                let i = obj.extract()?;
+                rows.get(i)?;
+                Victim::Row(i)
+            } else {
+                if !obj.is_exact_instance_of::<FunctionCore>()
+                    && (!obj.get_type().is(cls)
+                        || obj.getattr(intern!(data.py(), "_block_ids"))?.is_truthy()?)
+                {
+                    // The Python eviction loop pins functions with interned block IDs.
+                    return Ok(None);
+                }
+                let Ok(f) = obj.cast::<FunctionCore>()?.try_borrow_mut() else {
+                    return Ok(None);
+                };
+                Victim::Object(f)
+            };
+            let f = victim.core(rows);
+            if !f.dirty || f.graph.is_none() || key.extract::<u64>().ok() != Some(f.addr) {
+                return Ok(None);
+            }
+            selected.push((key, obj, victim));
+        }
+        if selected.len() != count {
+            return Ok(None);
+        }
+        // Keep the validated borrows through size collection. The
+        // general path would first construct a Python list just to
+        // unpack each item and acquire another guard on the same core.
+        let ordered = self.eviction_order(
+            data.py(),
+            selected.iter().map(|(_, _, f)| f.core(rows)),
+            true,
+        )?;
+        let mut addresses = Vec::with_capacity(count);
+        for (key, _, f) in &mut selected {
+            // OrderedDict has its own deletion slot.
+            order.del_item(&*key)?;
+            let f = match f {
+                Victim::Row(i) => &mut rows.rows[*i],
+                Victim::Object(f) => &mut **f,
+            };
+            f.evicted = true;
+            f.dirty = false;
+            addresses.push(key.clone());
+        }
+        if let Some(order) = ordered {
+            let mut keys = Vec::with_capacity(count);
+            let mut sorted = Vec::with_capacity(count);
+            for (key, i) in order {
+                keys.push(PyBytes::new(data.py(), key.as_bytes()));
+                sorted.push(selected[i].1.clone());
+            }
+            return Ok(Some((addresses, sorted, Some(keys))));
+        }
+        let records = selected.into_iter().map(|(_, obj, _)| obj).collect();
+        Ok(Some((addresses, records, None)))
+    }
+
+    /// Compute the cached properties before the LRU drops its graph references.
+    /// Workers borrow plain graphs, leaving the Python functions and the
+    /// insertion of results into the shared index on the calling thread.
+    #[pyo3(signature = (funcs, *, first_write=false))]
+    fn prepare_eviction<'py>(
+        &mut self,
+        funcs: &Bound<'py, PyList>,
+        first_write: bool,
+    ) -> PyResult<Option<InitialWrite<'py>>> {
+        let functions: Vec<_> = funcs
+            .iter()
+            .map(|obj| Ok::<_, PyErr>(obj.cast::<FunctionCore>()?.try_borrow()?))
+            .collect::<PyResult<_>>()?;
+        if let Some(order) =
+            self.eviction_order(funcs.py(), functions.iter().map(|f| &**f), first_write)?
+        {
+            let mut keys = Vec::with_capacity(order.len());
+            let mut sorted = Vec::with_capacity(order.len());
+            for (key, i) in order {
+                keys.push(PyBytes::new(funcs.py(), key.as_bytes()));
+                sorted.push(funcs.get_item(i)?);
+            }
+            return Ok(Some((keys, sorted)));
+        }
+        Ok(None)
     }
 
     pub fn discard_size_info(&mut self, addr: u64) {
@@ -1250,28 +2235,22 @@ impl FunctionIndex {
         name: &str,
         flags: u8,
     ) {
-        self.flags.insert(addr, flags);
-        self.set_returning(addr, returning);
-        self.block_counts.insert(addr, block_count);
-        self.from_signature.insert(addr, from_signature);
+        let active = self.addrs.contains(&addr);
+        self.attributes
+            .entry(addr)
+            .or_insert_with(|| Attributes::new(active))
+            .recover(active, flags, returning, block_count, &mut self.next_count);
+        self.labels.set_signature(addr, from_signature);
         self.name_changed(addr, None, name);
     }
 
     /// The cache part of `FunctionManager.__delitem__`.
     pub fn function_removed(&mut self, addr: u64, previous_names: Vec<String>) {
-        self.nonreturning.remove(&addr);
-        self.unknown_returning.remove(&addr);
-        self.block_counts.remove(addr);
-        if let Some(name) = self.names.remove(&addr)
-            && let Some(addrs) = self.name_to_addrs.get_mut(&name)
-        {
-            addrs.shift_remove(&addr);
-            if addrs.is_empty() {
-                self.name_to_addrs.remove(&name);
-            }
+        self.attributes.remove(&addr);
+        if let Some(name) = self.names.remove(&addr) {
+            self.remove_name_addr(&name, addr);
         }
-        self.from_signature.remove(addr);
-        self.flags.remove(&addr);
+        self.labels.remove(addr);
         self.size_info.remove(&addr);
         for old in previous_names {
             if let Some(s) = self.old_name_to_addrs.get_mut(&old) {
@@ -1304,7 +2283,8 @@ impl FunctionIndex {
 
     #[pyo3(signature = (min_addr, max_addr, name))]
     pub fn cache_binary_name(&mut self, min_addr: u64, max_addr: u64, name: Option<String>) {
-        self.binnames.insert(min_addr, (max_addr, name));
+        self.binnames
+            .insert(min_addr, (max_addr, name.map(Arc::from)));
     }
 
     /// None if no cached object range contains `addr`; otherwise whether `addr` is a known PLT stub.
@@ -1334,6 +2314,9 @@ impl FunctionIndex {
 }
 
 pub fn function_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(spill::encode_functions, m)?)?;
+    m.add_class::<spill::SpillTable>()?;
+    m.add_class::<FunctionRows>()?;
     m.add_class::<FunctionCore>()?;
     m.add_class::<FunctionIndex>()?;
     m.add_function(wrap_pyfunction!(new_change_epoch, m)?)?;
@@ -1347,6 +2330,160 @@ pub fn function_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spill_keys_sort_like_decimal_bytes() {
+        let values = [u64::MAX, 42, 1, 10, 0, 1000000, 100, 11, 20, 1 << 63, 9, 42];
+        let mut expected = values.map(|addr| addr.to_string().into_bytes());
+        expected.sort_unstable();
+        let mut keys = values.map(SpillKey::new);
+        keys.sort_unstable();
+        assert_eq!(keys.map(|k| k.as_bytes().to_vec()), expected);
+    }
+
+    #[test]
+    fn name_registration_does_not_reserve_a_signature_position() {
+        let mut index = FunctionIndex::new();
+        index.name_changed(2, None, "sub_2");
+        index.add_generated(3, None);
+        index.set_from_signature(2, Some("lib".to_string()));
+        index.set_from_signature(3, Some("lib".to_string()));
+        assert_eq!(index.labels.matching("lib"), [3, 2]);
+        index.name_changed(3, Some("sub_3"), "alias");
+        assert_eq!(index.name(3).as_deref(), Some("alias"));
+        assert_eq!(index.labels.matching("lib"), [3, 2]);
+        index.function_removed(2, Vec::new());
+        assert_eq!(index.name(2), None);
+        index.add_generated(2, Some("lib".to_string()));
+        assert_eq!(index.name(2).as_deref(), Some("sub_2"));
+        assert_eq!(index.labels.matching("lib"), [3, 2]);
+    }
+
+    #[test]
+    fn signature_order_includes_initially_unlabeled_entries() {
+        let mut s = LabelIndex::default();
+        s.set_signature(20, None);
+        s.set_signature(10, Some("a".to_owned()));
+        s.set_signature(20, Some("a".to_owned()));
+        assert_eq!(s.matching("a"), [20, 10]);
+        s.set_signature(20, None);
+        assert_eq!(s.matching("a"), [10]);
+        s.set_signature(20, Some("b".to_owned()));
+        assert_eq!(s.matching("b"), [20]);
+        s.remove(20);
+        s.set_signature(20, Some("a".to_owned()));
+        assert_eq!(s.matching("a"), [10, 20]);
+        assert!(s.matching("b").is_empty());
+    }
+
+    #[test]
+    fn block_count_order_survives_independent_status_and_membership_edits() {
+        let mut idx = FunctionIndex::default();
+        idx.set_returning(2, None);
+        idx.set_flags(5, 1);
+        idx.add(9);
+        assert_eq!(idx.block_count(2), None);
+        idx.set_block_count(9, usize::MAX);
+        idx.set_block_count(2, 0);
+        idx.set_returning(2, Some(true));
+        idx.set_block_count(5, 0);
+        idx.set_block_count(9, 4);
+        assert_eq!(idx.block_count(2), Some(0));
+        assert!(!idx.contains_addr(2));
+        assert_eq!(
+            idx.ordered_counts(None).collect::<Vec<_>>(),
+            [(9, 4), (2, 0), (5, 0)]
+        );
+        assert!(idx.active_addrs_with_block_count(0).is_empty());
+        idx.add(5);
+        idx.add(2);
+        idx.add(7); // no count yet
+        assert_eq!(idx.active_addrs_with_block_count(0), [2, 5]);
+        idx.discard(2);
+        assert_eq!(idx.active_addrs_with_block_count(0), [5]);
+        idx.function_removed(2, vec![]);
+        idx.set_block_count(2, 0);
+        assert_eq!(
+            idx.ordered_counts(Some(0)).collect::<Vec<_>>(),
+            [(5, 0), (2, 0)]
+        );
+    }
+
+    #[test]
+    fn recovered_indexes_keep_insertion_order_and_live_cursors() {
+        let funcs = [30, 10, 20].map(|addr| FunctionCore {
+            addr,
+            name: FuncName::Text("shared".into()),
+            returning: (addr != 10).then_some(addr == 30),
+            origin: (addr == 10).then(|| {
+                Box::new(PrototypeOrigin {
+                    signature: Some("flirt".into()),
+                    library: None,
+                })
+            }),
+            ..Default::default()
+        });
+        let rows = funcs.each_ref().map(|f| IndexRow::new(f, 1, 2));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for track in [false, true] {
+            let mut idx = FunctionIndex::default();
+            let cursor = track.then(|| idx.changes_cursor());
+            pool.install(|| idx.index_recovered(&rows));
+            assert_eq!(idx.addrs(), [10, 20, 30]);
+            assert_eq!(
+                idx.current_addrs("shared").collect::<Vec<_>>(),
+                [30, 10, 20]
+            );
+            assert_eq!(
+                idx.ordered_counts(None).map(|p| p.0).collect::<Vec<_>>(),
+                [30, 10, 20]
+            );
+            assert_eq!(idx.from_signature(10), Some("flirt"));
+            assert_eq!(idx.flags(10), Some(2));
+            assert!(idx.is_returning_unknown(10));
+            assert!(idx.is_nonreturning(20));
+            if let Some(c) = cursor {
+                let (added, removed, _) = idx.changes_since(c).unwrap();
+                assert_eq!(added, [10, 20, 30]);
+                assert!(removed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn address_membership_and_cached_properties_can_change_independently() {
+        let mut index = FunctionIndex::default();
+        index.set_returning(5, Some(false));
+        index.set_flags(5, 0xff);
+        index.set_returning(3, None);
+        index.set_returning(2, None);
+        assert_eq!(index.active_status(5), None);
+        assert_eq!(index.status(5), Some(false));
+        assert!(!index.contains_addr(5));
+        assert_eq!(index.unknown_returning_addrs(), [2, 3]);
+        index.add(5);
+        assert_eq!(index.active_status(5), Some(false));
+        index.discard(5);
+        assert_eq!(index.flags(5), Some(0xff));
+        assert_eq!(index.nonreturning_addrs(), [5]);
+        assert_eq!(index.active_status(5), None);
+        index.add(5);
+        index.clear_addrs();
+        assert!(!index.contains_addr(5));
+        index.add(5);
+        index.function_removed(5, vec![]);
+        assert_eq!(index.active_status(5), Some(true));
+        assert!(index.contains_addr(5));
+        assert_eq!(index.flags(5), None);
+        index.set_returning(2, Some(true));
+        assert_eq!(index.unknown_returning_addrs(), [3]);
+        index.clear_caches();
+        assert!(index.contains_addr(5));
+        assert!(index.unknown_returning_addrs().is_empty());
+    }
 
     #[test]
     fn index_floor_ceiling_and_cursor() {
@@ -1391,13 +2528,93 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_keep_address_order_through_removal() {
+        let mut idx = FunctionIndex::default();
+        for addr in [30, 20, 30, 10, 20] {
+            idx.name_changed(addr, None, "shared");
+        }
+        assert_eq!(
+            idx.current_addrs("shared").collect::<Vec<_>>(),
+            [30, 20, 10]
+        );
+        idx.name_changed(30, Some("shared"), "moved");
+        idx.add_name_addr("shared", 30);
+        idx.function_removed(10, Vec::new());
+        assert_eq!(idx.current_addrs("shared").collect::<Vec<_>>(), [20, 30]);
+        idx.function_removed(20, Vec::new());
+        idx.remove_name_addr("shared", 30);
+        assert!(!idx.name_to_addrs.contains_key("shared"));
+        assert_eq!(idx.name(30).as_deref(), Some("moved"));
+    }
+
+    #[test]
+    fn generated_names_survive_relocation_and_aliases() {
+        let mut f = FunctionCore {
+            name: FuncName::Generated(0xa),
+            addr: 0xa,
+            ..Default::default()
+        };
+        f.addr = 0xb;
+        assert_eq!(f.raw_name(), "sub_a");
+        f.set_raw_name("explicit".into());
+        assert_eq!(f.name(), "explicit");
+
+        let mut index = FunctionIndex::new();
+        index.add_name_addr("entry", 1);
+        index.add_generated(2, None);
+        assert_eq!(index.addrs_by_name("sub_2", false), [2]);
+        index.add_name_addr("sub_a", 3);
+        index.add_generated(0xa, None);
+        assert_eq!(index.current_addrs("sub_a").collect::<Vec<_>>(), [3, 0xa]);
+    }
+
+    #[test]
+    fn default_names_and_explicit_aliases_keep_reverse_order() {
+        let mut idx = FunctionIndex::new();
+        for addr in [0, 0xab, u64::MAX] {
+            let name = format!("sub_{addr:x}");
+            idx.name_changed(addr, None, &name);
+            assert_eq!(idx.name(addr).as_deref(), Some(name.as_str()));
+            assert_eq!(idx.addrs_by_name(&name, false), [addr]);
+        }
+        assert!(idx.name_to_addrs.is_empty());
+        for other in [
+            "sub_00",
+            "sub_0ab",
+            "sub_aB",
+            "sub_+ab",
+            "sub_10000000000000000",
+        ] {
+            assert!(idx.addrs_by_name(other, false).is_empty());
+        }
+        idx.add_name_addr("sub_ab", 1);
+        idx.name_changed(2, None, "sub_ab");
+        assert_eq!(
+            idx.current_addrs("sub_ab").collect::<Vec<_>>(),
+            [0xab, 1, 2]
+        );
+        idx.name_changed(0xab, Some("sub_ab"), "foo");
+        assert_eq!(idx.addrs_by_name("sub_ab", true), [1, 2, 0xab]);
+        idx.name_changed(0xab, Some("foo"), "sub_ab");
+        assert_eq!(
+            idx.current_addrs("sub_ab").collect::<Vec<_>>(),
+            [1, 2, 0xab]
+        );
+        idx.name_changed(0, Some("sub_0"), "zero");
+        assert!(idx.addrs_by_name("sub_0", false).is_empty());
+        assert_eq!(idx.addrs_by_name("sub_0", true), [0]);
+        idx.function_removed(u64::MAX, Vec::new());
+        assert!(idx.addrs_by_name("sub_ffffffffffffffff", false).is_empty());
+    }
+
+    #[test]
     fn name_changes_track_previous_names() {
         let mut idx = FunctionIndex::new();
         idx.name_changed(0x10, None, "a");
         idx.name_changed(0x10, Some("a"), "b");
         assert_eq!(idx.addrs_by_name("a", false), Vec::<u64>::new());
         assert_eq!(idx.addrs_by_name("a", true), vec![0x10]);
-        assert_eq!(idx.name(0x10), Some("b"));
+        assert_eq!(idx.name(0x10).as_deref(), Some("b"));
         idx.function_removed(0x10, vec!["a".into()]);
         assert!(idx.addrs_by_name("b", false).is_empty());
         assert_eq!(idx.addrs_by_name("a", true), Vec::<u64>::new());

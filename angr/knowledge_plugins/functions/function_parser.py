@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, cast
 
 import angr
 from angr.calling_conventions import CC_NAMES, SimCC, SimCCUsercall
 from angr.enums import Flavors
 from angr.protos import function_pb2
+from angr.rustylib.function_core import FunctionCore, SpillTable, encode_functions
 from angr.rustylib.function_graph import FunctionGraph  # pylint:disable=import-error,no-name-in-module
 from angr.sim_type import SimType, SimTypeFunction
 from angr.utils.types import make_type_reference, type_collections_for_lib
@@ -23,6 +25,31 @@ l = logging.getLogger(name=__name__)
 _INFO_SCALARS = (str, int, float, bool, type(None))
 _INFO_CACHE_MAX = 256
 _info_cache: dict[bytes, dict] = {}
+
+
+@lru_cache(maxsize=_INFO_CACHE_MAX)
+def _boolean_info(key: str, value: bool) -> bytes:
+    """Most CFGFast records carry a single flag, e.g. uses_x87_stack."""
+    return json.dumps({key: value}).encode()
+
+
+@lru_cache(maxsize=4)
+def _x86_info(bp: bool, x87: bool) -> bytes:
+    return json.dumps({"bp_as_gpr": bp, "uses_x87_stack": x87}).encode()
+
+
+def _encode_info(info) -> bytes:
+    if not info:
+        return b""
+    if len(info) == 1:
+        ((key, value),) = info.items()
+        if isinstance(value, bool) and isinstance(key, str):
+            return _boolean_info(key, value)
+    elif len(info) == 2 and tuple(info) == ("bp_as_gpr", "uses_x87_stack"):
+        bp, x87 = info.values()
+        if isinstance(bp, bool) and isinstance(x87, bool):
+            return _x86_info(bp, x87)
+    return json.dumps(info).encode()
 
 
 def _decode_info(raw: bytes) -> dict:
@@ -85,6 +112,56 @@ class FunctionParser:
     """
 
     @staticmethod
+    def serialize_batch(functions, batch=None, *, _spill: SpillTable | None = None) -> list[bytes]:
+        """Encode plain CFGFast results together. Keep custom metadata and subclasses on the normal path."""
+        cls = angr.knowledge_plugins.Function
+        # Most recovered x86 functions still share one of the immutable
+        # mappings. Their byte representation is constant for this batch.
+        shared = {id(info): _encode_info(info) for info in cls._X86_INFO.values()}
+        common = batch.default_info if batch is not None else None
+        default = b"" if common is None else shared.get(id(common))
+        overrides = batch.info if batch is not None else {}
+
+        def metadata(f) -> bytes | None:
+            if batch is not None and type(f) in (int, FunctionCore):
+                info = overrides.get(batch.address(f), common)
+                if info is common and default is not None:
+                    return default
+                return shared.get(id(info)) or _encode_info(info)
+            if (
+                type(f) is cls
+                and not f._block_ids
+                and f._calling_convention is None
+                and f._prototypes is None
+                and f._prototype_sources is None
+                and not f._tags
+                and not f.sp_delta
+            ):
+                return shared.get(id(f._info)) or _encode_info(f._info_data())
+            return None
+
+        if _spill is not None and batch is not None and default is not None and type(overrides) is dict:
+            encoded = _spill._encode_initial(functions, default, overrides, metadata, batch.rows)
+        else:
+            encoded = encode_functions(
+                functions,
+                [metadata(f) for f in functions],
+                spill=_spill,
+                rows=batch.rows if batch is not None else None,
+            )
+        # Only records requiring the general serializer need another pass.
+        if None not in encoded:
+            return cast(list[bytes], encoded)
+        return [
+            data
+            if data is not None
+            else (batch[batch.address(func)] if batch is not None and type(func) in (int, FunctionCore) else func)
+            .serialize_to_cmessage()
+            .SerializeToString()
+            for func, data in zip(functions, encoded)
+        ]
+
+    @staticmethod
     def serialize(function):
         """
         :return :
@@ -104,24 +181,29 @@ class FunctionParser:
         obj.sp_delta = function.sp_delta
         obj.binary_name = function.binary_name or ""
         obj.normalized = function.normalized
-        obj.calling_convention = (
-            json.dumps(CallingConventionSerializer.to_json(function.calling_convention)).encode("utf-8")
-            if function.calling_convention is not None
-            else b""
-        )
-        obj.prototype = FunctionParser._serialize_prototype(function.prototype, function.prototype_libname)
-        obj.prototype_libname = (function.prototype_libname or "").encode()
-        obj.prototype_source = function.prototype_source.value
-        # the default-flavor prototype lives in the fields above; every other flavor is stored separately
-        for flavor, proto in function.prototypes.items():
-            if flavor == Flavors.DEFAULT_FLAVOR:
-                continue
-            flavored = obj.flavored_prototypes.add()
-            flavored.flavor = flavor
-            flavored.prototype = FunctionParser._serialize_prototype(proto, function.prototype_libname)
-            flavored.prototype_source = function.prototype_sources[flavor].value
-        info = function._info_data()
-        obj.info = json.dumps(info).encode("utf-8") if info else b""
+        if function.calling_convention is not None:
+            obj.calling_convention = json.dumps(
+                CallingConventionSerializer.to_json(function.calling_convention)
+            ).encode()
+        if function.prototype_libname:
+            obj.prototype_libname = function.prototype_libname.encode()
+        # A fresh Function's unset prototype maps are exactly the proto3 defaults.
+        if (
+            type(function) is not angr.knowledge_plugins.Function
+            or function._prototypes is not None
+            or function._prototype_sources is not None
+        ):
+            obj.prototype = FunctionParser._serialize_prototype(function.prototype, function.prototype_libname)
+            obj.prototype_source = function.prototype_source.value
+            # the default-flavor prototype lives in the fields above; every other flavor is stored separately
+            for flavor, proto in function.prototypes.items():
+                if flavor == Flavors.DEFAULT_FLAVOR:
+                    continue
+                flavored = obj.flavored_prototypes.add()
+                flavored.flavor = flavor
+                flavored.prototype = FunctionParser._serialize_prototype(proto, function.prototype_libname)
+                flavored.prototype_source = function.prototype_sources[flavor].value
+        obj.info = _encode_info(function._info_data())
         obj.ran_cca = function.ran_cca
         obj.previous_names.extend(function.previous_names)
 
@@ -139,7 +221,9 @@ class FunctionParser:
         if function._block_ids:
             # the protobuf record cannot hold the interned block IDs
             raise NotImplementedError(f"Cannot serialize {function!r}: its nodes carry VM block IDs")
-        obj.graph_blob = function._graph.to_bytes()
+        graph = function._graph
+        assert graph is not None
+        obj.graph_blob = graph.to_bytes()
 
         return obj
 
@@ -284,7 +368,7 @@ class FunctionParser:
         obj._normalized = cmsg.normalized
         if cmsg.info:
             info = _decode_info(cmsg.info)
-            obj.info.data = info
+            obj._info = info
             if function_manager is not None:
                 for key, value in info.items():
                     if key.startswith("is_") and value is True:

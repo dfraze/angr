@@ -451,6 +451,15 @@ class RuntimeDb(KnowledgeBasePlugin):
             return base_name
         return f"{base_name}_{count}"
 
+    def hint_initial_map_size(self, size: int) -> None:
+        """Reserve address space before opening a database expected to receive large batches.
+
+        On 64-bit Linux LMDB does not allocate the pages until they are written. Never resize an
+        open environment here, which would invalidate other clients' active transactions.
+        """
+        if sys.platform == "linux" and sys.maxsize > 2**32 and self._lmdb_env is None:
+            self._lmdb_mapsize = max(self._lmdb_mapsize, min(size, 320 * 1024 * 1024))
+
     def increase_lmdb_map_size(self) -> bool:
         """
         Increase the LMDB map size. Returns False when there is no environment to grow (callers must not retry).

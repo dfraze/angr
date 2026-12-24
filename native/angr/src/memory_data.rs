@@ -7,12 +7,14 @@
 //! expansion) and `CFGFast._post_process_string_references` over a `LoaderSnapshot` and a `SegmentList`.
 //! Every step mirrors the Python it replaces, quirks included, so that the recovered data stays byte-identical.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use rustc_hash::FxHashMap;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cfg::scan::{LoaderSnapshot, PRINTABLE, Snapshot};
 use crate::segmentlist::SegmentList;
@@ -122,16 +124,28 @@ impl Sorts {
 /// The records, sorted by address.
 #[derive(Clone, Debug, Default)]
 pub struct MdStore {
-    pub recs: BTreeMap<u64, MdRec>,
+    // Keep only an address and pointer in the B-tree. Search and
+    // split small nodes without moving each record's optional i128
+    // fields and its content descriptor on every insertion.
+    pub recs: BTreeMap<u64, Box<MdRec>>,
     pub sorts: Sorts,
+}
+
+impl crate::cfg::parallel::ScanTable for MdStore {
+    type Item = (u64, std::borrow::Cow<'static, str>, Option<i64>);
+
+    fn append(&mut self, (addr, sort, size): Self::Item) {
+        self.add_memory_data(addr, Some(&sort), size.map(i128::from));
+    }
 }
 
 impl MdStore {
     /// `CFGModel.add_memory_data`: True if a new record was added.
-    pub fn add_memory_data(&mut self, addr: u64, sort: Option<u16>, size: Option<i128>) -> bool {
-        if self.recs.contains_key(&addr) {
+    pub fn add_memory_data(&mut self, addr: u64, sort: Option<&str>, size: Option<i128>) -> bool {
+        let Entry::Vacant(entry) = self.recs.entry(addr) else {
             return false;
-        }
+        };
+        let sort = sort.map(|s| self.sorts.intern(Some(s)));
         let rec = match (sort, size) {
             (Some(sort), Some(size)) => MdRec {
                 max_size: Some(size),
@@ -139,7 +153,7 @@ impl MdStore {
             },
             _ => MdRec::new(Some(0), SORT_UNKNOWN),
         };
-        self.recs.insert(addr, rec);
+        entry.insert(Box::new(rec));
         true
     }
 
@@ -171,7 +185,9 @@ type StateRow = (
 #[pyclass(module = "angr.rustylib.memory_data")]
 #[derive(Default)]
 pub struct MemoryDataStore {
-    pub inner: MdStore,
+    // The scanner can hand off the address tree and its sort table
+    // together. Any read, mutation or clone joins outstanding work.
+    pub(crate) inner: crate::cfg::parallel::ScanIndex<MdStore>,
     /// Python strings of the interned sorts, parallel to `inner.sorts`.
     sort_py: Vec<Option<Py<PyString>>>,
 }
@@ -179,6 +195,8 @@ pub struct MemoryDataStore {
 fn missing(addr: u64) -> PyErr {
     PyKeyError::new_err(addr)
 }
+
+type MetadataSeeds = (Vec<u64>, Vec<(u64, u64)>);
 
 impl MemoryDataStore {
     fn sort_obj<'py>(&mut self, py: Python<'py>, sort: u16) -> Option<Bound<'py, PyString>> {
@@ -193,11 +211,19 @@ impl MemoryDataStore {
     }
 
     fn rec(&self, addr: u64) -> PyResult<&MdRec> {
-        self.inner.recs.get(&addr).ok_or_else(|| missing(addr))
+        self.inner
+            .recs
+            .get(&addr)
+            .map(Box::as_ref)
+            .ok_or_else(|| missing(addr))
     }
 
     fn rec_mut(&mut self, addr: u64) -> PyResult<&mut MdRec> {
-        self.inner.recs.get_mut(&addr).ok_or_else(|| missing(addr))
+        self.inner
+            .recs
+            .get_mut(&addr)
+            .map(Box::as_mut)
+            .ok_or_else(|| missing(addr))
     }
 }
 
@@ -276,6 +302,58 @@ impl MemoryDataStore {
         ))
     }
 
+    /// Seed a fresh model without creating a Python view for each region.
+    /// The segment list, including any pre-existing code, is authoritative.
+    /// Return accepted addresses in discovery order and the remaining hints.
+    #[pyo3(signature = (segments, regions, hints, pointer_size, entry=None))]
+    fn _seed_metadata(
+        &mut self,
+        segments: &mut SegmentList,
+        regions: Vec<(u64, u64, Option<String>)>,
+        hints: Vec<(u64, u64)>,
+        pointer_size: u64,
+        entry: Option<u64>,
+    ) -> Option<MetadataSeeds> {
+        // Fall back before the first edit for records that need detaching
+        // or intervals whose end cannot be represented as a native address.
+        if !self.inner.recs.is_empty()
+            || regions.iter().any(|(a, n, _)| a.checked_add(*n).is_none())
+            || hints.iter().any(|(a, n)| a.checked_add(*n).is_none())
+        {
+            return None;
+        }
+        let mut added = Vec::new();
+        let mut remaining = Vec::new();
+        let mut insert = |segments: &mut SegmentList, addr, size: u64, sort: Option<&str>| {
+            segments.occupy_borrowed(addr, size, sort);
+            self.set(addr, Some(i128::from(size)), None, sort, None, None, None);
+            added.push(addr);
+        };
+        for (addr, mut size, sort) in regions {
+            if let Some(ip) = entry
+                && (addr..addr + size).contains(&ip)
+            {
+                size = ip - addr;
+                if size == 0 {
+                    continue;
+                }
+            }
+            if !segments.is_occupied(addr) {
+                insert(segments, addr, size, sort.as_deref());
+            }
+        }
+        for (addr, size) in hints {
+            if !segments.is_occupied(addr) {
+                if size > pointer_size {
+                    insert(segments, addr, size, Some("pointer-array"));
+                } else {
+                    remaining.push((addr, size));
+                }
+            }
+        }
+        Some((added, remaining))
+    }
+
     /// Inserts or overwrites the record at `addr`.
     #[pyo3(signature = (addr, size, reference_size, sort, max_size, pointer_addr, content))]
     #[expect(clippy::too_many_arguments)]
@@ -292,14 +370,14 @@ impl MemoryDataStore {
         let sort = self.inner.sorts.intern(sort);
         self.inner.recs.insert(
             addr,
-            MdRec {
+            Box::new(MdRec {
                 size,
                 reference_size,
                 max_size,
                 pointer_addr,
                 sort,
                 content: content.map(<[u8]>::to_vec),
-            },
+            }),
         );
     }
 
@@ -309,10 +387,6 @@ impl MemoryDataStore {
 
     #[pyo3(signature = (addr, sort, size=None))]
     pub fn add_memory_data(&mut self, addr: u64, sort: Option<&str>, size: Option<i128>) -> bool {
-        if self.inner.recs.contains_key(&addr) {
-            return false;
-        }
-        let sort = sort.map(|s| self.inner.sorts.intern(Some(s)));
         self.inner.add_memory_data(addr, sort, size)
     }
 
@@ -407,7 +481,7 @@ impl MemoryDataStore {
                     a,
                     MdRec {
                         content: None,
-                        ..r.clone()
+                        ..**r
                     },
                 )
             })
@@ -445,20 +519,20 @@ impl MemoryDataStore {
     }
 
     pub fn __setstate__(&mut self, state: Vec<StateRow>) {
-        self.inner = MdStore::default();
+        self.inner = Default::default();
         self.sort_py.clear();
         for (a, size, reference_size, sort, max_size, pointer_addr, content) in state {
             let sort = self.inner.sorts.intern(sort.as_deref());
             self.inner.recs.insert(
                 a,
-                MdRec {
+                Box::new(MdRec {
                     size,
                     reference_size,
                     max_size,
                     pointer_addr,
                     sort,
                     content,
-                },
+                }),
             );
         }
     }
@@ -467,7 +541,12 @@ impl MemoryDataStore {
     /// records, unless that would touch `update_ratio` or more of all string records.
     #[pyo3(signature = (max_string_size=256, update_ratio=0.5))]
     pub fn merge_string_references(&mut self, max_string_size: usize, update_ratio: f64) -> usize {
-        let recs: Vec<(&u64, &MdRec)> = self.inner.recs.iter().collect();
+        let recs: Vec<(&u64, &MdRec)> = self
+            .inner
+            .recs
+            .iter()
+            .map(|(a, r)| (a, r.as_ref()))
+            .collect();
         let mut to_update: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut total_string_refs: usize = 0;
         for (i, &(&addr, md)) in recs.iter().enumerate() {
@@ -551,28 +630,236 @@ type GuessPy<'py> = (
     Option<Bound<'py, PyBytes>>,
 );
 
-fn utf16le_decodes(data: &[u8], n: usize) -> bool {
-    let s = &data[..data.len().min(n * 2)];
-    if !s.len().is_multiple_of(2) {
-        return false;
+/// Longest decodable prefix in code units. The Python guesser checks
+/// lengths 4..len/2 (exclusive) and accepts a terminator starting with
+/// the fourth unit. A trailing high surrogate can be completed by one
+/// more unit, but no longer prefix can repair a malformed pair.
+fn utf16le_prefix(data: &[u8]) -> Option<usize> {
+    let units = data.as_chunks::<2>().0;
+    let candidates = units[..units.len().saturating_sub(1)]
+        .iter()
+        .map(|c| u16::from_le_bytes(*c));
+    let mut len = 0;
+    for c in char::decode_utf16(candidates) {
+        let Ok(c) = c else { break };
+        len += c.len_utf16();
+        if len >= 4 && c == '\0' {
+            break;
+        }
     }
-    let units = s.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
-    char::decode_utf16(units).all(|c| c.is_ok())
+    (len > 5).then_some(len)
 }
 
 fn is_printable(c: u8) -> bool {
     PRINTABLE[c as usize]
 }
 
-impl Guesser<'_, '_> {
-    fn seg_occupied_by(&self, addr: u64) -> PyResult<Option<Option<String>>> {
-        let Some(seg) = self.seg_list else {
-            return Ok(None);
-        };
-        let seg = seg.shared()?;
-        Ok(seg.is_occupied(addr).then(|| seg.occupied_by_sort(addr)))
+// The loader snapshot is immutable. Split the byte-only decisions from
+// PLT queries, live code occupancy and the optional Python guessers.
+fn elf_header(
+    snap: &Snapshot,
+    object: Option<usize>,
+    data_addr: u64,
+    max_size: i128,
+) -> Option<Guess> {
+    // _guess_data_type_elfheader
+
+    if let Some(oi) = object
+        && data_addr == snap.objects[oi].min_addr
+        && 4 < max_size
+        && max_size < 1000
+        && snap.window(data_addr, 4).as_deref() == Some(b"\x7fELF".as_slice())
+    {
+        return Some((Some(SORT_ELF_HEADER), Some(max_size), None));
     }
 
+    None
+}
+
+fn byte_guess(
+    snap: &Snapshot,
+    object: Option<usize>,
+    data_addr: u64,
+    max_size: i128,
+) -> Option<Guess> {
+    let ptr_size = snap.arch.bytes;
+    let Some(oi) = object else {
+        return Some((None, None, None));
+    };
+    let obj = &snap.objects[oi];
+    if let Some(si) = obj.find_section_containing(data_addr)
+        && obj.sections[si].only_uninit
+    {
+        return Some((None, None, None));
+    }
+
+    // _guess_data_type_pointer_array
+    let max_pointer_array_size = (512 * ptr_size as i128).min(max_size);
+    let mut pointers_count: i128 = 0;
+    let mut i: i128 = 0;
+    while i < max_pointer_array_size {
+        if let Some(ptr) = snap.load_word(data_addr.wrapping_add(i as u64), ptr_size as usize) {
+            if snap.find_section_containing(ptr).is_some()
+                || snap.find_segment_containing(ptr).is_some()
+            {
+                pointers_count += 1;
+            } else {
+                break;
+            }
+        }
+        i += ptr_size as i128;
+    }
+    if pointers_count > 0 {
+        return Some((
+            Some(SORT_POINTER_ARRAY),
+            Some(ptr_size as i128 * pointers_count),
+            None,
+        ));
+    }
+
+    let non_zero_max_size = if max_size == 0 { 1024 } else { max_size };
+    let n = non_zero_max_size.min(1024);
+    let data: Cow<'_, [u8]> = if n > 0 {
+        snap.window(data_addr, n as usize).unwrap_or_default()
+    } else {
+        Cow::Borrowed(&[])
+    };
+
+    // UTF-16 string
+    if data.len() >= 14
+        && data[1] == 0
+        && data[2] != 0
+        && data[3] == 0
+        && is_printable(data[0])
+        && let Some(units) = utf16le_prefix(&data)
+    {
+        let prefix = &data[..units * 2];
+        let content = prefix.strip_suffix(&[0, 0]).unwrap_or(prefix);
+        return Some((
+            Some(SORT_UNICODE),
+            Some(units as i128 * 2),
+            Some(content.to_vec()),
+        ));
+    }
+
+    // ASCII string
+    if !data.is_empty() {
+        let zero_pos = data.iter().position(|&c| c == 0);
+        let prefix_printable =
+            zero_pos.is_some_and(|z| z > 0 && data[..z].iter().all(|&c| is_printable(c)));
+        if prefix_printable || data.iter().all(|&c| is_printable(c)) {
+            let string_data = match zero_pos {
+                None => data.into_owned(),
+                Some(z) => data[..z].to_vec(),
+            };
+            let mut string_len = string_data.len() as i128;
+            if zero_pos.is_some_and(|z| z != 0) {
+                string_len += 1;
+            }
+            return Some((
+                Some(SORT_STRING),
+                Some(string_len.min(1024)),
+                Some(string_data),
+            ));
+        }
+    }
+
+    None
+}
+
+fn needs_guess(sort: u16, size: Option<i128>, ptr_size: u64) -> bool {
+    sort == SORT_UNKNOWN
+        || sort == SORT_UNSPECIFIED
+        || (sort == SORT_INTEGER && (size == Some(0) || size == Some(ptr_size as i128)))
+}
+
+// A full pass without callbacks never replaces an unvisited key. Pointer
+// targets only insert missing records, and gaps end before the next key.
+struct Prepared {
+    sort: u16,
+    size: Option<i128>,
+    max_size: Option<i128>,
+    guess: Option<Guess>,
+    targets: Option<Vec<(u64, u64)>>,
+}
+
+/// Stop at the first unmapped entry. An invalid address must be reported
+/// in order, after applying any effects of the earlier entries.
+fn pointer_entries(
+    snap: &Snapshot,
+    addr: u64,
+    size: i128,
+) -> impl Iterator<Item = PyResult<(u64, u64)>> + '_ {
+    let width = snap.arch.bytes as usize;
+    (0..size)
+        .step_by(width)
+        .map_while(move |off| {
+            let entry = match to_u64(addr as i128 + off) {
+                Ok(addr) => addr,
+                Err(e) => return Some(Err(e)),
+            };
+            let ptr = snap.load_word(entry, width)?;
+            Some(Ok((entry, ptr)))
+        })
+        .filter(|pair| match pair {
+            Err(_) => true,
+            Ok((_, ptr)) => snap
+                .find_object_containing(*ptr, false)
+                .is_some_and(|oi| snap.objects[oi].is_main),
+        })
+}
+
+/// Merge a dense, sorted list from the sweep with the ordered data
+/// store. An address can appear at most once in the resulting borrow.
+/// Missing or repeated keys must go through the ordinary loop, including
+/// any writes before its first error.
+fn select_records<'a>(
+    records: &'a mut BTreeMap<u64, Box<MdRec>>,
+    keys: &[u64],
+) -> Option<Vec<&'a mut MdRec>> {
+    let mut selected = Vec::with_capacity(keys.len());
+    for (&addr, record) in records {
+        let Some(&key) = keys.get(selected.len()) else {
+            break;
+        };
+        if addr == key {
+            selected.push(record.as_mut());
+        } else if addr > key {
+            return None;
+        }
+    }
+    (selected.len() == keys.len()).then_some(selected)
+}
+
+// In a pass without callbacks the selected data keys survive. Ignore
+// pointers to these records and check all other targets against the
+// live data tree and segment tags when applying the results in order.
+fn missing_targets(
+    snap: &Snapshot,
+    known: &FxHashSet<u64>,
+    addr: u64,
+    size: i128,
+) -> Option<Vec<(u64, u64)>> {
+    if !(1..=512 * snap.arch.bytes as i128).contains(&size) {
+        return None;
+    }
+    addr.checked_add(size as u64)?;
+    let mut targets = Vec::new();
+    for entry in pointer_entries(snap, addr, size) {
+        let (entry, ptr) = entry.ok()?;
+        if !known.contains(&ptr) {
+            // Avoid retaining an entire second copy of a large table.
+            // Fall back to walking it in place when many targets are new.
+            if targets.len() == 32 {
+                return None;
+            }
+            targets.push((entry, ptr));
+        }
+    }
+    Some(targets)
+}
+
+impl Guesser<'_, '_> {
     /// `CFGModel._guess_data_type`
     fn guess(
         &self,
@@ -583,16 +870,10 @@ impl Guesser<'_, '_> {
         let snap = self.snap;
         let max_size = max_size.unwrap_or(0);
 
-        // _guess_data_type_elfheader
-        if let Some(oi) = snap.find_object_containing(data_addr, true)
-            && data_addr == snap.objects[oi].min_addr
-            && 4 < max_size
-            && max_size < 1000
-            && snap.load_bytes(data_addr, 4).as_deref() == Some(b"\x7fELF".as_slice())
-        {
-            return Ok((Some(SORT_ELF_HEADER), Some(max_size), None));
+        let object = snap.find_object_containing(data_addr, true);
+        if let Some(guess) = elf_header(snap, object, data_addr, max_size) {
+            return Ok(guess);
         }
-
         let ptr_size = self.ptr_size;
 
         if self.has_xrefs
@@ -603,111 +884,22 @@ impl Guesser<'_, '_> {
             return Ok((Some(SORT_GOT_PLT_ENTRY), Some(ptr_size as i128), None));
         }
 
-        let Some(oi) = snap.find_object_containing(data_addr, true) else {
-            return Ok((None, None, None));
-        };
-        let obj = &snap.objects[oi];
-        if let Some(si) = obj.find_section_containing(data_addr)
-            && obj.sections[si].only_uninit
-        {
-            return Ok((None, None, None));
+        if let Some(guess) = byte_guess(snap, object, data_addr, max_size) {
+            return Ok(guess);
         }
+        self.guess_remaining(data_addr, max_size, fallback)
+    }
 
-        // _guess_data_type_pointer_array
-        let max_pointer_array_size = (512 * ptr_size as i128).min(max_size);
-        let mut pointers_count: i128 = 0;
-        let mut i: i128 = 0;
-        while i < max_pointer_array_size {
-            if let Some(ptr) = snap.load_word(data_addr.wrapping_add(i as u64), ptr_size as usize) {
-                if snap.find_section_containing(ptr).is_some()
-                    || snap.find_segment_containing(ptr).is_some()
-                {
-                    pointers_count += 1;
-                } else {
-                    break;
-                }
-            }
-            i += ptr_size as i128;
-        }
-        if pointers_count > 0 {
-            return Ok((
-                Some(SORT_POINTER_ARRAY),
-                Some(ptr_size as i128 * pointers_count),
-                None,
-            ));
-        }
-
-        let non_zero_max_size = if max_size == 0 { 1024 } else { max_size };
-        let n = non_zero_max_size.min(1024);
-        let data: Vec<u8> = if n > 0 {
-            snap.load_bytes(data_addr, n as usize).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        // UTF-16 string
-        if data.len() >= 4 && data[1] == 0 && data[2] != 0 && data[3] == 0 && is_printable(data[0])
-        {
-            let can_decode = |n: usize| utf16le_decodes(&data, n);
-            if can_decode(4) || can_decode(5) || can_decode(6) {
-                let mut running_failures = 0;
-                let mut last_success = 4usize;
-                for i in 4..data.len() / 2 {
-                    if can_decode(i) {
-                        last_success = i;
-                        running_failures = 0;
-                        if data[i * 2 - 2] == 0 && data[i * 2 - 1] == 0 {
-                            break;
-                        }
-                    } else {
-                        running_failures += 1;
-                        if running_failures > 3 {
-                            break;
-                        }
-                    }
-                }
-                if last_success > 5 {
-                    let mut string_data = data[..(last_success * 2).min(data.len())].to_vec();
-                    if string_data.ends_with(b"\x00\x00") {
-                        string_data.truncate(string_data.len() - 2);
-                    }
-                    return Ok((
-                        Some(SORT_UNICODE),
-                        Some(last_success as i128 * 2),
-                        Some(string_data),
-                    ));
-                }
-            }
-        }
-
-        // ASCII string
-        if !data.is_empty() {
-            let zero_pos = data.iter().position(|&c| c == 0);
-            let prefix_printable =
-                zero_pos.is_some_and(|z| z > 0 && data[..z].iter().all(|&c| is_printable(c)));
-            if prefix_printable || data.iter().all(|&c| is_printable(c)) {
-                let string_data = match zero_pos {
-                    None => data.clone(),
-                    Some(z) => data[..z].to_vec(),
-                };
-                let mut string_len = string_data.len() as i128;
-                if zero_pos.is_some_and(|z| z != 0) {
-                    string_len += 1;
-                }
-                return Ok((
-                    Some(SORT_STRING),
-                    Some(string_len.min(1024)),
-                    Some(string_data),
-                ));
-            }
-        }
-
+    fn guess_remaining(
+        &self,
+        data_addr: u64,
+        max_size: i128,
+        fallback: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Guess> {
         // code reference
         if self.has_xrefs
-            && self.seg_list.is_some()
-            && self
-                .seg_occupied_by(data_addr)?
-                .is_some_and(|s| s.as_deref() == Some("code"))
+            && let Some(seg) = self.seg_list
+            && seg.shared()?.sort_at(data_addr) == Some("code")
         {
             return Ok((Some(SORT_CODE_REFERENCE), Some(0), None));
         }
@@ -771,6 +963,7 @@ pub fn tidy_data_references<'py>(
         ptr_size,
     };
 
+    let all = memory_data_addrs.is_none();
     let keys: Vec<u64> = match memory_data_addrs {
         Some(mut k) => {
             k.sort_unstable();
@@ -779,13 +972,12 @@ pub fn tidy_data_references<'py>(
         None => store.shared()?.inner.recs.keys().copied().collect(),
     };
 
-    // max sizes
-    for (i, &data_addr) in keys.iter().enumerate() {
-        if !store.shared()?.inner.recs.contains_key(&data_addr) {
-            return Err(missing(data_addr));
-        }
+    // Max sizes depend only on the loader and the next key. In a full pass the
+    // BTreeMap already has exactly this order and every record occurs once.
+    let set_max_size = |i: usize, record: &mut MdRec| {
+        let data_addr = keys[i];
         if in_exec(data_addr) {
-            continue;
+            return;
         }
         let next_data_addr = keys.get(i + 1).copied();
         let mut sec = snap.find_section_containing(data_addr);
@@ -828,13 +1020,73 @@ pub fn tidy_data_references<'py>(
             Some(b) => b - data_addr as i128,
             None => 0,
         };
-        store
-            .shared_mut()?
-            .inner
-            .recs
-            .get_mut(&data_addr)
-            .expect("checked")
-            .max_size = Some(max_size);
+        record.max_size = Some(max_size);
+    };
+    let mut prepared: Option<std::vec::IntoIter<Prepared>> = None;
+    {
+        let mut store = store.shared_mut()?;
+        let records = &mut store.inner.recs;
+        let independent = guess_fallback.is_none() && plt_xref.is_none() && copy_xrefs.is_none();
+        let pool = crate::cfg::parallel::node_pool(keys.len());
+        let parallel = pool.and_then(|pool| {
+            let entries = if all {
+                records.values_mut().map(Box::as_mut).collect()
+            } else if independent && !fill_gaps && records.len() <= keys.len().saturating_mul(4) {
+                select_records(records, &keys)?
+            } else {
+                return None;
+            };
+            Some((pool, entries))
+        });
+        if let Some((pool, entries)) = parallel {
+            prepared = pool.install(|| {
+                let records = entries.into_par_iter().enumerate().with_min_len(2048);
+                if !independent {
+                    records.for_each(|(i, r)| set_max_size(i, r));
+                    return None;
+                }
+                let known: FxHashSet<_> = keys.iter().copied().collect();
+                let out: Vec<_> = records
+                    .map(|(i, r)| {
+                        set_max_size(i, r);
+                        let guess = if needs_guess(r.sort, r.size, ptr_size) {
+                            let addr = keys[i];
+                            let max = r.max_size.unwrap_or(0);
+                            let object = snap.find_object_containing(addr, true);
+                            elf_header(snap, object, addr, max)
+                                .or_else(|| byte_guess(snap, object, addr, max))
+                        } else {
+                            None
+                        };
+                        let (kind, size) = match &guess {
+                            Some((kind, size, _)) => (*kind, *size),
+                            None => (Some(r.sort), r.size),
+                        };
+                        let targets = if kind == Some(SORT_POINTER_ARRAY) {
+                            size.and_then(|size| missing_targets(snap, &known, keys[i], size))
+                        } else {
+                            None
+                        };
+                        Prepared {
+                            targets,
+                            sort: r.sort,
+                            size: r.size,
+                            max_size: r.max_size,
+                            guess,
+                        }
+                    })
+                    .collect();
+                Some(out.into_iter())
+            });
+        } else if !all {
+            for (i, addr) in keys.iter().enumerate() {
+                set_max_size(i, records.get_mut(addr).ok_or_else(|| missing(*addr))?);
+            }
+        } else {
+            for (i, r) in records.values_mut().enumerate() {
+                set_max_size(i, r);
+            }
+        }
     }
 
     let mut new_data_found = false;
@@ -845,6 +1097,7 @@ pub fn tidy_data_references<'py>(
     let mut pos = 0usize;
     let mut pending: Option<u64> = None;
     loop {
+        let original = pending.is_none();
         let data_addr = match pending.take() {
             Some(a) => a,
             None if pos < keys.len() => {
@@ -855,25 +1108,39 @@ pub fn tidy_data_references<'py>(
         };
         let next_key = keys.get(pos).copied();
 
-        let rec = store.shared()?.rec(data_addr)?.clone();
-        if rec.sort == SORT_SEGMENT_BOUNDARY {
+        let mut staged = if original {
+            prepared.as_mut().and_then(Iterator::next)
+        } else {
+            None
+        };
+        let (sort, old_size, max_size) = if let Some(r) = &staged {
+            (r.sort, r.size, r.max_size)
+        } else {
+            // The guesser can re-enter Python. Drop the store borrow first.
+            let s = store.shared()?;
+            let rec = s.rec(data_addr)?;
+            (rec.sort, rec.size, rec.max_size)
+        };
+        if sort == SORT_SEGMENT_BOUNDARY {
             continue;
         }
-
-        let guessed = rec.sort == SORT_UNKNOWN
-            || rec.sort == SORT_UNSPECIFIED
-            || (rec.sort == SORT_INTEGER
-                && (rec.size == Some(0) || rec.size == Some(ptr_size as i128)));
-        let (data_type, data_size, content) = if guessed {
-            g.guess(data_addr, rec.max_size, guess_fallback)?
+        let targets = staged.as_mut().and_then(|s| s.targets.take());
+        let guessed = needs_guess(sort, old_size, ptr_size);
+        let (data_type, data_size, content) = if !guessed {
+            (Some(sort), old_size, None)
+        } else if let Some(r) = staged {
+            match r.guess {
+                Some(result) => result,
+                None => g.guess_remaining(data_addr, max_size.unwrap_or(0), None)?,
+            }
         } else {
-            (Some(rec.sort), rec.size, None)
+            g.guess(data_addr, max_size, guess_fallback)?
         };
 
-        let mut size = rec.size;
+        let mut size = old_size;
         if let Some(data_type) = data_type {
             size = data_size;
-            {
+            if guessed {
                 let mut s = store.shared_mut()?;
                 let r = s.inner.recs.get_mut(&data_addr).expect("record exists");
                 r.size = data_size;
@@ -884,19 +1151,20 @@ pub fn tidy_data_references<'py>(
             }
 
             if fill_gaps
-                && let (Some(max_size), Some(sz), Some(seg)) = (rec.max_size, data_size, seg_list)
+                && let (Some(max_size), Some(sz), Some(seg)) = (max_size, data_size, seg_list)
                 && 0 < sz
                 && sz < max_size
             {
                 // _fill_memory_data_gap
                 let new_addr = to_u64(data_addr as i128 + sz)?;
-                let next_free_pos = seg.shared()?.next_free_pos(new_addr);
                 let mut gap_addr = new_addr;
                 let mut gap_max: i128 = max_size - sz;
                 let next_obj_addr = store.shared()?.inner.next_addr(new_addr);
                 let mut fill = true;
                 if let Some(next_obj_addr) = next_obj_addr {
-                    let next_free_pos = next_free_pos
+                    let next_free_pos = seg
+                        .shared()?
+                        .next_free_for_gap(new_addr, next_obj_addr)
                         .ok_or_else(|| PyTypeError::new_err("SegmentList has no free position"))?;
                     if next_free_pos >= next_obj_addr {
                         fill = false;
@@ -915,7 +1183,11 @@ pub fn tidy_data_references<'py>(
                             max_size: Some(gap_max),
                             ..MdRec::new(None, SORT_UNSPECIFIED)
                         };
-                        store.shared_mut()?.inner.recs.insert(gap_addr, rec);
+                        store
+                            .shared_mut()?
+                            .inner
+                            .recs
+                            .insert(gap_addr, Box::new(rec));
                         if let Some(copy_xrefs) = copy_xrefs {
                             copy_xrefs.call1((data_addr, gap_addr))?;
                         }
@@ -926,57 +1198,55 @@ pub fn tidy_data_references<'py>(
 
             if data_type == SORT_POINTER_ARRAY {
                 let data_size = data_size.unwrap_or(0);
-                let mut j: i128 = 0;
-                while j < data_size {
-                    let entry_addr = to_u64(data_addr as i128 + j)?;
-                    j += ptr_size as i128;
-                    let Some(ptr) = snap.load_word(entry_addr, ptr_size as usize) else {
-                        // unmapped memory
-                        break;
-                    };
-                    // is this pointer coming from the current binary?
-                    match snap.find_object_containing(ptr, false) {
-                        Some(oi) if snap.objects[oi].is_main => {}
-                        _ => continue,
-                    }
-
-                    let mut ptr_guess: Guess = (Some(SORT_UNKNOWN), Some(0), None);
-                    if seg_list.is_some() {
-                        match g.seg_occupied_by(ptr)? {
-                            Some(sort) => {
-                                if matches!(sort.as_deref(), Some("code") | Some("pointer-array")) {
-                                    continue;
-                                }
-                            }
-                            None => {
-                                let next_data_addr =
-                                    store.shared()?.inner.next_addr(ptr.wrapping_add(1));
-                                let max_data_size = match next_data_addr {
-                                    None => 100,
-                                    Some(n) => n as i128 - ptr as i128,
-                                };
-                                ptr_guess = g.guess(ptr, Some(max_data_size), None)?;
-                            }
+                let unstaged = targets.is_none();
+                let prepared = targets.into_iter().flatten().map(Ok);
+                let fresh = pointer_entries(snap, data_addr, if unstaged { data_size } else { 0 });
+                for entry in prepared.chain(fresh) {
+                    let (entry_addr, ptr) = entry?;
+                    // Many pointer tables refer mostly to code. Check the
+                    // cheap segment tag before probing the data tree.
+                    let free = if let Some(seg) = seg_list {
+                        let segments = seg.shared()?;
+                        if matches!(segments.sort_at(ptr), Some("code" | "pointer-array")) {
+                            continue;
                         }
+                        !segments.is_occupied(ptr)
+                    } else {
+                        false
+                    };
+                    // A PLT hook may change the store during a guess. Without
+                    // one, an existing record would discard the entire guess.
+                    if plt_xref.is_none() && store.shared()?.inner.recs.contains_key(&ptr) {
+                        continue;
                     }
+                    let ptr_guess: Guess = if free {
+                        let next = store.shared()?.inner.next_addr(ptr.wrapping_add(1));
+                        let max_size = next.map_or(100, |n| n as i128 - ptr as i128);
+                        g.guess(ptr, Some(max_size), None)?
+                    } else {
+                        (Some(SORT_UNKNOWN), Some(0), None)
+                    };
 
-                    if store.shared()?.inner.recs.contains_key(&ptr) {
+                    if plt_xref.is_some() && store.shared()?.inner.recs.contains_key(&ptr) {
                         continue;
                     }
                     let (ptr_sort, ptr_size_v, ptr_content) = ptr_guess;
                     store.shared_mut()?.inner.recs.insert(
                         ptr,
-                        MdRec {
+                        Box::new(MdRec {
                             pointer_addr: Some(entry_addr),
                             content: ptr_content,
                             ..MdRec::new(ptr_size_v, ptr_sort.unwrap_or(SORT_UNSPECIFIED))
-                        },
+                        }),
                     );
                     if let (Some(ps), Some(pz), Some(seg)) = (ptr_sort, ptr_size_v, seg_list)
                         && pz > 0
                     {
-                        let name = store.shared()?.inner.sorts.name(ps).map(str::to_string);
-                        seg.shared_mut()?.occupy(ptr, to_u64(pz)?, name);
+                        seg.shared_mut()?.occupy_borrowed(
+                            ptr,
+                            to_u64(pz)?,
+                            store.shared()?.inner.sorts.name(ps),
+                        );
                     }
                     new_addrs.push(ptr);
                     if let Some(copy_xrefs) = copy_xrefs {
@@ -987,26 +1257,29 @@ pub fn tidy_data_references<'py>(
             }
         } else if fill_gaps && !in_exec(data_addr) {
             // do not attempt to fill gaps in executable memory regions
-            if let Some(max_size) = rec.max_size {
+            if let Some(max_size) = max_size {
                 let mut max_data_size = max_size;
-                if let Some(seg) = seg_list
+                if max_size > 0
+                    && let Some(seg) = seg_list
                     && let Some(next_occupied) = seg.shared()?.next_pos_with_sort_not_in(
                         data_addr,
                         empty_sorts.clone(),
-                        None,
+                        max_size.try_into().ok(),
                     )
                     && next_occupied > data_addr
                 {
                     max_data_size = max_data_size.min(next_occupied as i128 - data_addr as i128);
                 }
                 size = Some(max_data_size);
-                store
-                    .shared_mut()?
-                    .inner
-                    .recs
-                    .get_mut(&data_addr)
-                    .expect("record exists")
-                    .size = size;
+                if size != old_size || guess_fallback.is_some() || plt_xref.is_some() {
+                    store
+                        .shared_mut()?
+                        .inner
+                        .recs
+                        .get_mut(&data_addr)
+                        .expect("record exists")
+                        .size = size;
+                }
             }
         }
 
@@ -1014,10 +1287,13 @@ pub fn tidy_data_references<'py>(
             && sz > 0
         {
             let s = store.shared()?;
-            let sort = s.inner.recs.get(&data_addr).expect("record exists").sort;
-            let name = s.inner.sorts.name(sort).map(str::to_string);
-            drop(s);
-            seg.shared_mut()?.occupy(data_addr, to_u64(sz)?, name);
+            let actual = if copy_xrefs.is_some() || guess_fallback.is_some() || plt_xref.is_some() {
+                s.rec(data_addr)?.sort
+            } else {
+                data_type.unwrap_or(sort)
+            };
+            seg.shared_mut()?
+                .occupy_borrowed(data_addr, to_u64(sz)?, s.inner.sorts.name(actual));
         }
     }
 
@@ -1062,7 +1338,14 @@ pub fn guess_data_type<'py>(
 #[pyclass(module = "angr.rustylib.memory_data")]
 #[derive(Default)]
 pub struct InsnDataMap {
-    pub inner: BTreeMap<u64, u64>,
+    pub(crate) inner: crate::cfg::parallel::ScanIndex<crate::address_map::AddressMap<u64>>,
+}
+
+impl crate::cfg::parallel::ScanTable for crate::address_map::AddressMap<u64> {
+    type Item = (u64, u64);
+    fn append(&mut self, (ins, dst): Self::Item) {
+        self.insert(ins, dst);
+    }
 }
 
 #[pymethods]
@@ -1087,7 +1370,7 @@ impl InsnDataMap {
     }
 
     fn clear(&mut self) {
-        self.inner.clear();
+        self.inner = Default::default();
     }
 
     fn get(&self, insn_addr: u64) -> Option<u64> {
@@ -1117,7 +1400,7 @@ impl InsnDataMap {
 
     /// All (instruction address, data address) pairs in ascending order.
     fn items(&self) -> Vec<(u64, u64)> {
-        self.inner.iter().map(|(&k, &v)| (k, v)).collect()
+        self.inner.range(..).map(|(&k, &v)| (k, v)).collect()
     }
 
     fn __getstate__(&self) -> Vec<(u64, u64)> {
@@ -1125,7 +1408,10 @@ impl InsnDataMap {
     }
 
     fn __setstate__(&mut self, state: Vec<(u64, u64)>) {
-        self.inner = state.into_iter().collect();
+        self.clear();
+        for (addr, dst) in state {
+            self.inner.insert(addr, dst);
+        }
     }
 }
 
@@ -1142,18 +1428,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_records_preserve_order_and_reject_repeats_and_holes() {
+        let mut records = [0, 2, 4, 6, u64::MAX]
+            .into_iter()
+            .map(|a| (a, Box::new(MdRec::new(Some(i128::from(a)), SORT_UNKNOWN))))
+            .collect();
+        for keys in [
+            &[0, 0][..],
+            &[2, 2, 6],
+            &[0, 3, 4],
+            &[6, 7],
+            &[u64::MAX, u64::MAX],
+        ] {
+            assert!(select_records(&mut records, keys).is_none());
+        }
+        let rows = select_records(&mut records, &[2, 6, u64::MAX]).unwrap();
+        assert_eq!(
+            rows.into_iter()
+                .map(|r| r.size.unwrap())
+                .collect::<Vec<_>>(),
+            [2, 6, u64::MAX as i128]
+        );
+        assert!(select_records(&mut records, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_data_read_and_copy_see_ordered_batches_and_pending_tail() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut data = MemoryDataStore::default();
+        for i in 0..8193 {
+            data.inner
+                .enqueue_one(&pool, (i % 3000, "integer".into(), Some(i as i64)));
+        }
+        data.inner
+            .enqueue_one(&pool, (9001, "custom".to_owned().into(), Some(13)));
+        let mut frozen = data.copy();
+        assert_eq!(frozen.__len__(), 3001);
+        assert_eq!(data.next_addr(3000), Some(9001));
+        for addr in 0..3000 {
+            assert_eq!(frozen.size(addr).unwrap(), Some(addr as i128));
+        }
+        assert_eq!(
+            frozen.inner.sorts.name(frozen.rec(9001).unwrap().sort),
+            Some("custom")
+        );
+        data.inner.enqueue_one(&pool, (2, "other".into(), Some(8)));
+        data.inner
+            .enqueue_one(&pool, (4_000, "other".into(), Some(8)));
+        assert!(data.remove(2));
+        assert!(data.remove(4_000));
+        assert!(frozen.remove(2));
+        assert_eq!(data.addrs(), frozen.addrs());
+        assert_eq!(data.size(9001).unwrap(), Some(13));
+    }
+
+    #[test]
     fn utf16_prefix_validity() {
-        let data = "ab\u{1F600}c"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<u8>>();
-        assert!(utf16le_decodes(&data, 2));
-        // the prefix ends between the two halves of a surrogate pair
-        assert!(!utf16le_decodes(&data, 3));
-        assert!(utf16le_decodes(&data, 4));
-        assert!(utf16le_decodes(&data, 100));
-        // odd length
-        assert!(!utf16le_decodes(&data[..3], 2));
+        let bytes = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(utf16le_prefix(&bytes("abcdef")), None);
+        assert_eq!(utf16le_prefix(&bytes("abcdefg")), Some(6));
+        assert_eq!(utf16le_prefix(&bytes("abc\0defgh")), None);
+        assert_eq!(utf16le_prefix(&bytes("abcde\0fgh")), Some(6));
+        assert_eq!(utf16le_prefix(&bytes("ab\u{1f600}cd\0x")), Some(7));
+        assert_eq!(utf16le_prefix(&bytes("abcdef\u{1f600}")), Some(6));
+        let mut data = bytes("abcdef");
+        data.extend_from_slice(&[0x00, 0xd8, b'a', 0, b'b', 0, b'c']);
+        assert_eq!(utf16le_prefix(&data), Some(6));
     }
 
     #[test]
@@ -1162,10 +1509,10 @@ mod tests {
         let mut add = |addr: u64, text: &[u8], size: i128| {
             s.inner.recs.insert(
                 addr,
-                MdRec {
+                Box::new(MdRec {
                     content: Some(text.to_vec()),
                     ..MdRec::new(Some(size), SORT_STRING)
-                },
+                }),
             );
         };
         add(0x10, b"ab", 2);

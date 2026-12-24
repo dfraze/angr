@@ -47,6 +47,8 @@ class BlockScanner:
         arm_options: tuple[bool, bool, bool] | None,
         abort: AbortFlag,
     ) -> None: ...
+    def thunk_candidates(self, addrs: list[int], hooks: set[int]) -> list[tuple[int, int | None]]:
+        """Possible jump thunks in order, with targets when fully determined."""
     def set_cfb(self, enabled: bool) -> None:
         """
         Hand each new node to the CFBlanket at every flush: into the store that `cfg._cfb_scan_args()` returns, then

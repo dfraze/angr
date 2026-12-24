@@ -8,6 +8,7 @@ import os
 import unittest
 
 import angr
+from angr.knowledge_plugins.labels import Labels, label_addresses
 from tests.common import bin_location
 
 test_location = os.path.join(bin_location, "tests")
@@ -17,6 +18,21 @@ class LabelsTests(unittest.TestCase):
     """
     Basic Labels knowledge plugin tests
     """
+
+    def test_bulk_address_membership(self):
+        class CustomLabels(Labels):
+            def __contains__(self, k):
+                return k == 0x123 or super().__contains__(k)
+
+        proj = angr.Project(os.path.join(test_location, "x86_64", "fauxware"), auto_load_libs=False)
+        labels = proj.kb.labels
+        addresses = label_addresses(labels)
+        assert 0x123 not in addresses
+        labels[0x123] = "late"
+        assert 0x123 in addresses
+        del labels[0x123]
+        assert 0x123 not in addresses
+        assert 0x123 in label_addresses(CustomLabels(proj.kb))
 
     def test_get_unique_label(self):
         binpath = os.path.join(test_location, "x86_64", "fauxware")

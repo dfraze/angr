@@ -42,6 +42,13 @@ jobs:
         run: uv sync -p ${{ matrix.environment.python-version }}
       - name: Collect tests
         run: uv run pytest --collect-only tests
+      - name: Test the threaded pyvex build
+        if: matrix.environment.os == 'ubuntu-24.04'
+        run: |
+          uv run --no-sync python native/threaded-vex/build.py --out-dir dist/threaded
+          uv pip install --reinstall --no-deps dist/threaded/pyvex-*.whl
+          uv run --no-sync python -c 'from pyvex.native import pvc; print(pvc._vex_api_v1)'
+          uv run --no-sync python -m pytest -q tests/analyses/cfg/test_threaded_vex.py
 
   rust_check:
     name: Rust Check

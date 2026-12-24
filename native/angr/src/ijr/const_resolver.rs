@@ -456,7 +456,7 @@ impl Resolver for ConstantResolver {
         // checks find, so the slice is skipped
         if let Some(e) = self.cache.get(&j.func_addr)
             && let Ok(rec) = store.bind(py).shared()?.rec(j.func_addr)
-            && rec.graph.bind(py).shared()?.local_count() == e.function_block_count
+            && rec.graph.try_borrow(py)?.local_count() == e.function_block_count
         {
             let block_loc = CodeLoc::new(block.addr, tmp_stmt_idx as i32, Some(tmp_ins_addr));
             let target = e
@@ -493,7 +493,7 @@ impl Resolver for ConstantResolver {
         let block_count = {
             let st = store.bind(py).shared()?;
             match st.rec(j.func_addr) {
-                Ok(rec) => rec.graph.bind(py).shared()?.local_count(),
+                Ok(rec) => rec.graph.try_borrow(py)?.local_count(),
                 Err(_) => return Ok(Decision::Python("no_function")),
             }
         };

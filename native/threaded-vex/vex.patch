@@ -1,0 +1,1427 @@
+diff --git a/README.md b/README.md
+index b8dae0236c1f1b6126518f0f66fca3a09276bb48..32003232f9767cb957ceaf74a0a37b5503a13875 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,21 @@
+ # VEX mirror
+ 
+ This is a mirror of libVEX (of the Valgrind project: valgrind.org) for use with PyVEX (https://github.com/angr/pyvex).
++
++## Concurrent translation
++
++Build all VEX translation units and clients with `-DVEX_ENABLE_THREADS` to let different
++OS threads translate at the same time. The default build retains its original static
++storage and requires caller serialization.
++
++Before its first translation, each thread must allocate a zeroed, 8-byte aligned buffer
++of `LibVEX_ThreadStorageSize()` bytes and pass it to `LibVEX_SetThreadStorage(buffer, size)`.
++Check the return value, then call `LibVEX_Init` on that thread with its failure and logging
++callbacks. The caller owns the buffer and releases it when the thread exits.
++Use distinct buffers, translation arguments, scratch data and output for each thread.
++Shared callbacks must also tolerate concurrent calls.
++
++The arena, front ends, optimizer state and control settings belong to the calling thread.
++Copy any IR you need to retain before translating again on that thread. Do not call back
++into the translator recursively. This option does not provide synchronization for
++executing translated code or for accessing shared guest memory.
+diff --git a/priv/guest_amd64_helpers.c b/priv/guest_amd64_helpers.c
+index 787630af2494454e1c4f9e79b2b3119963c52290..7778a4321d2255086ae1df75641bbd0ac93188e6 100644
+--- a/priv/guest_amd64_helpers.c
++++ b/priv/guest_amd64_helpers.c
+@@ -582,18 +582,18 @@ static inline ULong idULong ( ULong x )
+ 
+ #if PROFILE_RFLAGS
+ 
+-static Bool initted     = False;
++static VEX_THREAD_LOCAL Bool initted     = False;
+ 
+ /* C flag, fast route */
+-static UInt tabc_fast[AMD64G_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tabc_fast[AMD64G_CC_OP_NUMBER];
+ /* C flag, slow route */
+-static UInt tabc_slow[AMD64G_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tabc_slow[AMD64G_CC_OP_NUMBER];
+ /* table for calculate_cond */
+-static UInt tab_cond[AMD64G_CC_OP_NUMBER][16];
++static VEX_THREAD_LOCAL UInt tab_cond[AMD64G_CC_OP_NUMBER][16];
+ /* total entry counts for calc_all, calc_c, calc_cond. */
+-static UInt n_calc_all  = 0;
+-static UInt n_calc_c    = 0;
+-static UInt n_calc_cond = 0;
++static VEX_THREAD_LOCAL UInt n_calc_all  = 0;
++static VEX_THREAD_LOCAL UInt n_calc_c    = 0;
++static VEX_THREAD_LOCAL UInt n_calc_cond = 0;
+ 
+ #define SHOW_COUNTS_NOW (0 == (0x3FFFFF & (n_calc_all+n_calc_c+n_calc_cond)))
+ 
+diff --git a/priv/guest_amd64_toIR.c b/priv/guest_amd64_toIR.c
+index 006df8a08db0f9eb081740523cb336536ccf55d1..b029de812fd4d1b5129312ad6ed9230ecb2dd81d 100644
+--- a/priv/guest_amd64_toIR.c
++++ b/priv/guest_amd64_toIR.c
+@@ -186,21 +186,21 @@
+    that we don't have to pass them around endlessly. */
+ 
+ /* We need to know this to do sub-register accesses correctly. */
+-static VexEndness host_endness;
++static VEX_THREAD_LOCAL VexEndness host_endness;
+ 
+ /* Pointer to the guest code area (points to start of BB, not to the
+    insn being processed). */
+-static const UChar* guest_code;
++static VEX_THREAD_LOCAL const UChar* guest_code;
+ 
+ /* The guest address corresponding to guest_code[0]. */
+-static Addr64 guest_RIP_bbstart;
++static VEX_THREAD_LOCAL Addr64 guest_RIP_bbstart;
+ 
+ /* The guest address for the instruction currently being
+    translated. */
+-static Addr64 guest_RIP_curr_instr;
++static VEX_THREAD_LOCAL Addr64 guest_RIP_curr_instr;
+ 
+ /* The IRSB* into which we're generating code. */
+-static IRSB* irsb;
++static VEX_THREAD_LOCAL IRSB* irsb;
+ 
+ /* For ensuring that %rip-relative addressing is done right.  A read
+    of %rip generates the address of the next instruction.  It may be
+@@ -214,8 +214,8 @@ static IRSB* irsb;
+    After the decode, if _mustcheck is now True, _assumed is
+    checked. */
+ 
+-static Addr64 guest_RIP_next_assumed;
+-static Bool   guest_RIP_next_mustcheck;
++static VEX_THREAD_LOCAL Addr64 guest_RIP_next_assumed;
++static VEX_THREAD_LOCAL Bool   guest_RIP_next_mustcheck;
+ 
+ 
+ /*------------------------------------------------------------*/
+diff --git a/priv/guest_amd64_toIR_AVX512.c b/priv/guest_amd64_toIR_AVX512.c
+index 6e20af86c41ee5ddec5539fda0fd195ba04f1ab1..60add0d16e44da4367c86c95b817ea4eca79fd64 100644
+--- a/priv/guest_amd64_toIR_AVX512.c
++++ b/priv/guest_amd64_toIR_AVX512.c
+@@ -56,12 +56,12 @@
+ typedef UInt Prefix_EVEX;
+ // Have to implement it as a global variable: some VEX functions have to refer
+ // to EVEX prefix, and changing their signatures requires too many changes
+-Prefix_EVEX evex = 0;
++static VEX_THREAD_LOCAL Prefix_EVEX evex = 0;
+ 
+ /* Called at the start of every instruction.  A vassert/vpanic (longjmp)
+    inside EVEX decoding leaves evex set, and gregOfRexRM32/get_reg_16_32
+    would keep applying its R'/V' extension bits to later non-EVEX
+-   instructions -- in later lifts too, since evex is a global. */
++   instructions -- in later lifts too, within the same thread. */
+ void clearEVEX ( void )
+ {
+    evex = 0;
+diff --git a/priv/guest_arm64_helpers.c b/priv/guest_arm64_helpers.c
+index d6a03fe364428c533079d2cac1f6dea0bac01e51..18796f7e9dfc69165239dae4f17a4aa6ebebf076 100644
+--- a/priv/guest_arm64_helpers.c
++++ b/priv/guest_arm64_helpers.c
+@@ -56,9 +56,9 @@
+ 
+ #if PROFILE_NZCV_FLAGS
+ 
+-static UInt tab_eval[ARM64G_CC_OP_NUMBER][16];
+-static UInt initted = 0;
+-static UInt tot_evals = 0;
++static VEX_THREAD_LOCAL UInt tab_eval[ARM64G_CC_OP_NUMBER][16];
++static VEX_THREAD_LOCAL UInt initted = 0;
++static VEX_THREAD_LOCAL UInt tot_evals = 0;
+ 
+ static void initCounts ( void )
+ {
+diff --git a/priv/guest_arm64_toIR.c b/priv/guest_arm64_toIR.c
+index 200fde83c72d89abb5ed222741865bad8d6a4906..e0e56821feedf0ca2aad68a306f134957d56c762 100644
+--- a/priv/guest_arm64_toIR.c
++++ b/priv/guest_arm64_toIR.c
+@@ -100,14 +100,14 @@
+ /* CONST: what is the host's endianness?  We need to know this in
+    order to do sub-register accesses to the SIMD/FP registers
+    correctly. */
+-static VexEndness host_endness;
++static VEX_THREAD_LOCAL VexEndness host_endness;
+ 
+ /* CONST: The guest address for the instruction currently being
+    translated.  */
+-static Addr64 guest_PC_curr_instr;
++static VEX_THREAD_LOCAL Addr64 guest_PC_curr_instr;
+ 
+ /* MOD: The IRSB* into which we're generating code. */
+-static IRSB* irsb;
++static VEX_THREAD_LOCAL IRSB* irsb;
+ 
+ 
+ /*------------------------------------------------------------*/
+diff --git a/priv/guest_arm_helpers.c b/priv/guest_arm_helpers.c
+index 3d064dc3d4e9941f29bb03f42e38cd3bcb71ab18..8249605f7742e0e5a038ccb9776a0913526d3434 100644
+--- a/priv/guest_arm_helpers.c
++++ b/priv/guest_arm_helpers.c
+@@ -57,12 +57,12 @@
+ 
+ #if PROFILE_NZCV_FLAGS
+ 
+-static UInt tab_n_eval[ARMG_CC_OP_NUMBER];
+-static UInt tab_z_eval[ARMG_CC_OP_NUMBER];
+-static UInt tab_c_eval[ARMG_CC_OP_NUMBER];
+-static UInt tab_v_eval[ARMG_CC_OP_NUMBER];
+-static UInt initted = 0;
+-static UInt tot_evals = 0;
++static VEX_THREAD_LOCAL UInt tab_n_eval[ARMG_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tab_z_eval[ARMG_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tab_c_eval[ARMG_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tab_v_eval[ARMG_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt initted = 0;
++static VEX_THREAD_LOCAL UInt tot_evals = 0;
+ 
+ static void initCounts ( void )
+ {
+diff --git a/priv/guest_arm_toIR.c b/priv/guest_arm_toIR.c
+index 1ec8ecb9f504f2e4527a535050c3dfacc0b7b77a..55d1389676d82412c4b63f11fa6f13d9259c85f4 100644
+--- a/priv/guest_arm_toIR.c
++++ b/priv/guest_arm_toIR.c
+@@ -124,20 +124,20 @@
+ /* CONST: what is the guest's endianness?  This has to do with float vs
+    double register accesses on VFP, but it's complex and not properly
+    thought out. */
+-static VexEndness guest_endness;
++static VEX_THREAD_LOCAL VexEndness guest_endness;
+ #define guest_memory_endness (guest_endness == VexEndnessBE ? Iend_BE : Iend_LE)
+ 
+ /* CONST: The guest address for the instruction currently being
+    translated.  This is the real, "decoded" address (not subject
+    to the CPSR.T kludge). */
+-static Addr32 guest_R15_curr_instr_notENC;
++static VEX_THREAD_LOCAL Addr32 guest_R15_curr_instr_notENC;
+ 
+ /* CONST, FOR ASSERTIONS ONLY.  Indicates whether currently processed
+    insn is Thumb (True) or ARM (False). */
+-static Bool __curr_is_Thumb;
++static VEX_THREAD_LOCAL Bool __curr_is_Thumb;
+ 
+ /* MOD: The IRSB* into which we're generating code. */
+-static IRSB* irsb;
++static VEX_THREAD_LOCAL IRSB* irsb;
+ 
+ /* These are to do with handling writes to r15.  They are initially
+    set at the start of disInstr_ARM_WRK to indicate no update,
+@@ -150,17 +150,17 @@ static IRSB* irsb;
+ 
+ /* MOD.  Initially False; set to True iff abovementioned handling is
+    required. */
+-static Bool r15written;
++static VEX_THREAD_LOCAL Bool r15written;
+ 
+ /* MOD.  Initially IRTemp_INVALID.  If the r15 branch to be generated
+    is conditional, this holds the gating IRTemp :: Ity_I32.  If the
+    branch to be generated is unconditional, this remains
+    IRTemp_INVALID. */
+-static IRTemp r15guard; /* :: Ity_I32, 0 or 1 */
++static VEX_THREAD_LOCAL IRTemp r15guard; /* :: Ity_I32, 0 or 1 */
+ 
+ /* MOD.  Initially Ijk_Boring.  If an r15 branch is to be generated,
+    this holds the jump kind. */
+-static IRTemp r15kind;
++static VEX_THREAD_LOCAL IRTemp r15kind;
+ 
+ 
+ /*------------------------------------------------------------*/
+@@ -13278,7 +13278,7 @@ static Bool decode_V8_instruction (
+         vassert(szBlg2 <= 2 && nn <= 14 && tt <= 14);
+         IRExpr* ea = llGetIReg(nn);
+         if (isLoad) {
+-           static IRLoadGOp cvt[3]
++           static const IRLoadGOp cvt[3]
+               = { ILGop_8Uto32, ILGop_16Uto32, ILGop_Ident32 };
+            IRTemp data = newTemp(Ity_I32);
+            loadGuardedLE(data, cvt[szBlg2], ea, mkU32(0)/*alt*/, condT);
+diff --git a/priv/guest_mips_toIR.c b/priv/guest_mips_toIR.c
+index d4869ef51ab8e8732202d724df2a7a9058735812..deff2ed04da3fae77e567f58f4f3eaf7d62f594a 100644
+--- a/priv/guest_mips_toIR.c
++++ b/priv/guest_mips_toIR.c
+@@ -50,35 +50,35 @@
+ /* CONST: what is the host's endianness?  This has to do with float vs
+    double register accesses on VFP, but it's complex and not properly
+    thought out. */
+-static VexEndness host_endness;
++static VEX_THREAD_LOCAL VexEndness host_endness;
+ 
+ /* Whether code we're analyzing comes from a big or little endian machine.
+    Set at each call to disInstr_MIPS from VexArchInfo.endness; also read by
+    the load/store helpers in mips_defs.h (shared with guest_mipsdsp_toIR.c). */
+-IREndness guest_endness;
++VEX_PRIVATE_TLS IREndness guest_endness;
+ 
+ /* Pointer to the guest code area. */
+-const UChar *guest_code;
++VEX_PRIVATE_TLS const UChar *guest_code;
+ 
+ /* CONST: The guest address for the instruction currently being
+    translated. */
+-static Addr64 guest_PC_curr_instr;
++static VEX_THREAD_LOCAL Addr64 guest_PC_curr_instr;
+ 
+ /* MOD: The IRSB* into which we're generating code. */
+-IRSB *irsb;
++VEX_PRIVATE_TLS IRSB *irsb;
+ 
+ /* Is our guest binary 32 or 64bit? Set at each call to
+    disInstr_MIPS below. */
+-Bool mode64 = False;
++VEX_PRIVATE_TLS Bool mode64 = False;
+ 
+ /* CPU has FPU and 32 dbl. prec. FP registers. */
+- static Bool fp_mode64 = False;
++ static VEX_THREAD_LOCAL Bool fp_mode64 = False;
+ 
+ /* FPU works in FRE mode */
+-static Bool fp_mode64_fre = False;
++static VEX_THREAD_LOCAL Bool fp_mode64_fre = False;
+ 
+ /* CPU has MSA unit */
+-static Bool has_msa = False;
++static VEX_THREAD_LOCAL Bool has_msa = False;
+ 
+ /* Define 1.0 in single and double precision. */
+ #define ONE_SINGLE 0x3F800000
+@@ -24742,8 +24742,8 @@ static DisResult disInstr_MIPS_WRK ( Long         delta64,
+ 
+    DisResult dres;
+ 
+-   static IRExpr *lastn = NULL;  /* last jump addr */
+-   static IRStmt *bstmt = NULL;  /* branch (Exit) stmt */
++   static VEX_THREAD_LOCAL IRExpr *lastn = NULL;  /* last jump addr */
++   static VEX_THREAD_LOCAL IRStmt *bstmt = NULL;  /* branch (Exit) stmt */
+ 
+    /* The running delta */
+    Int delta = (Int) delta64;
+diff --git a/priv/guest_nanomips_toIR.c b/priv/guest_nanomips_toIR.c
+index 19b3d9f968938ab0622f441b535728c2b1ff32c7..7379d0e3a487ed7f68b56a03e6196b12feb15bfd 100644
+--- a/priv/guest_nanomips_toIR.c
++++ b/priv/guest_nanomips_toIR.c
+@@ -58,11 +58,11 @@
+ #define LLADDR_INVALID (mkU32(0xFFFFFFFF))
+ 
+ /* MOD: The IRSB* into which we're generating code. */
+-static IRSB *irsb;
++static VEX_THREAD_LOCAL IRSB *irsb;
+ 
+ /* CONST: The guest address for the instruction currently being
+    translated. */
+-static Addr32 guest_PC_curr_instr;
++static VEX_THREAD_LOCAL Addr32 guest_PC_curr_instr;
+ 
+ /* Do a endian load of a 16-bit word, regardless of the endianness of the
+    underlying host. */
+diff --git a/priv/guest_ppc_helpers.c b/priv/guest_ppc_helpers.c
+index 106f57e738952e3e7be5246f48425bb01cb9e2bc..97a3cb67e701871cf65fd7879ee85ebc05b6d5bf 100644
+--- a/priv/guest_ppc_helpers.c
++++ b/priv/guest_ppc_helpers.c
+@@ -125,12 +125,10 @@ void ppc32g_dirtyhelper_LVS ( VexGuestPPC32State* gst,
+                               UInt vD_off, UInt sh, UInt shift_right )
+ {
+   static
+-  UChar ref[32] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
++  const UChar ref[32] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                     0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+                     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                     0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F };
+-  U128* pU128_src;
+-  U128* pU128_dst;
+ 
+   vassert( vD_off       <= sizeof(VexGuestPPC32State)-8 );
+   vassert( sh           <= 15 );
+@@ -139,13 +137,9 @@ void ppc32g_dirtyhelper_LVS ( VexGuestPPC32State* gst,
+      sh = 16-sh;
+   /* else shift left  */
+ 
+-  pU128_src = (U128*)&ref[sh];
+-  pU128_dst = (U128*)( ((UChar*)gst) + vD_off );
+-
+-  (*pU128_dst)[0] = (*pU128_src)[0];
+-  (*pU128_dst)[1] = (*pU128_src)[1];
+-  (*pU128_dst)[2] = (*pU128_src)[2];
+-  (*pU128_dst)[3] = (*pU128_src)[3];
++  /* The lookup can start at an unaligned byte. */
++  for (UInt i = 0; i < sizeof(U128); ++i)
++     ((UChar*)gst)[vD_off + i] = ref[sh + i];
+ }
+ 
+ /* CALLED FROM GENERATED CODE */
+diff --git a/priv/guest_ppc_toIR.c b/priv/guest_ppc_toIR.c
+index b4c930b51af5104773d51fff4c7ee513037d2173..1953b3dd8a31a2886a7824c0716f26e8184c74f9 100644
+--- a/priv/guest_ppc_toIR.c
++++ b/priv/guest_ppc_toIR.c
+@@ -230,24 +230,24 @@
+ /* We need to know this to do sub-register accesses correctly.
+    The endianness of the guest being lifted, from VexArchInfo.endness;
+    it may differ from the host's. */
+-static VexEndness guest_endness;
++static VEX_THREAD_LOCAL VexEndness guest_endness;
+ 
+ /* Pointer to the guest code area. */
+-static const UChar* guest_code;
++static VEX_THREAD_LOCAL const UChar* guest_code;
+ 
+ /* The guest address corresponding to guest_code[0]. */
+-static Addr64 guest_CIA_bbstart;
++static VEX_THREAD_LOCAL Addr64 guest_CIA_bbstart;
+ 
+ /* The guest address for the instruction currently being
+    translated. */
+-static Addr64 guest_CIA_curr_instr;
++static VEX_THREAD_LOCAL Addr64 guest_CIA_curr_instr;
+ 
+ /* The IRSB* into which we're generating code. */
+-static IRSB* irsb;
++static VEX_THREAD_LOCAL IRSB* irsb;
+ 
+ /* Is our guest binary 32 or 64bit?  Set at each call to
+    disInstr_PPC below. */
+-static Bool mode64 = False;
++static VEX_THREAD_LOCAL Bool mode64 = False;
+ 
+ // Given a pointer to a function as obtained by "& functionname" in C,
+ // produce a pointer to the actual entry point for the function.  For
+@@ -269,7 +269,7 @@ static void* fnptr_to_fnentry( const VexAbiInfo* vbi, void* f )
+ }
+ 
+ /* The OV32 and CA32 bits were added with ISA3.0 */
+-static Bool OV32_CA32_supported = False;
++static VEX_THREAD_LOCAL Bool OV32_CA32_supported = False;
+ 
+ #define SIGN_BIT  0x8000000000000000ULL
+ #define SIGN_MASK 0x7fffffffffffffffULL
+@@ -35846,7 +35846,7 @@ DisResult disInstr_PPC_WRK (
+                  getUIntPPCendianly(code+ 4) == 0x54006800 &&
+                  getUIntPPCendianly(code+ 8) == 0x5400E800 &&
+                  getUIntPPCendianly(code+12) == 0x54009800) {
+-         static Bool reported = False;
++         static VEX_THREAD_LOCAL Bool reported = False;
+          if (!reported) {
+             vex_printf("disInstr(ppc): old ppc32 instruction magic detected. Code might clobber r0.\n");
+             vex_printf("disInstr(ppc): source needs to be recompiled against latest valgrind.h.\n");
+diff --git a/priv/guest_riscv64_toIR.c b/priv/guest_riscv64_toIR.c
+index 09083c89ad16fde44ac8344ae134c8fb4f0496b1..364bf72352cd55eb42cdd8d403cf4899b8feb768 100644
+--- a/priv/guest_riscv64_toIR.c
++++ b/priv/guest_riscv64_toIR.c
+@@ -687,7 +687,7 @@ static const HChar* nameAqRlSuffix(UInt aqrl)
+ /* Obtain a control/status register name. */
+ static const HChar* nameCSR(UInt csr)
+ {
+-   static HChar buf[16];
++   static VEX_THREAD_LOCAL HChar buf[16];
+    switch (csr) {
+    case 0x001:
+       return "fflags";
+diff --git a/priv/guest_s390_defs.h b/priv/guest_s390_defs.h
+index 1d3a2be94deb02d733c0a507afe31bc2900c94bd..f52b8b35bf56ff033a269bf72394b74b20496ea4 100644
+--- a/priv/guest_s390_defs.h
++++ b/priv/guest_s390_defs.h
+@@ -251,10 +251,10 @@ UInt s390_calculate_cond(ULong mask, ULong op, ULong dep1, ULong dep2,
+ #define S390_SPECIAL_OP_SIZE 2
+ 
+ /* Last target instruction for the EX helper */
+-extern ULong last_execute_target;
++extern VEX_PRIVATE_TLS ULong last_execute_target;
+ 
+ /* Base for relative addressing while processing EX */
+-extern Addr64 guest_IA_rel_base;
++extern VEX_PRIVATE_TLS Addr64 guest_IA_rel_base;
+ 
+ /*------------------------------------------------------------*/
+ /*--- Vector helpers.                                      ---*/
+diff --git a/priv/guest_s390_toIR.c b/priv/guest_s390_toIR.c
+index 32194fbb32957222aefc49940d1dd15673970ce5..b8c19f68ca7864bb310c139aae23c99d8b5009ca 100644
+--- a/priv/guest_s390_toIR.c
++++ b/priv/guest_s390_toIR.c
+@@ -55,36 +55,36 @@ static void s390_irgen_CLC_EX(IRTemp, IRTemp, IRTemp);
+ /*------------------------------------------------------------*/
+ 
+ /* The IRSB* into which we're generating code. */
+-static IRSB *irsb;
++static VEX_THREAD_LOCAL IRSB *irsb;
+ 
+ /* The guest address for the instruction currently being
+    translated. */
+-static Addr64 guest_IA_curr_instr;
++static VEX_THREAD_LOCAL Addr64 guest_IA_curr_instr;
+ 
+ /* The guest address for the instruction following the current instruction. */
+-static Addr64 guest_IA_next_instr;
++static VEX_THREAD_LOCAL Addr64 guest_IA_next_instr;
+ 
+ /* Result of disassembly step. */
+-static DisResult *dis_res;
++static VEX_THREAD_LOCAL DisResult *dis_res;
+ 
+ /* Whether to print diagnostics for illegal instructions. */
+-static Bool sigill_diag;
++static VEX_THREAD_LOCAL Bool sigill_diag;
+ 
+ /* The last seen execute target instruction */
+ enum { Invalid_execute_target = 1 };
+-ULong last_execute_target = Invalid_execute_target;
++VEX_PRIVATE_TLS ULong last_execute_target = Invalid_execute_target;
+ 
+ /* The guest address to be used as the base for relative addresses. */
+-Addr64 guest_IA_rel_base;
++VEX_PRIVATE_TLS Addr64 guest_IA_rel_base;
+ 
+ #ifdef PYVEX
+ /* PYVEX: host bounds of the current lift buffer and host address of the
+    EXRL insn being decoded.  Guest addresses are not dereferenceable when
+    lifting from a buffer; s390_irgen_EXRL uses these to locate the EXRL
+    target inside the buffer instead. */
+-static const UChar *lift_buffer_start;
+-static const UChar *lift_buffer_end;
+-static const UChar *exrl_bytes;
++static VEX_THREAD_LOCAL const UChar *lift_buffer_start;
++static VEX_THREAD_LOCAL const UChar *lift_buffer_end;
++static VEX_THREAD_LOCAL const UChar *exrl_bytes;
+ #endif
+ 
+ /* The possible outcomes of a decoding operation */
+diff --git a/priv/guest_x86_helpers.c b/priv/guest_x86_helpers.c
+index 0e3882614a46ad82edd1d8914affb8a1f4dfa503..fd57931487cc7ded6bffdbcf8725f87043e84c69 100644
+--- a/priv/guest_x86_helpers.c
++++ b/priv/guest_x86_helpers.c
+@@ -416,18 +416,18 @@ static inline ULong idULong ( ULong x )
+ 
+ #if PROFILE_EFLAGS
+ 
+-static Bool initted     = False;
++static VEX_THREAD_LOCAL Bool initted     = False;
+ 
+ /* C flag, fast route */
+-static UInt tabc_fast[X86G_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tabc_fast[X86G_CC_OP_NUMBER];
+ /* C flag, slow route */
+-static UInt tabc_slow[X86G_CC_OP_NUMBER];
++static VEX_THREAD_LOCAL UInt tabc_slow[X86G_CC_OP_NUMBER];
+ /* table for calculate_cond */
+-static UInt tab_cond[X86G_CC_OP_NUMBER][16];
++static VEX_THREAD_LOCAL UInt tab_cond[X86G_CC_OP_NUMBER][16];
+ /* total entry counts for calc_all, calc_c, calc_cond. */
+-static UInt n_calc_all  = 0;
+-static UInt n_calc_c    = 0;
+-static UInt n_calc_cond = 0;
++static VEX_THREAD_LOCAL UInt n_calc_all  = 0;
++static VEX_THREAD_LOCAL UInt n_calc_c    = 0;
++static VEX_THREAD_LOCAL UInt n_calc_cond = 0;
+ 
+ #define SHOW_COUNTS_NOW (0 == (0x3FFFFF & (n_calc_all+n_calc_c+n_calc_cond)))
+ 
+diff --git a/priv/guest_x86_toIR.c b/priv/guest_x86_toIR.c
+index 1f08cafddd33bb8b3e00e786a6628bac43907528..a096f9e299f693ef7c6c0c32e6b2fb7d279388c8 100644
+--- a/priv/guest_x86_toIR.c
++++ b/priv/guest_x86_toIR.c
+@@ -193,36 +193,36 @@
+    given insn. */
+ 
+ /* We need to know this to do sub-register accesses correctly. */
+-static VexEndness host_endness;
++static VEX_THREAD_LOCAL VexEndness host_endness;
+ 
+ /* Pointer to the guest code area (points to start of BB, not to the
+    insn being processed). */
+-static const UChar* guest_code;
++static VEX_THREAD_LOCAL const UChar* guest_code;
+ 
+ /* The guest address corresponding to guest_code[0]. */
+-static Addr32 guest_EIP_bbstart;
++static VEX_THREAD_LOCAL Addr32 guest_EIP_bbstart;
+ 
+ /* The guest address for the instruction currently being
+    translated. */
+-static Addr32 guest_EIP_curr_instr;
++static VEX_THREAD_LOCAL Addr32 guest_EIP_curr_instr;
+ 
+ /* The IRSB* into which we're generating code. */
+-static IRSB* irsb;
++static VEX_THREAD_LOCAL IRSB* irsb;
+ 
+ /* Whether or not we are in protected mode */
+-static Bool protected_mode;
++static VEX_THREAD_LOCAL Bool protected_mode;
+ 
+ /* The addr-op size of the instruction
+  * By default it is 4 for protected mode and 2 for real mode.
+  * If there is the 0x67 prefix it is swapped
+  */
+-static Int current_sz_addr;
++static VEX_THREAD_LOCAL Int current_sz_addr;
+ 
+ /* The data-op size of the instruction
+  * By default it is 4 for protected mode and 2 for real mode.
+  * If there is the 0x66 prefix it is swapped
+  */
+-static Int current_sz_data;
++static VEX_THREAD_LOCAL Int current_sz_data;
+ 
+ 
+ /*------------------------------------------------------------*/
+diff --git a/priv/host_amd64_defs.c b/priv/host_amd64_defs.c
+index e16b9dd55b03f151f31a29df0ae7069cef57217d..5662b3a10c8d00366867526a9f1e2e47ca643ed5 100644
+--- a/priv/host_amd64_defs.c
++++ b/priv/host_amd64_defs.c
+@@ -46,13 +46,12 @@ const RRegUniverse* getRRegUniverse_AMD64 ( void )
+ {
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once. */
+-   static RRegUniverse rRegUniverse_AMD64;
+-   static Bool         rRegUniverse_AMD64_initted = False;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_AMD64;
++   static VEX_THREAD_LOCAL Bool         rRegUniverse_AMD64_initted = False;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_AMD64;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    if (LIKELY(rRegUniverse_AMD64_initted))
+       return ru;
+ 
+@@ -4397,9 +4396,9 @@ VexInvalRange chainXDirect_AMD64 ( VexEndness endness_host,
+    Long delta   = (Long)((const UChar *)place_to_jump_to - (const UChar*)p) - 5;
+    Bool shortOK = delta >= -1000*1000*1000 && delta < 1000*1000*1000;
+ 
+-   static UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
++   static VEX_THREAD_LOCAL UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
+    if (shortOK) {
+-      shortCTR++; // thread safety bleh
++      shortCTR++;
+       if (0 == (shortCTR & 0x3FF)) {
+          shortOK = False;
+          if (0)
+diff --git a/priv/host_arm64_defs.c b/priv/host_arm64_defs.c
+index b00aad94d54296d97356bbef133da87ae887272b..c380ebae36bb2bb38c1d0befaeabeb1788715205 100644
+--- a/priv/host_arm64_defs.c
++++ b/priv/host_arm64_defs.c
+@@ -47,13 +47,12 @@ const RRegUniverse* getRRegUniverse_ARM64 ( void )
+ {
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once. */
+-   static RRegUniverse rRegUniverse_ARM64;
+-   static Bool         rRegUniverse_ARM64_initted = False;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_ARM64;
++   static VEX_THREAD_LOCAL Bool         rRegUniverse_ARM64_initted = False;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_ARM64;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    if (LIKELY(rRegUniverse_ARM64_initted))
+       return ru;
+ 
+diff --git a/priv/host_arm_defs.c b/priv/host_arm_defs.c
+index 3ca8b22a5daabb8b879151704f362829bf000bea..1ff8a1685871698cc505e36d61d24cffb0125a56 100644
+--- a/priv/host_arm_defs.c
++++ b/priv/host_arm_defs.c
+@@ -39,7 +39,7 @@
+ #include "host_generic_regs.h"
+ #include "host_arm_defs.h"
+ 
+-static UInt arm_hwcaps;
++static VEX_THREAD_LOCAL UInt arm_hwcaps;
+ 
+ 
+ /* --------- Registers. --------- */
+@@ -48,13 +48,12 @@ const RRegUniverse* getRRegUniverse_ARM ( void )
+ {
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once. */
+-   static RRegUniverse rRegUniverse_ARM;
+-   static Bool         rRegUniverse_ARM_initted = False;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_ARM;
++   static VEX_THREAD_LOCAL Bool         rRegUniverse_ARM_initted = False;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_ARM;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    if (LIKELY(rRegUniverse_ARM_initted))
+       return ru;
+ 
+@@ -4948,9 +4947,9 @@ VexInvalRange chainXDirect_ARM ( VexEndness endness_host,
+    Bool shortOK = delta >= -30*1000*1000 && delta < 30*1000*1000;
+    vassert(0 == (delta & (Long)3));
+ 
+-   static UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
++   static VEX_THREAD_LOCAL UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
+    if (shortOK) {
+-      shortCTR++; // thread safety bleh
++      shortCTR++;
+       if (0 == (shortCTR & 0x3FF)) {
+          shortOK = False;
+          if (0)
+diff --git a/priv/host_mips_defs.c b/priv/host_mips_defs.c
+index d018aac8417743be0361f9d2bbad71cd0a2c6876..940a745868904014ed27a09b9348fc6d97b8a5d8 100644
+--- a/priv/host_mips_defs.c
++++ b/priv/host_mips_defs.c
+@@ -44,13 +44,12 @@ const RRegUniverse* getRRegUniverse_MIPS ( Bool mode64 )
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once.  rRegUniverse_MIPS_initted values: 0=not initted,
+       1=initted for 32-bit-mode, 2=initted for 64-bit-mode */
+-   static RRegUniverse rRegUniverse_MIPS;
+-   static UInt         rRegUniverse_MIPS_initted = 0;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_MIPS;
++   static VEX_THREAD_LOCAL UInt         rRegUniverse_MIPS_initted = 0;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_MIPS;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    UInt howNeeded = mode64 ? 2 : 1;
+    if (LIKELY(rRegUniverse_MIPS_initted == howNeeded))
+       return ru;
+diff --git a/priv/host_mips_isel.c b/priv/host_mips_isel.c
+index 19c761b00b993788b045ddbd404cd4efb6834083..85af8667e3f4401ca32413d3325a603c2790554d 100644
+--- a/priv/host_mips_isel.c
++++ b/priv/host_mips_isel.c
+@@ -47,16 +47,16 @@
+    SP          StackFramePointer
+    RA          LinkRegister */
+ 
+-static Bool mode64 = False;
++static VEX_THREAD_LOCAL Bool mode64 = False;
+ 
+ /* Host CPU has FPU and 32 dbl. prec. FP registers. */
+-static Bool fp_mode64 = False;
++static VEX_THREAD_LOCAL Bool fp_mode64 = False;
+ 
+ /* Host hwcaps */
+-static UInt hwcaps_host = 0;
++static VEX_THREAD_LOCAL UInt hwcaps_host = 0;
+ 
+ /* Host CPU has MSA ASE */
+-static Bool has_msa = False;
++static VEX_THREAD_LOCAL Bool has_msa = False;
+ 
+ /* GPR register class for mips32/64 */
+ #define HRcGPR(_mode64) ((_mode64) ? HRcInt64 : HRcInt32)
+diff --git a/priv/host_nanomips_defs.c b/priv/host_nanomips_defs.c
+index f3dacf3ecdb823730b6f5de9ae4c0a2b39c9873c..4f31408b20ea642c6e4c00d25238e63f3dd9d97f 100644
+--- a/priv/host_nanomips_defs.c
++++ b/priv/host_nanomips_defs.c
+@@ -2076,8 +2076,8 @@ const RRegUniverse* getRRegUniverse_NANOMIPS ( Bool mode64 )
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once.  rRegUniverse_MIPS_initted values: 0=not initted,
+       1=initted for 32-bit-mode, 2=initted for 64-bit-mode */
+-   static RRegUniverse rRegUniverse_MIPS;
+-   static UInt         rRegUniverse_MIPS_initted = 0;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_MIPS;
++   static VEX_THREAD_LOCAL UInt         rRegUniverse_MIPS_initted = 0;
+    UInt gpr;
+ 
+    RRegUniverse* ru = &rRegUniverse_MIPS;
+diff --git a/priv/host_nanomips_isel.c b/priv/host_nanomips_isel.c
+index c14dfbc10604408c9d06a0e09bd3c716dbfc08b4..612fdc2a47a75ae19e6f72c051dc734576f6b9c6 100644
+--- a/priv/host_nanomips_isel.c
++++ b/priv/host_nanomips_isel.c
+@@ -47,7 +47,7 @@
+    RA          LinkRegister */
+ 
+ /* Host hwcaps */
+-static UInt hwcaps_host = 0;
++static VEX_THREAD_LOCAL UInt hwcaps_host = 0;
+ 
+ /* GPR register class for NANOMIPS */
+ #define HRcGPR  HRcInt32
+diff --git a/priv/host_ppc_defs.c b/priv/host_ppc_defs.c
+index 7dc9714572f75c3cc208bf3863618510cb016a17..979b83f6b040c917c540ac54d8a550570066c987 100644
+--- a/priv/host_ppc_defs.c
++++ b/priv/host_ppc_defs.c
+@@ -47,13 +47,12 @@ const RRegUniverse* getRRegUniverse_PPC ( Bool mode64 )
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once.  rRegUniverse_PPC_initted values: 0=not initted,
+       1=initted for 32-bit-mode, 2=initted for 64-bit-mode */
+-   static RRegUniverse rRegUniverse_PPC;
+-   static UInt         rRegUniverse_PPC_initted = 0;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_PPC;
++   static VEX_THREAD_LOCAL UInt         rRegUniverse_PPC_initted = 0;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_PPC;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    UInt howNeeded = mode64 ? 2 : 1;
+    if (LIKELY(rRegUniverse_PPC_initted == howNeeded))
+       return ru;
+diff --git a/priv/host_riscv64_defs.c b/priv/host_riscv64_defs.c
+index dcb1a968de287cfbaba996be383d5049719a378e..ef33e7c0b105ce96242b7baf153f63128cb10a63 100644
+--- a/priv/host_riscv64_defs.c
++++ b/priv/host_riscv64_defs.c
+@@ -928,8 +928,8 @@ void ppRISCV64Instr(const RISCV64Instr* i, Bool mode64)
+    registers. Called once. */
+ const RRegUniverse* getRRegUniverse_RISCV64(void)
+ {
+-   static RRegUniverse all_regs;
+-   static Bool         initialised = False;
++   static VEX_THREAD_LOCAL RRegUniverse all_regs;
++   static VEX_THREAD_LOCAL Bool         initialised = False;
+    RRegUniverse*       ru          = &all_regs;
+ 
+    if (LIKELY(initialised))
+diff --git a/priv/host_s390_defs.c b/priv/host_s390_defs.c
+index 333d1ff4fe9872351ab3c18de0549838e186b790..b9919b8c004cb2a2a055eb7ac340286c3d99c969 100644
+--- a/priv/host_s390_defs.c
++++ b/priv/host_s390_defs.c
+@@ -59,8 +59,8 @@ static const HChar *s390_guest_regname(UInt);
+ /*------------------------------------------------------------*/
+ 
+ /* A mapping from register number to register index */
+-static Int gpr_index[16];  // GPR regno -> register index
+-static Int vr_index[32];   // VR regno -> register index
++static VEX_THREAD_LOCAL Int gpr_index[16];  // GPR regno -> register index
++static VEX_THREAD_LOCAL Int vr_index[32];   // VR regno -> register index
+ 
+ HReg
+ s390_hreg_gpr(UInt regno)
+@@ -96,7 +96,7 @@ hregNumber(HReg reg)
+ const HChar *
+ s390_hreg_as_string(HReg reg)
+ {
+-   static HChar buf[10];
++   static VEX_THREAD_LOCAL HChar buf[10];
+ 
+    static const HChar ireg_names[16][5] = {
+       "%r0",  "%r1",  "%r2",  "%r3",  "%r4",  "%r5",  "%r6",  "%r7",
+@@ -288,7 +288,7 @@ s390_amode_for_stack_pointer(Int offset)
+ const HChar *
+ s390_amode_as_string(const s390_amode *am)
+ {
+-   static HChar buf[30];
++   static VEX_THREAD_LOCAL HChar buf[30];
+    HChar *p;
+ 
+    buf[0] = '\0';
+@@ -450,8 +450,8 @@ ppHRegS390(HReg reg)
+ const RRegUniverse *
+ getRRegUniverse_S390(void)
+ {
+-   static RRegUniverse all_regs;
+-   static Bool initialised = False;
++   static VEX_THREAD_LOCAL RRegUniverse all_regs;
++   static VEX_THREAD_LOCAL Bool initialised = False;
+    RRegUniverse *ru = &all_regs;
+    
+    if (LIKELY(initialised))
+@@ -5991,7 +5991,7 @@ s390_insn_vec_replicate(UChar size, HReg dst, HReg op1, UChar idx)
+ static const HChar *
+ s390_guest_regname_WRK(UInt offset, const HChar *prefix)
+ {
+-   static HChar buf[30];  /* large enough */
++   static VEX_THREAD_LOCAL HChar buf[30];  /* large enough */
+    UInt regno;
+ 
+    vassert(vex_strlen(prefix) < 10); /* precaution against buffer overflow */
+@@ -6253,7 +6253,7 @@ s390_sprintf(HChar *buf, const HChar *fmt, ...)
+ const HChar *
+ s390_insn_as_string(const s390_insn *insn)
+ {
+-   static HChar buf[300];  // large enough
++   static VEX_THREAD_LOCAL HChar buf[300];  // large enough
+    const HChar *op;
+    HChar *p;
+ 
+@@ -10497,9 +10497,9 @@ chainXDirect_S390(VexEndness endness_host,
+       (Long)((const UChar *)place_to_jump_to - (const UChar *)place_to_chain) / 2;
+    Bool shortOK = delta >= -1000*1000*1000 && delta < 1000*1000*1000;
+ 
+-   static UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
++   static VEX_THREAD_LOCAL UInt shortCTR = 0; /* DO NOT MAKE NON-STATIC */
+    if (shortOK) {
+-      shortCTR++; // thread safety bleh
++      shortCTR++;
+       if (0 == (shortCTR & 0x3FF)) {
+          shortOK = False;
+          if (0)
+diff --git a/priv/host_s390_defs.h b/priv/host_s390_defs.h
+index 0f01bda852602deaffb8535c25b56216d9af9906..b17b2974a863a009ba85b9cbdd24f3c6b247280a 100644
+--- a/priv/host_s390_defs.h
++++ b/priv/host_s390_defs.h
+@@ -939,7 +939,7 @@ VexInvalRange patchProfInc_S390(VexEndness endness_host,
+                                 const ULong *location_of_counter);
+ 
+ /* KLUDGE: See detailled comment in main_main.c. */
+-extern UInt s390_host_hwcaps;
++extern VEX_PRIVATE_TLS UInt s390_host_hwcaps;
+ 
+ /* Convenience macros to test installed facilities */
+ #define s390_host_has_vx \
+diff --git a/priv/host_s390_isel.c b/priv/host_s390_isel.c
+index d0a2017a45209f54f3fa719361c91113351dd009..20f31c7d5bbfbd3b05eb3fb1ba262f3f0f935765 100644
+--- a/priv/host_s390_isel.c
++++ b/priv/host_s390_isel.c
+@@ -1809,8 +1809,8 @@ s390_isel_int_expr_wrk(ISelEnv *env, IRExpr *expr)
+ 
+       /* --------- UNARY OP --------- */
+    case Iex_Unop: {
+-      static s390_opnd_RMI mask  = { S390_OPND_IMMEDIATE };
+-      static s390_opnd_RMI shift = { S390_OPND_IMMEDIATE };
++      static VEX_THREAD_LOCAL s390_opnd_RMI mask  = { S390_OPND_IMMEDIATE };
++      static VEX_THREAD_LOCAL s390_opnd_RMI shift = { S390_OPND_IMMEDIATE };
+       s390_opnd_RMI opnd;
+       s390_insn    *insn;
+       IRExpr *arg;
+diff --git a/priv/host_x86_defs.c b/priv/host_x86_defs.c
+index 5ef43eb95a929f930d63d8d106c6f915191a7bfd..e97448e7038b72d2a60971f211cf9abeba24fcae 100644
+--- a/priv/host_x86_defs.c
++++ b/priv/host_x86_defs.c
+@@ -46,13 +46,12 @@ const RRegUniverse* getRRegUniverse_X86 ( void )
+ {
+    /* The real-register universe is a big constant, so we just want to
+       initialise it once. */
+-   static RRegUniverse rRegUniverse_X86;
+-   static Bool         rRegUniverse_X86_initted = False;
++   static VEX_THREAD_LOCAL RRegUniverse rRegUniverse_X86;
++   static VEX_THREAD_LOCAL Bool         rRegUniverse_X86_initted = False;
+ 
+    /* Handy shorthand, nothing more */
+    RRegUniverse* ru = &rRegUniverse_X86;
+ 
+-   /* This isn't thread-safe.  Sigh. */
+    if (LIKELY(rRegUniverse_X86_initted))
+       return ru;
+ 
+diff --git a/priv/ir_defs.c b/priv/ir_defs.c
+index 3a17231998dc451cc3b7b75787c4e0dfbc1cba8c..7b89970028d766af05daf889a37b9686ad7c61bc 100644
+--- a/priv/ir_defs.c
++++ b/priv/ir_defs.c
+@@ -2781,7 +2781,7 @@ IRLoadG* mkIRLoadG ( IREndness end, IRLoadGOp cvt,
+ IRStmt* IRStmt_NoOp ( void )
+ {
+    /* Just use a single static closure. */
+-   static IRStmt static_closure;
++   static VEX_THREAD_LOCAL IRStmt static_closure;
+    static_closure.tag = Ist_NoOp;
+    return &static_closure;
+ }
+diff --git a/priv/ir_inject.c b/priv/ir_inject.c
+index 105bb4f1f30f3501af7d0070007b1a4d747c7444..b0a7db2a3edee24b9d799c528c234025fbeb891f 100644
+--- a/priv/ir_inject.c
++++ b/priv/ir_inject.c
+@@ -52,7 +52,7 @@
+ 
+ /* The IR Injection Control Block. vex_inject_ir will query its contents
+    to construct IR statements for testing purposes. */
+-static IRICB the_iricb;
++static VEX_THREAD_LOCAL IRICB the_iricb;
+ 
+ void
+ LibVEX_InitIRI(const IRICB *iricb_in)
+diff --git a/priv/ir_match.h b/priv/ir_match.h
+index 7c713853fec4c63603199bfa893c2f9e3b7b1faa..f413c615f415e36074b2d2d12d6fde930ebe870f 100644
+--- a/priv/ir_match.h
++++ b/priv/ir_match.h
+@@ -45,7 +45,7 @@
+    declare and define patterns. */
+ 
+ #define DECLARE_PATTERN(_patt) \
+-   static IRExpr* _patt = NULL
++   static VEX_THREAD_LOCAL IRExpr* _patt = NULL
+ 
+ #define DEFINE_PATTERN(_patt,_expr)                            \
+    do {                                                        \
+diff --git a/priv/ir_opt.c b/priv/ir_opt.c
+index 485079d69baa21b6b6fc32f23e54da3d9518b70b..0cf59094411aab123b39cbb9b57ae42b7b0a58ba 100644
+--- a/priv/ir_opt.c
++++ b/priv/ir_opt.c
+@@ -1121,26 +1121,26 @@ static void redundant_put_removal_BB (
+ 
+ #if STATS_IROPT
+ /* How often sameIRExprs was invoked */
+-static UInt invocation_count;
++static VEX_THREAD_LOCAL UInt invocation_count;
+ /* How often sameIRExprs recursed through IRTemp assignments */
+-static UInt recursion_count;
++static VEX_THREAD_LOCAL UInt recursion_count;
+ /* How often sameIRExprs found identical IRExprs */
+-static UInt success_count;
++static VEX_THREAD_LOCAL UInt success_count;
+ /* How often recursing through assignments to IRTemps helped
+    establishing equality. */
+-static UInt recursion_success_count;
++static VEX_THREAD_LOCAL UInt recursion_success_count;
+ /* Whether or not recursing through an IRTemp assignment helped 
+    establishing IRExpr equality for a given sameIRExprs invocation. */
+-static Bool recursion_helped;
++static VEX_THREAD_LOCAL Bool recursion_helped;
+ /* Whether or not a given sameIRExprs invocation recursed through an
+    IRTemp assignment */
+-static Bool recursed;
++static VEX_THREAD_LOCAL Bool recursed;
+ /* Maximum number of nodes ever visited when comparing two IRExprs. */
+-static UInt max_nodes_visited;
++static VEX_THREAD_LOCAL UInt max_nodes_visited;
+ #endif /* STATS_IROPT */
+ 
+ /* Count the number of nodes visited for a given sameIRExprs invocation. */
+-static UInt num_nodes_visited;
++static VEX_THREAD_LOCAL UInt num_nodes_visited;
+ 
+ /* Do not visit more than NODE_LIMIT nodes when comparing two IRExprs.
+    This is to guard against performance degradation by visiting large
+@@ -7007,7 +7007,7 @@ static IRExpr* do_XOR_TRANSFORMS_IRExpr ( IRExpr** env, IRExpr* e )
+    IRExpr* cc = NULL;
+    UInt variant = spotBitfieldAssignment(&aa, &bb, &cc, env, e, opAND, opXOR);
+    if (variant > 0) {
+-      static UInt ctr = 0;
++      static VEX_THREAD_LOCAL UInt ctr = 0;
+       if (0)
+          vex_printf("XXXXXXXXXX Bitfield Assignment number %u, "
+                     "type %s, variant %u\n",
+@@ -7180,7 +7180,7 @@ static IRSB* do_MSVC_HACKS ( IRSB* sb )
+ /*--- iropt main                                              ---*/
+ /*---------------------------------------------------------------*/
+ 
+-static Bool iropt_verbose = False; /* True; */
++static VEX_THREAD_LOCAL Bool iropt_verbose = False; /* True; */
+ 
+ 
+ /* Do a simple cleanup pass on bb.  This is: redundant Get removal,
+@@ -7387,8 +7387,8 @@ IRSB* do_iropt_BB(
+          VexArch guest_arch
+       )
+ {
+-   static Int n_total     = 0;
+-   static Int n_expensive = 0;
++   static VEX_THREAD_LOCAL Int n_total     = 0;
++   static VEX_THREAD_LOCAL Int n_expensive = 0;
+ 
+    Bool hasGetIorPutI, hasVorFtemps;
+ 
+diff --git a/priv/main_globals.c b/priv/main_globals.c
+index 6dd7723de3ebd57a1e5f64ed08accd36411f3484..0098f50a7df8935b4bb6661f90129869b011896b 100644
+--- a/priv/main_globals.c
++++ b/priv/main_globals.c
+@@ -37,27 +37,27 @@
+ #include "main_globals.h"
+ 
+ 
+-/* Global settings for the VEX library.  These are the
+-   only library-wide globals. */
++/* Translation settings and callbacks, private to each translating
++   thread when VEX_ENABLE_THREADS is enabled. */
+ 
+ /* Are we started yet? */
+-Bool vex_initdone = False;
++VEX_PRIVATE_TLS Bool vex_initdone = False;
+ 
+ /* failure exit function */
+ __attribute__ ((noreturn))
+-void (*vex_failure_exit) ( void ) = NULL;
++VEX_PRIVATE_TLS void (*vex_failure_exit) ( void ) = NULL;
+ 
+ /* logging output function */
+-void (*vex_log_bytes) ( const HChar*, SizeT nbytes ) = NULL;
++VEX_PRIVATE_TLS void (*vex_log_bytes) ( const HChar*, SizeT nbytes ) = NULL;
+ 
+ /* debug paranoia level */
+-Int vex_debuglevel = 0;
++VEX_PRIVATE_TLS Int vex_debuglevel = 0;
+ 
+ /* trace flags */
+-Int vex_traceflags = 0;
++VEX_PRIVATE_TLS Int vex_traceflags = 0;
+ 
+ /* Max # guest insns per bb */
+-VexControl vex_control = { 0,0,VexRegUpd_INVALID,0,0,False,0,False };
++VEX_PRIVATE_TLS VexControl vex_control = { 0,0,VexRegUpd_INVALID,0,0,False,0,False };
+ 
+ 
+ 
+diff --git a/priv/main_globals.h b/priv/main_globals.h
+index 487a42741b9a49a030ef90381c431631cceb1d15..b4a4186dbc21fc6a9ad85a3251df9d99bd9100c5 100644
+--- a/priv/main_globals.h
++++ b/priv/main_globals.h
+@@ -38,27 +38,27 @@
+ #include "libvex.h"
+ 
+ 
+-/* Global settings for the VEX library.  These are the
+-   only library-wide globals. */
++/* Translation settings and callbacks, private to each translating
++   thread when VEX_ENABLE_THREADS is enabled. */
+ 
+ /* Are we started yet? */
+-extern Bool vex_initdone;
++extern VEX_PRIVATE_TLS Bool vex_initdone;
+ 
+ /* failure exit function */
+ __attribute__ ((noreturn))
+-extern void (*vex_failure_exit) ( void );
++extern VEX_PRIVATE_TLS void (*vex_failure_exit) ( void );
+ 
+ /* logging output function */
+-extern void (*vex_log_bytes) ( const HChar*, SizeT nbytes );
++extern VEX_PRIVATE_TLS void (*vex_log_bytes) ( const HChar*, SizeT nbytes );
+ 
+ /* debug paranoia level */
+-extern Int vex_debuglevel;
++extern VEX_PRIVATE_TLS Int vex_debuglevel;
+ 
+ /* trace flags */
+-extern Int vex_traceflags;
++extern VEX_PRIVATE_TLS Int vex_traceflags;
+ 
+ /* Optimiser/front-end control */
+-extern VexControl vex_control;
++extern VEX_PRIVATE_TLS VexControl vex_control;
+ 
+ 
+ /* vex_traceflags values */
+diff --git a/priv/main_main.c b/priv/main_main.c
+index 421027cfb2d1b894281c4b002f8fd8e57b6599e1..66491d5c68121b2ea63f907578c9e4c41079f3a4 100644
+--- a/priv/main_main.c
++++ b/priv/main_main.c
+@@ -245,6 +245,9 @@ void LibVEX_Init (
+ 
+    /* Now it's safe to check parameters for sanity. */
+    vassert(!vex_initdone);
++#  if defined(VEX_ENABLE_THREADS)
++   vassert(private_LibVEX_alloc_first != NULL);
++#  endif
+    vassert(failure_exit);
+    vassert(log_bytes);
+    vassert(debuglevel >= 0);
+@@ -345,7 +348,7 @@ void LibVEX_Init (
+    effect of LibVEX_Translate. The variable is defined here rather than
+    in host_s390_defs.c to avoid having main_main.c dragging S390
+    object files in non VEXMULTIARCH. */
+-UInt s390_host_hwcaps;
++VEX_PRIVATE_TLS UInt s390_host_hwcaps;
+ 
+ 
+ /* Exported to library client. */
+@@ -1472,7 +1475,7 @@ VexInvalRange LibVEX_UnChain ( VexArch     arch_host,
+ 
+ Int LibVEX_evCheckSzB ( VexArch    arch_host )
+ {
+-   static Int cached = 0; /* DO NOT MAKE NON-STATIC */
++   static VEX_THREAD_LOCAL Int cached = 0; /* DO NOT MAKE NON-STATIC */
+    if (UNLIKELY(cached == 0)) {
+       switch (arch_host) {
+          case VexArchX86:
+@@ -1750,7 +1753,7 @@ static const HChar* show_hwcaps_x86 ( UInt hwcaps )
+       { VEX_HWCAPS_X86_LZCNT,  "lzcnt"  },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[sizeof prefix + 
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix +
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+@@ -1792,7 +1795,7 @@ const HChar* show_hwcaps_amd64 ( UInt hwcaps )
+       { VEX_HWCAPS_AMD64_FMA4,   "fma4"   },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[sizeof prefix + 
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix +
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+@@ -1828,7 +1831,7 @@ static const HChar* show_hwcaps_ppc32 ( UInt hwcaps )
+       { VEX_HWCAPS_PPC32_ISA3_1,  "ISA3_1"  },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[sizeof prefix + 
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix +
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+@@ -1860,7 +1863,7 @@ static const HChar* show_hwcaps_ppc64 ( UInt hwcaps )
+       { VEX_HWCAPS_PPC64_ISA3_1,  "ISA3_1"  },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[sizeof prefix + 
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix +
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+@@ -1887,7 +1890,7 @@ static const HChar* show_hwcaps_arm ( UInt hwcaps )
+       { VEX_HWCAPS_ARM_VFP | VEX_HWCAPS_ARM_VFP2 | VEX_HWCAPS_ARM_VFP3, "vfp" },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[sizeof prefix + 12 +    // level
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix + 12 +    // level
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+@@ -1925,7 +1928,7 @@ static const HChar* show_hwcaps_arm64 ( UInt hwcaps )
+       { VEX_HWCAPS_ARM64_VFP16,       "vfp16" },
+    };
+ 
+-   static HChar buf[sizeof prefix +                       // '\0'
++   static VEX_THREAD_LOCAL HChar buf[sizeof prefix +                       // '\0'
+                     NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1];
+ 
+    HChar *p = buf + vex_sprintf(buf, "%s", prefix);
+@@ -1961,7 +1964,7 @@ static const HChar* show_hwcaps_s390x ( UInt hwcaps )
+       { VEX_HWCAPS_S390X_MSA12, "msa12" },
+    };
+    /* Allocate a large enough buffer */
+-   static HChar buf[NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
++   static VEX_THREAD_LOCAL HChar buf[NUM_HWCAPS * (sizeof hwcaps_list[0].name + 1) + 1]; // '\0'
+ 
+    if (buf[0] != '\0') return buf;  /* already constructed */
+ 
+diff --git a/priv/main_util.c b/priv/main_util.c
+index b4a30db0605f0f0e2adaae843a959fd50b1f6b8f..0a2de8459311cf7968d9993fae4e9230fd39b6b1 100644
+--- a/priv/main_util.c
++++ b/priv/main_util.c
+@@ -54,20 +54,13 @@
+ /* 5 times more memory to be on the safe side:  consider each allocation is
+    8 bytes, and we need 16 bytes redzone before and after. */
+ #define N_TEMPORARY_BYTES (5*5000000)
+-static Bool mempools_created = False;
++static VEX_THREAD_LOCAL Bool mempools_created = False;
+ #elif defined(AVX_512)
+ #define N_TEMPORARY_BYTES (20*5000000)
+ #else
+ #define N_TEMPORARY_BYTES 5000000
+ #endif
+ 
+-static HChar  temporary[N_TEMPORARY_BYTES] __attribute__((aligned(REQ_ALIGN)));
+-static HChar* temporary_first = &temporary[0];
+-static HChar* temporary_curr  = &temporary[0];
+-static HChar* temporary_last  = &temporary[N_TEMPORARY_BYTES-1];
+-
+-static ULong  temporary_bytes_allocd_TOT = 0;
+-
+ #if defined(ENABLE_INNER)
+ /* See N_TEMPORARY_BYTES */
+ #define N_PERMANENT_BYTES (5*10000)
+@@ -75,6 +68,41 @@ static ULong  temporary_bytes_allocd_TOT = 0;
+ #define N_PERMANENT_BYTES 10000
+ #endif
+ 
++#if defined(VEX_ENABLE_THREADS)
++/* Embedders decide how to allocate and release this storage. In
++   particular, avoid putting the entire temporary arena in static TLS. */
++static VEX_THREAD_LOCAL HChar *temporary, *permanent;
++static VEX_THREAD_LOCAL HChar *temporary_first, *temporary_curr, *temporary_last;
++static VEX_THREAD_LOCAL HChar *permanent_first, *permanent_curr, *permanent_last;
++VEX_PRIVATE_TLS VexAllocRange private_LibVEX_alloc;
++
++SizeT LibVEX_ThreadStorageSize ( void )
++{
++   return N_TEMPORARY_BYTES + N_PERMANENT_BYTES;
++}
++
++Bool LibVEX_SetThreadStorage ( void* storage, SizeT size )
++{
++   if (vex_initdone || !storage || (HWord)storage % REQ_ALIGN != 0
++       || size < LibVEX_ThreadStorageSize())
++      return False;
++
++   temporary = (HChar*)storage;
++   permanent = temporary + N_TEMPORARY_BYTES;
++   temporary_first = temporary_curr = temporary;
++   temporary_last = temporary + N_TEMPORARY_BYTES - 1;
++   permanent_first = permanent_curr = permanent;
++   permanent_last = permanent + N_PERMANENT_BYTES - 1;
++   private_LibVEX_alloc_first = private_LibVEX_alloc_curr = temporary;
++   private_LibVEX_alloc_last = temporary_last;
++   return True;
++}
++#else
++static HChar  temporary[N_TEMPORARY_BYTES] __attribute__((aligned(REQ_ALIGN)));
++static HChar* temporary_first = &temporary[0];
++static HChar* temporary_curr  = &temporary[0];
++static HChar* temporary_last  = &temporary[N_TEMPORARY_BYTES-1];
++
+ static HChar  permanent[N_PERMANENT_BYTES] __attribute__((aligned(REQ_ALIGN)));
+ static HChar* permanent_first = &permanent[0];
+ static HChar* permanent_curr  = &permanent[0];
+@@ -83,9 +111,10 @@ static HChar* permanent_last  = &permanent[N_PERMANENT_BYTES-1];
+ HChar* private_LibVEX_alloc_first = &temporary[0];
+ HChar* private_LibVEX_alloc_curr  = &temporary[0];
+ HChar* private_LibVEX_alloc_last  = &temporary[N_TEMPORARY_BYTES-1];
++#endif
+ 
+-
+-static VexAllocMode mode = VexAllocModeTEMP;
++static VEX_THREAD_LOCAL ULong temporary_bytes_allocd_TOT = 0;
++static VEX_THREAD_LOCAL VexAllocMode mode = VexAllocModeTEMP;
+ 
+ void vexAllocSanityCheck ( void )
+ {
+@@ -544,8 +573,8 @@ UInt vprintf_wrk ( void(*sink)(HChar),
+ /* A general replacement for printf().  Note that only low-level 
+    debugging info should be sent via here.
+ */
+-static HChar myprintf_buf[1000];
+-static Int   n_myprintf_buf;
++static VEX_THREAD_LOCAL HChar myprintf_buf[1000];
++static VEX_THREAD_LOCAL Int   n_myprintf_buf;
+ 
+ static void add_to_myprintf_buf ( HChar c )
+ {
+@@ -601,7 +630,7 @@ void vfatal ( const HChar* format, ... )
+ 
+ /* A general replacement for sprintf(). */
+ 
+-static HChar *vg_sprintf_ptr;
++static VEX_THREAD_LOCAL HChar *vg_sprintf_ptr;
+ 
+ static void add_to_vg_sprintf_buf ( HChar c )
+ {
+diff --git a/priv/main_util.h b/priv/main_util.h
+index 0e2c4e04b118429569f39f2965fab969f1db2cbe..7608bdcf462e85e2dcca8a1d7b8fa2f893964340 100644
+--- a/priv/main_util.h
++++ b/priv/main_util.h
+@@ -146,9 +146,21 @@ extern void vexSetAllocModeTEMP_and_clear ( void );
+    LibVEX_Translate.  The storage allocated will only stay alive until
+    translation of the current basic block is complete.
+  */
++#if defined(VEX_ENABLE_THREADS)
++/* Keep the cursor and bound in one object. The inline allocator needs
++   only one TLS lookup, even in a dynamically loaded shared library. */
++typedef struct {
++   HChar *first, *curr, *last;
++} VexAllocRange;
++extern VEX_PRIVATE_TLS VexAllocRange private_LibVEX_alloc;
++#define private_LibVEX_alloc_first (private_LibVEX_alloc.first)
++#define private_LibVEX_alloc_curr  (private_LibVEX_alloc.curr)
++#define private_LibVEX_alloc_last  (private_LibVEX_alloc.last)
++#else
+ extern HChar* private_LibVEX_alloc_first;
+ extern HChar* private_LibVEX_alloc_curr;
+ extern HChar* private_LibVEX_alloc_last;
++#endif
+ extern void   private_LibVEX_alloc_OOM(void) __attribute__((noreturn));
+ 
+ /* Allocated memory as returned by LibVEX_Alloc will be aligned on this
+diff --git a/priv/mips_defs.h b/priv/mips_defs.h
+index 87ac7c5c9408c0f047b4c0e343fb2bf3b49e4499..00233a8b52c02f4c240ba829ec669109a03ca958 100644
+--- a/priv/mips_defs.h
++++ b/priv/mips_defs.h
+@@ -32,18 +32,18 @@
+ #include "libvex.h"
+ 
+ /* MOD: The IRSB* into which we're generating code. */
+-extern IRSB *irsb;
++extern VEX_PRIVATE_TLS IRSB *irsb;
+ 
+ /* Is our guest binary 32 or 64bit? Set at each call to
+    disInstr_MIPS below. */
+-extern Bool mode64;
++extern VEX_PRIVATE_TLS Bool mode64;
+ 
+ /* Pointer to the guest code area. */
+-extern const UChar *guest_code;
++extern VEX_PRIVATE_TLS const UChar *guest_code;
+ 
+ /* The endianness of the guest being lifted; set at each call to
+    disInstr_MIPS below (may differ from the host's endianness). */
+-extern IREndness guest_endness;
++extern VEX_PRIVATE_TLS IREndness guest_endness;
+ 
+ /*------------------------------------------------------------*/
+ /*---              DSP to IR function                      ---*/
+diff --git a/priv/objdump/s390-dis.c b/priv/objdump/s390-dis.c
+index 0343b211a2a61c9d4a8977eeac9cfa80a24b4d65..2d7f4699f0cb6e14ff3386e9d4f68223d7fd181f 100644
+--- a/priv/objdump/s390-dis.c
++++ b/priv/objdump/s390-dis.c
+@@ -27,16 +27,16 @@
+ #include "s390_defs.h"     // S390_MAX_MNEMONIC_LEN
+ #include "s390_disasm.h"
+ 
+-static int opc_index[256];
+-static int current_arch_mask = 0;
+-static int option_use_insn_len_bits_p = 0;
+-static int option_print_insn_desc = 0;
+-static int pad_mnemonic;
++static VEX_THREAD_LOCAL int opc_index[256];
++static VEX_THREAD_LOCAL int current_arch_mask = 0;
++static VEX_THREAD_LOCAL int option_use_insn_len_bits_p = 0;
++static VEX_THREAD_LOCAL int option_print_insn_desc = 0;
++static VEX_THREAD_LOCAL int pad_mnemonic;
+ 
+ static const char *
+ padmnm(const char *mnm)
+ {
+-  static char buf[S390_MAX_MNEMONIC_LEN + 1];
++  static VEX_THREAD_LOCAL char buf[S390_MAX_MNEMONIC_LEN + 1];
+ 
+   if (pad_mnemonic) {
+      if (vex_strlen(mnm) > S390_MAX_MNEMONIC_LEN)
+@@ -665,7 +665,7 @@ objdump_print_pcrel(bfd_vma addr, struct disassemble_info *info)
+ static void
+ s390_disasm_init(SFILE *dis, unsigned (*fp)(char *, const char *, va_list))
+ {
+-  static struct disassemble_info info;
++  static VEX_THREAD_LOCAL struct disassemble_info info;
+ 
+   init_disassemble_info(&info, dis, NULL,
+                         (fprintf_styled_ftype) sprintf_cb);
+@@ -686,8 +686,8 @@ s390_disasm_init(SFILE *dis, unsigned (*fp)(char *, const char *, va_list))
+ HChar *
+ s390_disasm(const unsigned char insn[], int pad_mnm)
+ {
+-  static int initialised = 0;
+-  static SFILE disasm;
++  static VEX_THREAD_LOCAL int initialised = 0;
++  static VEX_THREAD_LOCAL SFILE disasm;
+ 
+   if (! initialised) {
+      initialised = 1;
+diff --git a/pub/libvex.h b/pub/libvex.h
+index 20a42e645ad74e4046561be6584b9ab0763d3f3d..ca1a703c301e00831c77939a20eee3618a40ba2b 100644
+--- a/pub/libvex.h
++++ b/pub/libvex.h
+@@ -670,7 +670,17 @@ typedef
+ /*--- Initialisation of the library                   ---*/
+ /*-------------------------------------------------------*/
+ 
+-/* Initialise the library.  You must call this first. */
++#if defined(VEX_ENABLE_THREADS)
++/* Each lifting thread supplies its own 8-byte aligned, zero-initialised
++   arena before LibVEX_Init. Keep it alive until that thread exits.
++   Translations on different threads may overlap. A recursive translation
++   on the same thread would still invalidate the active IR. */
++extern SizeT LibVEX_ThreadStorageSize ( void );
++extern Bool LibVEX_SetThreadStorage ( void* storage, SizeT size );
++#endif
++
++/* Initialise the library once on each translating thread in a threaded
++   build, or once per process otherwise. */
+ 
+ extern void LibVEX_Init (
+ 
+diff --git a/pub/libvex_basictypes.h b/pub/libvex_basictypes.h
+index bd38b2bbfa4969d0e533a12be11f23af17b6f7b8..73ebd031e67da02aec49da41fc243712ca67f057 100644
+--- a/pub/libvex_basictypes.h
++++ b/pub/libvex_basictypes.h
+@@ -34,6 +34,29 @@
+ #ifndef __LIBVEX_BASICTYPES_H
+ #define __LIBVEX_BASICTYPES_H
+ 
++/* Opt in for hosts that initialise a separate translator on each
++   thread. Freestanding users keep the original storage model. */
++#if !defined(VEX_ENABLE_THREADS)
++#  define VEX_THREAD_LOCAL
++#elif defined(_MSC_VER)
++#  define VEX_THREAD_LOCAL __declspec(thread)
++#elif defined(__cplusplus)
++#  define VEX_THREAD_LOCAL thread_local
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++#  define VEX_THREAD_LOCAL _Thread_local
++#else
++#  define VEX_THREAD_LOCAL __thread
++#endif
++
++/* State shared between VEX translation units is private to the
++   library. Bind it locally even when the host exports its symbols.
++   Windows exports are controlled by the DLL definition file. */
++#if defined(VEX_ENABLE_THREADS) && defined(__GNUC__) && !defined(_WIN32)
++#  define VEX_PRIVATE_TLS VEX_THREAD_LOCAL __attribute__((visibility("hidden")))
++#else
++#  define VEX_PRIVATE_TLS VEX_THREAD_LOCAL
++#endif
++
+ /* This is where we bootstrap msvc compatibility.  LIKELY/UNLIKELY/
+    CAST_TO_TYPEOF were adopted upstream (priv/main_util.h) and are no
+    longer defined here. */

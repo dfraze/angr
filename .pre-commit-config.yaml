@@ -49,6 +49,8 @@ repos:
     hooks:
     -   id: mixed-line-ending
     -   id: trailing-whitespace
+        # Preserve context and removed lines from the pinned dependency sources.
+        exclude: ^native/threaded-vex/.*\.patch$
 
 -   repo: https://github.com/dannysepler/rm_unneeded_f_str
     rev: v0.2.0
