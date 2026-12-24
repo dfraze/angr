@@ -872,6 +872,60 @@ impl BV {
         self.compare(py, other, Comparison::Sge)
     }
 
+    /// Count leading or trailing zeros as a BV of the same width. Match the
+    /// nested If order used by VEX, including the result for a zero input.
+    fn _count_zeros<'py>(
+        &self,
+        py: Python<'py>,
+        leading: bool,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
+        let ctx = &*GLOBAL_CONTEXT;
+        let width = self.inner.size();
+        if let AstOp::BVV(value) = self.inner.op()
+            && self.inner.annotations().is_empty()
+        {
+            let count = if leading {
+                value.leading_zeros()
+            } else {
+                value.trailing_zeros()
+            };
+            return BV::new(py, &ctx.bvv(BitVec::from((count as u64, width)))?);
+        }
+        // Preserve simplification and annotation propagation at each step,
+        // but only allocate a Python wrapper for the completed expression.
+        let one = ctx.bvv(BitVec::from((1, 1)))?;
+        let mut result = ctx.bvv(BitVec::from((width as u64, width)))?;
+        for i in 0..width {
+            let count = width - 1 - i;
+            let index = if leading { i } else { count };
+            let bit = self.extract_bits(index, index)?;
+            let test = ctx.eq_(bit, &one)?.simplify()?;
+            let n = ctx.bvv(BitVec::from((count as u64, width)))?;
+            result = ctx.ite(test, n, result)?.simplify_ext(true, true)?;
+        }
+        BV::new(py, &result)
+    }
+
+    /// Population count. Keep the original left-to-right sum for symbolic
+    /// and annotated operands.
+    fn _count_ones<'py>(&self, py: Python<'py>) -> Result<Bound<'py, BV>, ClaripyError> {
+        let ctx = &*GLOBAL_CONTEXT;
+        let width = self.inner.size();
+        if let AstOp::BVV(value) = self.inner.op()
+            && self.inner.annotations().is_empty()
+        {
+            let count = value.count_ones() as u64;
+            return BV::new(py, &ctx.bvv(BitVec::from((count, width)))?);
+        }
+        let mut result = ctx.bvv(BitVec::from((0, width)))?;
+        for index in 0..width {
+            let bit = self.extract_bits(index, index)?;
+            let extended = ctx.zero_ext(bit, width - 1)?.simplify_ext(true, true)?;
+            result = ctx.add(result, extended)?.simplify_ext(true, true)?;
+        }
+        BV::new(py, &result)
+    }
+
     pub fn Extract<'py>(
         &self,
         py: Python<'py>,

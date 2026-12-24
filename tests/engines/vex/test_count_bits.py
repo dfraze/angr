@@ -5,6 +5,7 @@ import pytest
 from angr import claripy
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.vex.claripy.irop import vexop_to_simop
+from angr.state_plugins.sim_action_object import SimActionObject
 
 
 def _counts(value, width):
@@ -31,10 +32,13 @@ def test_all_8_bit_lanes():
             assert op.calculate(arg) is claripy.BVV(int.from_bytes(bytes(result), "big"), 128)
 
 
-def test_symbolic_and_annotated_counts_preserve_expressions():
-    width = 32
+@pytest.mark.parametrize("width", [32, 64])
+def test_symbolic_and_annotated_counts_preserve_expressions(width):
+    sym = claripy.BVS("count", width)
     for arg in (
-        claripy.BVS("count", width),
+        sym,
+        (sym << 3) | 2,
+        sym.annotate(UninitializedAnnotation()),
         claripy.BVV(0, width).annotate(SimplificationAvoidanceAnnotation()),
         claripy.BVV(0x500, width).annotate(UninitializedAnnotation()),
     ):
@@ -46,6 +50,7 @@ def test_symbolic_and_annotated_counts_preserve_expressions():
             leading = claripy.If(arg[i] == 1, count, leading)
             trailing = claripy.If(arg[j] == 1, count, trailing)
             total += arg[i].zero_extend(width - 1)
-        assert vexop_to_simop("Iop_ClzNat32").calculate(arg) is leading
-        assert vexop_to_simop("Iop_CtzNat32").calculate(arg) is trailing
-        assert vexop_to_simop("Iop_PopCount32").calculate(arg) is total
+        for kind, expected in (("ClzNat", leading), ("CtzNat", trailing), ("PopCount", total)):
+            op = vexop_to_simop(f"Iop_{kind}{width}")
+            assert op.calculate(arg) is expected
+            assert op.calculate(SimActionObject(arg)) is expected
