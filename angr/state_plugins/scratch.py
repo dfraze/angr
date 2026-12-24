@@ -25,45 +25,40 @@ class SimStateScratch(SimStatePlugin, SupportsMerge):
     def __init__(self, scratch=None):
         super().__init__()
 
-        # info on the current run
-        self.irsb = None
-        self.bbl_addr = None
-        self.stmt_idx = None
-        self.last_ins_addr = None
-        self.ins_addr = None
-        self.sim_procedure = None
-        self.bbl_addr_list = None
-        self.stack_pointer_list = None
-        self.executed_pages_set = None
+        if scratch is None:
+            # info on the current run
+            self.irsb = None
+            self.bbl_addr = None
+            self.stmt_idx = None
+            self.last_ins_addr = None
+            self.ins_addr = None
+            self.sim_procedure = None
+            self.bbl_addr_list = None
+            self.stack_pointer_list = None
+            self.executed_pages_set = None
 
-        # information on exits *from* this state
-        self.jumpkind = None
-        self.guard = claripy.true()
-        self.target = None
-        self.source = None
-        self.exit_stmt_idx = None
-        self.exit_ins_addr = None
-        self.executed_block_count = 0  # the number of blocks that was executed here
-        self.executed_syscall_count = 0  # the number of system calls that was executed here
-        self.executed_instruction_count = -1  # the number of instructions that was executed
-        self.avoidable = True
+            # information on exits *from* this state
+            self.jumpkind = None
+            self.guard = claripy.true()
+            self.target = None
+            self.source = None
+            self.exit_stmt_idx = None
+            self.exit_ins_addr = None
+            self.executed_block_count = 0  # the number of blocks that was executed here
+            self.executed_syscall_count = 0  # the number of system calls that was executed here
+            self.executed_instruction_count = -1  # the number of instructions that was executed
 
-        # information on VEX temps of this IRSB
-        self.temps = []
-        self.tyenv = None
+            # information on VEX temps of this IRSB
+            self.temps = []
+            self.tyenv = None
 
-        # dirtied addresses, for dealing with self-modifying code
-        self.clear_dirty_addrs()
-        self.num_insns = 0
+            # pcode IR-relative jumps
+            self.statement_offset = 0
 
-        # pcode IR-relative jumps
-        self.statement_offset = 0
-
-        # AIL block index — use the property setter externally to mark a state as AIL
-        self._is_ail = False
-        self._ail_block_idx = 0
-
-        if scratch is not None:
+            # AIL block index — use the property setter externally to mark a state as AIL
+            self._is_ail = False
+            self._ail_block_idx = 0
+        else:
             self.temps = list(scratch.temps)
             self.tyenv = scratch.tyenv
             self.jumpkind = scratch.jumpkind
@@ -90,6 +85,11 @@ class SimStateScratch(SimStatePlugin, SupportsMerge):
 
             self._is_ail = scratch._is_ail
             self._ail_block_idx = scratch._ail_block_idx
+
+        # Per-run fields always start fresh, including when branching a state.
+        self.avoidable = True
+        self.clear_dirty_addrs()
+        self.num_insns = 0
 
         # privileges
         self._priv_stack = [False]

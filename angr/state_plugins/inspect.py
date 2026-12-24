@@ -5,6 +5,7 @@ import enum
 import logging
 import warnings
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -140,6 +141,17 @@ class InspectAttrs:
 
 inspect_attributes: frozenset[str] = frozenset(f.name for f in fields(InspectAttrs))
 
+# All event fields have the immutable default None. Reset a whole event
+# record with one dictionary copy instead of setting every field in Python.
+_EMPTY_EVENT = vars(InspectAttrs())
+
+
+def _event_record(values: dict[str, Any] = _EMPTY_EVENT) -> InspectAttrs:
+    attrs = object.__new__(InspectAttrs)
+    attrs.__dict__ = values.copy()
+    return attrs
+
+
 NO_OVERRIDE = object()
 
 
@@ -273,6 +285,19 @@ class BP:
         return f"<BP {self.when}-action with conditions {self.kwargs!r}>"
 
 
+_EVENT_TYPES = frozenset(EventType)
+
+
+class _Breakpoints(dict[EventType, list[BP]]):
+    """Materialize a mutable list only for the events that are used."""
+
+    def __missing__(self, event_type):
+        if event_type not in _EVENT_TYPES:
+            raise KeyError(event_type)
+        self[event_type] = result = []
+        return result
+
+
 class SimInspector(SimStatePlugin, SupportsMerge):
     """
     The breakpoint interface, used to instrument execution. For usage information, look here:
@@ -282,17 +307,16 @@ class SimInspector(SimStatePlugin, SupportsMerge):
     BP_AFTER = When.AFTER
     BP_BEFORE = When.BEFORE
     BP_BOTH = When.BOTH
+    event_types = _EVENT_TYPES
 
     def __init__(self):
         SimStatePlugin.__init__(self)
-        self._breakpoints: dict[EventType, list[BP]] = {}
-        for t in EventType:
-            self._breakpoints[t] = []
+        self._breakpoints = _Breakpoints()
 
         self.action_attrs_set = False  # action() will set it to True if the kwargs passed in have been set as
         # attributes to self.
 
-        self.attrs = InspectAttrs()
+        self.attrs = _event_record()
 
     def _set_inspect_attrs(self, **kwargs: dict[str, Any]) -> None:
         for k, v in kwargs.items():
@@ -389,13 +413,12 @@ class SimInspector(SimStatePlugin, SupportsMerge):
             l.error("remove_breakpoint(): Breakpoint %s (type %s) is not found.", bp, event_type)
 
     @SimStatePlugin.memo
-    def copy(self, memo):  # pylint: disable=unused-argument
-        c = SimInspector()
-        for i in inspect_attributes:
-            setattr(c.attrs, i, getattr(self.attrs, i))
-
-        for t, a in self._breakpoints.items():
-            c._breakpoints[t].extend(a)
+    def copy(self, memo):
+        # Share the breakpoint objects and event values, but never their mutable containers.
+        c = super().copy(memo)
+        c.attrs = _event_record(vars(self.attrs)) if type(self.attrs) is InspectAttrs else copy(self.attrs)
+        c._breakpoints = _Breakpoints({t: bps.copy() for t, bps in self._breakpoints.items() if bps})
+        c.action_attrs_set = False
         return c
 
     def downsize(self):
@@ -411,13 +434,15 @@ class SimInspector(SimStatePlugin, SupportsMerge):
         >>> # Reset them
         >>> self.state.inspect.downsize()
         """
-        self.attrs = InspectAttrs()
+        self.attrs = _event_record()
 
     def _combine(self, others):
-        for t in EventType:
-            seen = {id(e) for e in self._breakpoints[t]}
-            for o in others:
-                for b in o._breakpoints[t]:
+        for o in others:
+            for t, bps in o._breakpoints.items():
+                if not bps:
+                    continue
+                seen = {id(e) for e in self._breakpoints[t]}
+                for b in bps:
                     if id(b) not in seen:
                         self._breakpoints[t].append(b)
                         seen.add(id(b))

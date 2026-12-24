@@ -479,15 +479,16 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
     def _inspect(self, event_type, when, **kwargs):
         if self.supports_inspect:
             inspector = self.inspect
-            if type(inspector) is _sim_inspector_cls() and not inspector._breakpoints.get(event_type, True):
-                # we inline SimInspector.action when the event has no breakpoint
-                attrs = inspector.attrs
-                for k, v in kwargs.items():
-                    if k not in _inspect_attributes:
-                        raise ValueError(
-                            f"Invalid inspect attribute {k} passed in. Should be one of: {_inspect_attributes}"
-                        )
-                    setattr(attrs, k, v)
+            if (
+                type(inspector) is _sim_inspector_cls()
+                and event_type in inspector.event_types
+                and not inspector._breakpoints.get(event_type)
+                and _inspect_attributes.issuperset(kwargs)
+            ):
+                # Publish validated event fields in bulk. Leave callbacks and invalid
+                # attributes to SimInspector.action, including its normal error path.
+                if kwargs:
+                    vars(inspector.attrs).update(kwargs)
                 if inspector.action_attrs_set:
                     object.__setattr__(inspector, "action_attrs_set", False)
             else:

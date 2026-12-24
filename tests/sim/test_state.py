@@ -19,6 +19,36 @@ test_location = os.path.join(bin_location, "tests")
 
 
 class TestState(unittest.TestCase):
+    def test_copy_scratch_preserves_execution_context(self):
+        state = minimal_project("AMD64").factory.blank_state()
+        scratch = state.scratch
+        guard = claripy.BoolS("guard")
+        value = claripy.BVS("temp", 32)
+        scratch.guard = guard
+        scratch.temps = [value, None]
+        scratch.ail_block_idx = 4
+        scratch.executed_instruction_count = 7
+        scratch.statement_offset = 3
+        scratch.num_insns = 6
+        scratch.mark_dirty(12, 1)
+        scratch.push_priv(True)
+        scratch.avoidable = False
+
+        child = state.copy()
+        copy = child.scratch
+        assert copy.guard is guard
+        assert copy.temps[0] is value and copy.temps[1] is None
+        assert copy.is_ail and copy.ail_block_idx == 4
+        assert copy.executed_instruction_count == 7 and copy.statement_offset == 3
+        assert copy.num_insns == 0 and copy.avoidable
+        assert not copy.is_dirty(12, 1) and not copy.priv
+        copy.temps[0] = None
+        assert scratch.temps[0] is value and scratch.is_dirty(12, 1) and scratch.priv
+
+        copy.clear()
+        assert copy.temps == [] and not copy.is_ail and copy.statement_offset == 0
+        assert copy.executed_instruction_count == -1 and copy.guard.is_true()
+
     def test_dirty_address_ranges(self):
         state = minimal_project("AMD64").factory.blank_state()
         scratch = state.scratch

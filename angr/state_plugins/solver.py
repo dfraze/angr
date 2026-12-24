@@ -16,7 +16,7 @@ from angr.utils.balancer import constraint_to_si
 from .inspect import BP_AFTER, BP_BEFORE
 from .plugin import SimStatePlugin, SupportsMerge
 from .sim_action import SimActionConstraint
-from .sim_action_object import SimActionObject, ast_stripping_decorator
+from .sim_action_object import SimActionObject, _raw_ast, ast_stripping_decorator
 
 l = logging.getLogger(name=__name__)
 
@@ -1194,19 +1194,16 @@ class SimSolver(SimStatePlugin, SupportsMerge):
         """
         if e is None:
             return self._solver.simplify()
-        if (
-            isinstance(e, (int, float, bool))
-            or (isinstance(e, claripy.ast.Base | SimActionObject) and e.is_leaf() and not e.symbolic)
-            or (not isinstance(e, claripy.ast.Base | SimActionObject))
-        ):
+        if type(e) is int or not isinstance(e, (claripy.ast.Base, SimActionObject)) or (e.is_leaf() and not e.symbolic):
             return e
         return self._claripy_simplify(e)
 
     @timed_function
-    @ast_stripping_decorator
     @error_converter
-    def _claripy_simplify(self, *args):  # pylint:disable=no-self-use
-        return claripy.simplify(args[0])
+    def _claripy_simplify(self, e):  # pylint:disable=no-self-use
+        # Only one expression needs unwrapping. Avoid rebuilding the entire
+        # argument tuple and keyword dictionary for each simplification.
+        return claripy.simplify(_raw_ast(e))
 
     def variables(self, e):  # pylint:disable=no-self-use
         """

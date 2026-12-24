@@ -11,7 +11,11 @@ def _idle_inspector(state, event_type):
     if not state.supports_inspect:
         return None
     inspector = state.inspect
-    if type(inspector) is SimInspector and not inspector._breakpoints.get(event_type, True):
+    if (
+        type(inspector) is SimInspector
+        and event_type in inspector.event_types
+        and not inspector._breakpoints.get(event_type)
+    ):
         return inspector
     return None
 
