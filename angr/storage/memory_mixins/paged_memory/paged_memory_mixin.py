@@ -32,12 +32,20 @@ def _stock_register_files():
     return frozenset((DefaultListPagesMemory, DefaultMemory, TopListPagesMemory))
 
 
+@cache
+def _small_literal(value: int, bits: int):
+    # At most 256 unsigned byte values at each of 16 widths.
+    return claripy.BVV(value, bits)
+
+
 def _concrete_bv(page, pageoff, size, endness):
     # An unannotated concrete run needs no intermediate SimMemoryObject.
     data = page._concrete()[pageoff : pageoff + size]
     if size <= 16:
         # Decode short runs without a reversed buffer or sequence coercion.
         value = int.from_bytes(data, "little" if endness == "Iend_LE" else "big")
+        if value < 256:
+            return _small_literal(value, size * 8)
         return claripy.BVV(value, size * 8)
     return claripy.BVV(data[::-1] if endness == "Iend_LE" else data, size * 8)
 

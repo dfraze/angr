@@ -40,6 +40,21 @@ def test_loader_page_detaches_on_every_first_write():
     assert fork.memory.load(0x1000, 2).concrete_value == 0x4144
 
 
+def test_short_literals_track_current_bytes_width_and_byte_order():
+    project = angr.load_shellcode(b"\x01" + bytes(31), arch="amd64", load_address=0x1000)
+    state = project.factory.blank_state()
+    child = state.copy()
+    for width in (1, 2, 3, 4, 8, 16, 17):
+        value = state.memory.load(0x1000, width, endness="Iend_LE")
+        assert len(value) == width * 8 and value.concrete_value == 1
+        assert state.memory.load(0x1000, width, endness="Iend_BE").concrete_value == 1 << (8 * (width - 1))
+
+    for value in (2, 0xFF, 0x100, 1, 0):
+        child.memory.store(0x1000, value, size=4, endness="Iend_LE")
+        assert child.memory.load(0x1000, 4, endness="Iend_LE").concrete_value == value
+        assert state.memory.load(0x1000, 4, endness="Iend_LE").concrete_value == 1
+
+
 def test_shared_page_subclasses_keep_ownership_hooks():
     calls = []
 
