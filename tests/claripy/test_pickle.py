@@ -14,6 +14,27 @@ class TestPickle(unittest.TestCase):
         self.assertEqual(restored.hash(), expr.hash())
         self.assertEqual(len(restored.args), len(expr.args))
 
+    def test_op_names_agree_with_serialization(self):
+        x, y = claripy.BVS("x", 32), claripy.BVS("y", 32)
+        a, b = claripy.BoolS("a"), claripy.BoolS("b")
+        for expr, name in (
+            (~x, "__invert__"),
+            (x & y, "__and__"),
+            (x | y, "__or__"),
+            (x ^ y, "__xor__"),
+            (~a, "Not"),
+            (claripy.And(a, b), "And"),
+            (claripy.Or(a, b), "Or"),
+            (claripy.xor(a, b), "Xor"),
+            (claripy.If(a, x, y), "If"),
+            (claripy.FPS("f", claripy.FSORT_DOUBLE), "FPS"),
+            (claripy.StringS("s"), "StringS"),
+        ):
+            with self.subTest(op=name):
+                self.assertEqual(expr.op, name)
+                self.assertEqual(expr.__reduce__()[1][0], name)
+                self.assert_round_trip(expr)
+
     def test_nary_bool(self):
         x = claripy.BVS("x", 32)
         b = claripy.BoolS("b")

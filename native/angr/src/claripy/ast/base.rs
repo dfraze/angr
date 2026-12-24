@@ -7,7 +7,7 @@ use clarirs_core::algorithms::{
 use clarirs_vsa::cardinality::Cardinality;
 use num_bigint::BigUint;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyFrozenSet, PyTuple, PyType};
+use pyo3::types::{PyDict, PyFrozenSet, PyString, PyTuple, PyType};
 
 use crate::claripy::ast::repr;
 use crate::claripy::prelude::*;
@@ -23,7 +23,7 @@ pub trait AstWrapper: pyo3::PyClass<Frozen = pyo3::pyclass::boolean_struct::True
 type Reduced<'py> = (
     Bound<'py, PyType>,
     (
-        String,
+        &'static str,
         Vec<Bound<'py, PyAny>>,
         Vec<Bound<'py, PyAnnotation>>,
     ),
@@ -112,8 +112,8 @@ impl Base {
     }
 
     #[getter]
-    pub fn op(&self) -> String {
-        self.inner.to_opstring()
+    pub fn op<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        self.inner.py_opstring(py)
     }
 
     #[getter]

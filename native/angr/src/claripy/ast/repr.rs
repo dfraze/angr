@@ -288,7 +288,7 @@ fn render(
     }
 
     let op = ast.to_opstring();
-    let op_prec = op_precedence(&op);
+    let op_prec = op_precedence(op);
     let next_max_depth = max_depth.map(|depth| depth - 1);
 
     let args: Vec<String> = args_of(ast)
@@ -314,7 +314,7 @@ fn render(
     let inner_infix_use_par = parent_prec < op_prec || (parent_prec == op_prec && !left);
     let inner_repr = op_repr(
         ast,
-        &op,
+        op,
         &args,
         inner,
         explicit_length,
