@@ -227,6 +227,11 @@ impl<'c> Model<'c> {
         }
     }
 
+    /// A batch is only a hit if this one model can supply the entire row.
+    fn eval_row(&self, exprs: &[AstRef<'c>]) -> Option<Vec<AstRef<'c>>> {
+        exprs.iter().map(|expr| self.eval_value(expr)).collect()
+    }
+
     fn from_arithmetic(ctx: &'c Context<'c>, constraints: &[AstRef<'c>]) -> Option<Self> {
         if let Some(assignments) = linear::candidate(ctx, constraints) {
             let mut model = Self::new(
@@ -1020,7 +1025,7 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         // Adding a constraint only tightens the set. A satisfiable result may
         // no longer hold, so drop it; an unsatisfiable result stays
         // unsatisfiable, so keep it. Cached models that the new constraint
-        // invalidates are pruned lazily on next use (see `has_witness`).
+        // invalidates are pruned lazily on next use (see `valid_models`).
         if self.sat == Some(true) {
             self.sat = None;
         }
@@ -1120,9 +1125,7 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         let mut rows: Vec<Vec<AstRef<'c>>> = Vec::new();
         let mut seen: HashSet<Vec<u64>> = HashSet::new();
         for model in self.valid_models() {
-            let row: Option<Vec<AstRef<'c>>> =
-                exprs.iter().map(|expr| model.eval_value(expr)).collect();
-            if let Some(row) = row
+            if let Some(row) = model.eval_row(exprs)
                 && seen.insert(row.iter().map(|v| v.hash()).collect())
             {
                 rows.push(row);
@@ -1165,8 +1168,17 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         if self.sat == Some(false) {
             return Err(ClarirsError::Unsat);
         }
-        // We forward the batch so that the backend draws every value from one model.
-        // We only update the satisfiability flag here.
+        self.try_direct_model(exprs);
+        if let Some(row) = self
+            .valid_models()
+            .iter()
+            .find_map(|model| model.eval_row(exprs))
+        {
+            self.sat = Some(true);
+            return Ok(row);
+        }
+        // On a partial hit forward the entire batch, including any cached columns.
+        // The backend must draw all values from the same assignment.
         match self.inner.batch_eval(exprs) {
             Ok(results) => {
                 self.sat = Some(true);
@@ -1721,6 +1733,41 @@ mod tests {
 
     fn bv<'c>(ctx: &'c Context<'c>, v: u64, w: u32) -> Result<AstRef<'c>, ClarirsError> {
         ctx.bvv(BitVec::from((v, w)))
+    }
+
+    #[test]
+    fn batch_eval_requires_one_complete_current_model() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let (mut solver, _) = stub(&ctx, true);
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let (one, two, three) = (bv(&ctx, 1, 8)?, bv(&ctx, 2, 8)?, bv(&ctx, 3, 8)?);
+        let batch = [y.clone(), x.clone(), y.clone()];
+        solver
+            .models
+            .push(Model::new(HashMap::from([(x.hash(), one.clone())])));
+        solver
+            .models
+            .push(Model::new(HashMap::from([(y.hash(), two.clone())])));
+        solver.inner.model = HashMap::from([(x.hash(), three.clone()), (y.hash(), one.clone())]);
+
+        // Two incomplete models must never produce a mixed row.
+        let backend = [one.clone(), three.clone(), one.clone()];
+        assert_eq!(solver.batch_eval(&batch)?, backend);
+        assert_eq!(solver.inner.batch_calls, 1);
+
+        solver.models.push(Model::new(HashMap::from([
+            (x.hash(), one.clone()),
+            (y.hash(), two.clone()),
+        ])));
+        assert_eq!(solver.batch_eval(&batch)?, [two.clone(), one.clone(), two]);
+        assert_eq!(solver.inner.batch_calls, 1);
+
+        // Tightening the constraints invalidates the complete model.
+        solver.add(&ctx.ugt(&x, &one)?)?;
+        assert_eq!(solver.batch_eval(&batch)?, backend);
+        assert_eq!(solver.inner.batch_calls, 2);
+        Ok(())
     }
 
     #[test]
