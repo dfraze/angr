@@ -5,6 +5,8 @@
 //!
 //! Terms are identified by their hash-consed nodes, which include annotations.
 
+use std::borrow::Cow;
+
 use ahash::AHashMap;
 
 use crate::prelude::*;
@@ -12,9 +14,9 @@ use crate::prelude::*;
 /// The maximum number of nodes that we visit for each flattened chain.
 const MAX_VISITS: usize = 256;
 
-struct Term<'c> {
-    rep: AstRef<'c>,
-    coeff: BitVec,
+struct Term<'a, 'c> {
+    rep: &'a AstRef<'c>,
+    coeff: Cow<'a, BitVec>,
 }
 
 /// Check whether we must never merge or eliminate `node`. A pinned node carries an annotation that is
@@ -71,16 +73,20 @@ pub(super) fn cancel_terms<'c>(
     }
 
     // Pop the operands in source order, ending with the negative term.
+    // The roots keep all descendants alive. Borrow each occurrence and
+    // share the positive unit coefficient until an operation changes it.
+    let one;
     let mut stack = Vec::with_capacity(count);
     if let Some(r) = negative {
-        stack.push((r.clone(), BitVec::ones(size)));
+        stack.push((r, Cow::Owned(BitVec::ones(size))));
     }
     if !positive.is_empty() {
-        let one = BitVec::from((1, size));
-        stack.extend(positive.iter().rev().map(|r| (r.clone(), one.clone())));
+        one = BitVec::from((1, size));
+        stack.extend(positive.iter().rev().map(|r| (r, Cow::Borrowed(&one))));
     }
-    let mut terms: Vec<Term<'c>> = Vec::new();
-    let mut index: AHashMap<u64, usize> = AHashMap::new();
+    let capacity = count.min(MAX_VISITS);
+    let mut terms: Vec<Term<'_, '_>> = Vec::with_capacity(capacity);
+    let mut index: AHashMap<u64, usize> = AHashMap::with_capacity(capacity);
     let mut constant = BitVec::zeros(size);
     let mut occurrences = 0usize;
     let mut visits = 0usize;
@@ -94,31 +100,31 @@ pub(super) fn cancel_terms<'c>(
         if node.annotations().iter().all(|a| a.relocatable()) {
             match node.op() {
                 AstOp::Add(args) => {
-                    stack.extend(args.iter().rev().map(|a| (a.clone(), coeff.clone())));
+                    stack.extend(args.iter().rev().map(|a| (a, coeff.clone())));
                     continue;
                 }
                 AstOp::Sub(a, b) => {
-                    stack.push((b.clone(), (-coeff.clone())?));
-                    stack.push((a.clone(), coeff));
+                    stack.push((b, Cow::Owned((-coeff.as_ref().clone())?)));
+                    stack.push((a, coeff));
                     continue;
                 }
                 AstOp::Neg(a) => {
-                    stack.push((a.clone(), (-coeff)?));
+                    stack.push((a, Cow::Owned((-coeff.into_owned())?)));
                     continue;
                 }
                 AstOp::Mul(args) if args.len() == 2 => match (args[0].op(), args[1].op()) {
                     (_, AstOp::BVV(k)) if args[1].annotations().is_empty() => {
-                        stack.push((args[0].clone(), (coeff * k.clone())?));
+                        stack.push((&args[0], Cow::Owned((coeff.into_owned() * k.clone())?)));
                         continue;
                     }
                     (AstOp::BVV(k), _) if args[0].annotations().is_empty() => {
-                        stack.push((args[1].clone(), (coeff * k.clone())?));
+                        stack.push((&args[1], Cow::Owned((coeff.into_owned() * k.clone())?)));
                         continue;
                     }
                     _ => {}
                 },
                 AstOp::BVV(v) => {
-                    constant = (constant + (coeff * v.clone())?)?;
+                    constant = (constant + (coeff.into_owned() * v.clone())?)?;
                     continue;
                 }
                 _ => {}
@@ -126,14 +132,14 @@ pub(super) fn cancel_terms<'c>(
         }
 
         occurrences += 1;
-        if pinned(&node) {
+        if pinned(node) {
             terms.push(Term { rep: node, coeff });
             continue;
         }
         match index.entry(node.hash()) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let term = &mut terms[*e.get()];
-                term.coeff = (term.coeff.clone() + coeff)?;
+                term.coeff = Cow::Owned((term.coeff.as_ref().clone() + coeff.into_owned())?);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(terms.len());
@@ -153,16 +159,16 @@ pub(super) fn cancel_terms<'c>(
     let mut neg: Vec<AstRef<'c>> = Vec::new();
     for Term { rep, coeff } in terms {
         if coeff.is_one() {
-            pos.push(rep);
+            pos.push(rep.clone());
             continue;
         }
-        let negated = (-coeff.clone())?;
+        let negated = (-coeff.as_ref().clone())?;
         if negated.is_one() {
-            neg.push(rep);
+            neg.push(rep.clone());
         } else if coeff.sign() {
-            neg.push(ctx.mul_many([rep, ctx.bvv(negated)?])?);
+            neg.push(ctx.mul(rep, ctx.bvv(negated)?)?);
         } else {
-            pos.push(ctx.mul_many([rep, ctx.bvv(coeff)?])?);
+            pos.push(ctx.mul(rep, ctx.bvv(coeff.into_owned())?)?);
         }
     }
     if !constant.is_zero() {
