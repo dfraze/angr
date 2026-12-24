@@ -890,7 +890,10 @@ mod tests {
         assert_eq!(b.eval(&e)?, ctx.bvv(BitVec::from((42, 32)))?);
         assert_eq!(a.apply_replacements(&e)?.hash(), before.hash());
         a.remove_replacements(&[x.hash()]);
-        assert_eq!(a.apply_replacements(&e)?.hash(), e.replace_many_loose(a.replacements())?.hash());
+        assert_eq!(
+            a.apply_replacements(&e)?.hash(),
+            e.replace_many_loose(a.replacements())?.hash()
+        );
         a.clear_replacements();
         assert_eq!(a.apply_replacements(&e)?.hash(), e.hash());
         Ok(())

@@ -485,14 +485,26 @@ impl<'c> AstExtZ3<'c> for AstRef<'c> {
                             AstOp::StringV(s) => {
                                 // Length-delimited input preserves embedded zeros and literal
                                 // escape sequences. ASCII needs no allocation or transcoding.
-                                let length = |n| u32::try_from(n).map_err(|_| {
-                                    ClarirsError::ConversionError("String too long for Z3".to_string())
-                                });
+                                let length = |n| {
+                                    u32::try_from(n).map_err(|_| {
+                                        ClarirsError::ConversionError(
+                                            "String too long for Z3".to_string(),
+                                        )
+                                    })
+                                };
                                 if s.is_ascii() {
-                                    RcAst::try_from(Z3_mk_lstring(z3_ctx, length(s.len())?, s.as_ptr().cast()))?
+                                    RcAst::try_from(Z3_mk_lstring(
+                                        z3_ctx,
+                                        length(s.len())?,
+                                        s.as_ptr().cast(),
+                                    ))?
                                 } else {
                                     let chars: Vec<u32> = s.chars().map(u32::from).collect();
-                                    RcAst::try_from(Z3_mk_u32string(z3_ctx, length(chars.len())?, chars.as_ptr()))?
+                                    RcAst::try_from(Z3_mk_u32string(
+                                        z3_ctx,
+                                        length(chars.len())?,
+                                        chars.as_ptr(),
+                                    ))?
                                 }
                             }
                             AstOp::StrConcat(..) => {
@@ -637,8 +649,15 @@ impl<'c> FromZ3Memo<'c> for AstRef<'c> {
                             let mut chars = vec![0; count as usize];
                             Z3_get_string_contents(z3_ctx, *ast, count, chars.as_mut_ptr());
                             check_z3_error()?;
-                            let value = chars.into_iter().map(char::from_u32).collect::<Option<String>>()
-                                .ok_or_else(|| ClarirsError::ConversionError("Invalid Z3 string character".to_string()))?;
+                            let value = chars
+                                .into_iter()
+                                .map(char::from_u32)
+                                .collect::<Option<String>>()
+                                .ok_or_else(|| {
+                                    ClarirsError::ConversionError(
+                                        "Invalid Z3 string character".to_string(),
+                                    )
+                                })?;
                             ctx.stringv(value)
                         }
 

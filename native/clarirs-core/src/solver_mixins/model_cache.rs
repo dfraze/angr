@@ -22,10 +22,12 @@ fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
             AstOp::ITE(_, a, b) => {
                 return matches!(a.op(), AstOp::BVV(_)) && matches!(b.op(), AstOp::BVV(_));
             }
-            AstOp::ShL(_, n) | AstOp::LShR(_, n) | AstOp::AShR(_, n)
-                if matches!(n.op(), AstOp::BVV(v) if v.to_u64().is_some_and(|n| n >= u64::from(bits - 1))) =>
-            {
-                return true;
+            AstOp::ShL(_, n) | AstOp::LShR(_, n) | AstOp::AShR(_, n) => {
+                if let AstOp::BVV(amount) = n.op()
+                    && amount.to_u64().is_some_and(|v| v >= u64::from(bits - 1))
+                {
+                    return true;
+                }
             }
             AstOp::And(terms) | AstOp::Or(terms) => {
                 let fixed = if matches!(expr.op(), AstOp::Or(_)) {
@@ -39,10 +41,17 @@ fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
                     return true;
                 }
             }
-            AstOp::Add(_) | AstOp::Sub(..) | AstOp::Mul(_) | AstOp::Xor(_)
-            | AstOp::ShL(..) | AstOp::LShR(..) | AstOp::AShR(..)
-            | AstOp::Neg(_) | AstOp::Not(_) | AstOp::ByteReverse(_)
-            | AstOp::Extract(..) | AstOp::ZeroExt(..) | AstOp::SignExt(..) | AstOp::Concat(_) => {}
+            AstOp::Add(_)
+            | AstOp::Sub(..)
+            | AstOp::Mul(_)
+            | AstOp::Xor(_)
+            | AstOp::Neg(_)
+            | AstOp::Not(_)
+            | AstOp::ByteReverse(_)
+            | AstOp::Extract(..)
+            | AstOp::ZeroExt(..)
+            | AstOp::SignExt(..)
+            | AstOp::Concat(_) => {}
             _ => return false,
         }
 
@@ -192,6 +201,9 @@ impl<'c> Model<'c> {
     }
 }
 
+/// One bit range pinned by a constraint, with inclusive high and low indices.
+type PinnedRange<'c> = (u32, u32, AstRef<'c>);
+
 /// A mixin that caches satisfiability results and satisfying models, reusing
 /// them to answer queries without re-invoking the underlying solver.
 ///
@@ -232,7 +244,7 @@ pub struct ModelCacheMixin<'c, S: Solver<'c>> {
     implied_vars: Arc<BTreeSet<InternedString>>,
     /// For each variable hash, the bit ranges `(hi, lo, value)` that constraints `x[hi:lo] == value` pin.
     /// Narrower extracts of `x` inside a pinned range resolve too.
-    implied_bits: Arc<HashMap<u64, Vec<(u32, u32, AstRef<'c>)>>>,
+    implied_bits: Arc<HashMap<u64, Vec<PinnedRange<'c>>>>,
     /// The number of constraints that are already folded into `implied`. Constraints are only appended
     /// between calls of `clear` or `simplify`.
     implied_len: usize,

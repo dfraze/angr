@@ -1613,7 +1613,7 @@ fn test_cached_self_can_still_raise_on_division_by_zero() -> Result<(), ClarirsE
 }
 
 #[test]
-fn test_wide_simplification_collects_cached_and_pending_operands_in_order() -> Result<(), ClarirsError> {
+fn test_wide_simplification_preserves_mixed_operand_order() -> Result<(), ClarirsError> {
     let ctx = Context::new();
     let zero = ctx.bvv(BitVec::from((0u64, 8)))?;
     let mut inputs = vec![];

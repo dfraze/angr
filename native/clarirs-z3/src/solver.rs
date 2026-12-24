@@ -476,13 +476,23 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
             return Ok(Vec::new());
         }
         if !exprs.is_empty() && exprs.iter().all(plain_literal) {
-            return if self.satisfiable()? { Ok(vec![exprs.to_vec()]) } else { Ok(Vec::new()) };
+            return if self.satisfiable()? {
+                Ok(vec![exprs.to_vec()])
+            } else {
+                Ok(Vec::new())
+            };
         }
         let ctx = self.context();
 
         let exprs: Vec<AstRef<'c>> = exprs
             .iter()
-            .map(|expr| if plain_literal(expr) { Ok(expr.clone()) } else { expr.simplify_z3() })
+            .map(|expr| {
+                if plain_literal(expr) {
+                    Ok(expr.clone())
+                } else {
+                    expr.simplify_z3()
+                }
+            })
             .collect::<Result<_, _>>()?;
 
         // Values are read straight out of the model. `Z3_model_eval` is called
@@ -980,7 +990,11 @@ mod tests {
     fn literal_batches_still_require_a_model() -> Result<(), ClarirsError> {
         let ctx = Context::new();
         let mut solver = Z3Solver::new(&ctx);
-        let row = vec![ctx.true_()?, ctx.stringv("text")?, ctx.bvv(BitVec::ones(129))?];
+        let row = vec![
+            ctx.true_()?,
+            ctx.stringv("text")?,
+            ctx.bvv(BitVec::ones(129))?,
+        ];
         assert_eq!(solver.batch_eval(&row)?, row);
         assert!(solver.batch_eval_n(&row, 0)?.is_empty());
         assert_eq!(solver.batch_eval_n(&row, 3)?, vec![row.clone()]);
