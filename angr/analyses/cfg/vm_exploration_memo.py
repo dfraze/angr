@@ -84,11 +84,11 @@ class MemoRecord:
         "entry_block_id",
         "exception_info",
         "hook",
-        "irsb_clone",
         "jumpkind",
         "membership",
         "no_successors",
         "processed",
+        "seed_scan",
         "sort",
         "states",
         "swapped_state",
@@ -109,11 +109,10 @@ class MemoRecord:
         self.processed = False
         self.description = None
         self.artifacts = {}
+        # One immutable scan of the pristine IRSB, released with this record.
+        self.seed_scan = None
         self.exception_info = None
         self.swapped_state = None
-        # The IRSB clone that belongs to the CFGENode created from this record. The node of the next pass
-        # reuses this clone.
-        self.irsb_clone = None
         # `_get_simsuccessors` returned None because of an AngrError
         self.no_successors = False
 
@@ -255,13 +254,6 @@ class ExplorationMemo:
         self.history.append(self.stats)
         l.info("exploration memo: %r", self.stats)
         return self.stats
-
-    def irsb_clone_ids(self):
-        """
-        Return the ids of the IRSBs that records give to the nodes of the next pass.
-        Nothing else may own or edit these IRSBs.
-        """
-        return {id(r.irsb_clone) for r in self._records.values() if r.irsb_clone is not None}
 
     def pass_unchanged(self):
         """Check whether every job of the last pass replayed its recorded result."""

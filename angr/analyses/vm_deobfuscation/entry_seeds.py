@@ -27,6 +27,7 @@ _l = logging.getLogger(name=__name__)
 
 _ARITH = ("Iop_Add", "Iop_Sub", "Iop_Xor", "Iop_And", "Iop_Or")
 _CONVERSIONS = ("to", "Uto", "Sto")
+_ATOMS = (pyvex.expr.RdTmp, pyvex.expr.Const)
 
 
 class _Val:
@@ -108,7 +109,7 @@ def seed_scan(irsb: pyvex.IRSB, vip_off: int, arch, entry_operands=()) -> tuple[
             ctxs[reg] = (min(lo, off), max(hi, off + (1 << width) - 1 + arch.bytes))
 
     def expr(e) -> _Val:
-        if isinstance(e, (pyvex.expr.RdTmp, pyvex.expr.Const)):
+        if isinstance(e, _ATOMS):
             return val(e)
         if isinstance(e, pyvex.expr.Get):
             if e.offset in operands and e.ty != word:
@@ -127,11 +128,25 @@ def seed_scan(irsb: pyvex.IRSB, vip_off: int, arch, entry_operands=()) -> tuple[
             addr_use(e.addr)
             bc = vip_off in val(e.addr).regs and not val(e.addr).bc
             return _Val(bc=bc, op=bits(e) if bc else None)
-        args = [val(x) for x in e.child_expressions if isinstance(x, (pyvex.expr.RdTmp, pyvex.expr.Const))]
-        out = _Val(frozenset().union(*(x.regs for x in args)) if args else frozenset(), any(x.bc for x in args))
+        # For a flat operator the direct arguments are exactly the leaves
+        # returned by child_expressions. Avoid recursively building empty lists
+        # for them. Preserve PyVEX traversal order for nested expressions.
+        if type(e) is pyvex.expr.Binop and len(e.args) == 2 and type(e.args[0]) in _ATOMS and type(e.args[1]) in _ATOMS:
+            x, y = val(e.args[0]), val(e.args[1])
+            args = (x, y)
+            out = _Val(x.regs | y.regs, x.bc or y.bc)
+            if x.op is not None or y.op is not None:
+                out.op = bits(e)
+        elif type(e) is pyvex.expr.Unop and len(e.args) == 1 and type(e.args[0]) in _ATOMS:
+            x = val(e.args[0])
+            args = (x,)
+            out = _Val(x.regs, x.bc, op=bits(e) if x.op is not None else None)
+        else:
+            args = [val(x) for x in e.child_expressions if isinstance(x, _ATOMS)]
+            out = _Val(frozenset().union(*(x.regs for x in args)) if args else frozenset(), any(x.bc for x in args))
+            if any(x.op is not None for x in args):
+                out.op = bits(e)
         op = getattr(e, "op", "")
-        if any(x.op is not None for x in args):
-            out.op = bits(e)
         if isinstance(e, pyvex.expr.Binop) and len(args) == 2:
             x, y = args
             if op.startswith(_ARITH) and x.bc != y.bc and x.const is None and y.const is None:

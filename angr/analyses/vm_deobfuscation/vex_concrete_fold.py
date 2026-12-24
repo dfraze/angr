@@ -24,6 +24,7 @@ from cle.backends.elf.regions import ELFSection
 
 from angr import claripy
 from angr import sim_options as o
+from angr.analyses.vm_fastpath import VMInternalBreakpoint
 from angr.concretization_strategies import SimConcretizationStrategy
 
 l = logging.getLogger(name=__name__)
@@ -134,8 +135,8 @@ def symbolize_uninitialized_data(state, project) -> None:
         # a partial write keeps the rest of its word unknown
         touch(s, attrs.mem_write_address, size)
 
-    state.inspect.b("mem_read", when="before", action=on_read)
-    state.inspect.b("mem_write", when="before", action=on_write)
+    state.inspect.add_breakpoint("mem_read", VMInternalBreakpoint(when="before", action=on_read))
+    state.inspect.add_breakpoint("mem_write", VMInternalBreakpoint(when="before", action=on_write))
 
 
 def _entry_state(project, irsb, sp: int, volatile_pages=()):

@@ -123,6 +123,18 @@ class TestEntrySeedContext(unittest.TestCase):
         # the operand is one byte, so the context covers 0xFF bytes plus the 8-byte word read there
         assert seed_locations(self.irsb, self.rsi[0], self.proj.arch)[2] == {(self.rdi[0], 0, 0xFF + 8)}
 
+    def test_flat_and_nested_operand_scans_agree(self):
+        arch = self.proj.arch
+        expected = seed_scan(self.irsb, self.rsi[0], arch)
+        # Inline a conversion. PyVEX enumerates the nested temporary before
+        # the direct argument here, and the XOR must still mark the key.
+        nested = _handler(arch)
+        statement = next(s for s in nested.statements if isinstance(s, WrTmp) and s.tmp == 4)
+        statement.data = Binop("Iop_Xor8", [RdTmp(1), Unop("Iop_64to8", [RdTmp(2)])])
+        # The later address addition also combines an operand with RDI.
+        assert expected[0] == {arch.registers["rbx"][0], arch.registers["rdi"][0]}
+        assert seed_scan(nested, self.rsi[0], arch) == expected
+
     def test_operand_read_in_the_block_before(self):
         a, r = self.proj.arch, self.proj.arch.registers
 

@@ -54,6 +54,17 @@ class TestSymbolizerInputPages(unittest.TestCase):
         new_page.memory.store(0x80000, claripy.BVV(3, 32))
         self.assertTrue(compare_both(base, new_page))
 
+    def test_snapshot_survives_in_place_writes(self):
+        state = self._state()
+        state.memory.store(0x1000, claripy.BVV(1, 32))
+        state.regs.rax = 1
+        snapshot = _InputPages(state)
+        state.memory.store(0x1000, PropagatorState.top(32))
+        state.regs.rax = PropagatorState.top(64)
+        assert snapshot.plugins["memory"]._pages[1] is not state.memory._pages[1]
+        assert snapshot.plugins["registers"]._pages[0] is not state.registers._pages[0]
+        assert Symbolizer.__new__(Symbolizer).compare_concrete_states(state, snapshot)
+
 
 if __name__ == "__main__":
     unittest.main()

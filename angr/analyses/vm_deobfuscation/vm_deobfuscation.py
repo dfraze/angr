@@ -45,6 +45,7 @@ from angr.analyses.vm_deobfuscation.vex_tmps import (
     join_irsb_chain,
     join_irsbs,
 )
+from angr.analyses.vm_fastpath import VMFastpath, VMInternalBreakpoint
 from angr.code_location import CodeLocation, ExternalCodeLocation
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32, DataSensitiveU64, is_same_ip_branch
 from angr.errors import AngrAnalysisError, AngrRuntimeError, SimMemoryMissingError, SimSolverError, SimValueError
@@ -220,6 +221,7 @@ class StatementGraph:
 
 
 class InputConcretizeEngine(
+    VMFastpath,
     SimEngineFailure,
     SimEngineSyscall,
     HooksMixin,
@@ -232,6 +234,16 @@ class InputConcretizeEngine(
 ):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+
+    def _use_fast_dispatch(self):
+        return (
+            type(self) is InputConcretizeEngine
+            and self.state.globals.get("vm_graph_exploration")
+            and _project_bool_attr(self.project, "vm_deob_exploration_fastpath", True)
+        )
+
+    def _handle_vex_expr(self, expr):
+        return self._fast_expr(expr) if self._fast_block else super()._handle_vex_expr(expr)
 
     def _handle_vex_expr_DataSensitiveRdTmp(self, expr):
         return self._handle_vex_expr_RdTmp(expr)
@@ -1190,8 +1202,6 @@ class VMDeobfuscation(Analysis):
         if self.project.arch.bits == 32:
             start_state.registers.store(start_state.arch.registers["ss"][0], 0)
 
-        start_state.copy()
-
         # unroll the loops for the previous VM's
         start_state.globals["vm_vip_regs"] = {}
         start_state.globals["vm_end_addrs"] = {}
@@ -1241,11 +1251,10 @@ class VMDeobfuscation(Analysis):
         proj = self.project
         cfg = self._checkpoint_load("data_sens_cfg")
         if cfg is None:
-            start_state_copy = start_state.copy()
             cfg, proj = self.data_sensitive_graph(
                 self.project.filename,
                 start_addr=self.start_addr,
-                start_state=start_state_copy,
+                start_state=start_state.copy(),
                 cfg_fast_graph=cfg_fast_graph,
                 avoid_runs=avoid_runs,
                 remove_insts=remove_insts,
@@ -1254,7 +1263,7 @@ class VMDeobfuscation(Analysis):
             self._checkpoint_save(cfg, "data_sens_cfg")
 
         with self.artifacts.open("total_node_count", "w") as f:
-            f.write(str(len(list(cfg.graph.nodes()))))
+            f.write(str(len(cfg.graph)))
 
         import pickle
 
@@ -1266,34 +1275,9 @@ class VMDeobfuscation(Analysis):
         with open(pickled_file_name, "wb") as f:
             pickle.dump(self.project.semantically_same_branch_points, f)
 
-        self.project.kb.cfgs.cfgs = {}
-        # clearing the saved states to save space
-        for node in cfg.graph.nodes():
-            node.input_state = None
-            node.final_states = None
-
-        # removing path terminators, cause...............they causing problems
-        cfg = self.new_model_without_terminator_graph(cfg.graph, proj, "without_path_terminator")
-
-        cfg = self.keep_only_one_graph(cfg, start_addr)
-        start_state_copy = start_state.copy()
-        cfg = self.convert_to_data_sensitive_irsb(cfg, proj, start_state_copy)
-
+        cfg = self._prepare_explored_graph(cfg)
         pickled_file_name = self.artifacts.path("data_sens_cfg")
         cfg = self.pickle_dump_load_cfg(cfg, pickled_file_name, DUMP)
-
-        self.project.kb.cfgs.cfgs = {}
-        # clearing the saved states to save space
-        for node in cfg.graph.nodes():
-            node.input_state = None
-            node.final_states = None
-
-        # removing path terminators, cause...............they causing problems
-        cfg = self.new_model_without_terminator_graph(cfg.graph, proj, "without_path_terminator")
-
-        cfg = self.keep_only_one_graph(cfg, start_addr)
-        start_state_copy = start_state.copy()
-        cfg = self.convert_to_data_sensitive_irsb(cfg, proj, start_state_copy)
 
         cfg = self.remove_vmp_semantic_same_branches(cfg)
 
@@ -1456,7 +1440,6 @@ class VMDeobfuscation(Analysis):
             new_cfg.graph.clear()
             new_cfg = None
             _return_freed_memory()
-            start_state_copy = start_state.copy()
             if self._exploration_memo is not None:
                 self._exploration_memo.recording = ExplorationMemo.records_in_pass(symb_iter, max_symbolizer_iterations)
             # here we discover new nodes based on the values to symbolize from the symbolizer
@@ -1469,7 +1452,7 @@ class VMDeobfuscation(Analysis):
                 proj,
                 all_symbolic_expr_locations,
                 start_addr=start_addr,
-                start_state=start_state_copy,
+                start_state=start_state.copy(),
                 cfg_fast_graph=cfg_fast_graph,
                 avoid_runs=avoid_runs,
                 remove_insts=remove_insts,
@@ -1493,19 +1476,7 @@ class VMDeobfuscation(Analysis):
             with open(pickled_file_name, "wb") as f:
                 pickle.dump(self.project.rep_movsb_addr, f)
 
-            self.project.kb.cfgs.cfgs = {}
-            # clearing the saved states to save space
-            for node in new_cfg.graph.nodes():
-                node.input_state = None
-                node.final_states = None
-
-            new_cfg = self.new_model_without_terminator_graph(new_cfg.graph, proj, "without_path_terminator")
-
-            new_cfg = self.keep_only_one_graph(new_cfg, start_addr)
-
-            start_state_copy = start_state.copy()
-            new_cfg = self.convert_to_data_sensitive_irsb(new_cfg, proj, start_state_copy)
-
+            new_cfg = self._prepare_explored_graph(new_cfg)
             pickled_file_name = self.artifacts.path(f"{symb_iter}_symbolizer_cfg_pickle")
             new_cfg = self.pickle_dump_load_cfg(new_cfg, pickled_file_name, DUMP)
 
@@ -3851,7 +3822,9 @@ class VMDeobfuscation(Analysis):
                     state.preconstrainer.preconstrain(value, state.inspect.simprocedure_result)
 
             ### preconstraining return values of library calls like malloc
-            initial_input_state.inspect.add_breakpoint("simprocedure", BP(BP_AFTER, action=preconstrain_return_value))
+            initial_input_state.inspect.add_breakpoint(
+                "simprocedure", VMInternalBreakpoint(BP_AFTER, action=preconstrain_return_value)
+            )
 
         if do_replacements:
             initial_input_state.globals["is_constant_propagation"] = True
@@ -3904,7 +3877,12 @@ class VMDeobfuscation(Analysis):
             proj.hook(func_addr, repl_sim_proc)
 
         prop = proj.analyses.Symbolizer(
-            graph=new_cfg_graph, iropt_level=1, start=symbolizer_start_node, max_iterations=2
+            graph=new_cfg_graph,
+            iropt_level=1,
+            start=symbolizer_start_node,
+            max_iterations=2,
+            reuse_linear_states=start_state is None and _project_bool_attr(proj, "vm_deob_symbolizer_inline", True),
+            private_state=start_state is None and _project_bool_attr(proj, "vm_deob_symbolizer_fastpath", True),
         )
 
         for func_addr, orig_sim_proc, repl_sim_proc in self.constant_prop_func_replacements:
@@ -3960,6 +3938,8 @@ class VMDeobfuscation(Analysis):
             max_iterations=1,
             resolve_indirect_jumps=False,
             keep_state=False,
+            consume_successors=type(proj.factory.default_engine) is InputConcretizeEngine
+            and _project_bool_attr(proj, "vm_deob_consume_successors", True),
             state_add_options={
                 angr.sim_options.DO_CCALLS,
                 angr.sim_options.REPLACEMENT_SOLVER,
@@ -4509,10 +4489,6 @@ class VMDeobfuscation(Analysis):
                 size=node.irsb.size,
             )
 
-        proj.factory.blank_state(
-            addr=self.start_addr,
-            mode="fastpath",
-        )
         l.debug("Done")
         return new_model
 
@@ -7588,9 +7564,19 @@ class VMDeobfuscation(Analysis):
 
         return new_model
 
+    def _prepare_explored_graph(self, cfg):
+        """Drop the exploration states and label the edges of the surviving component once per exploration."""
+        self.project.kb.cfgs.cfgs = {}
+        for node in cfg.graph:
+            node.input_state = None
+            node.final_states = None
+
+        model = self.new_model_without_terminator_graph(cfg.graph, self.project, "without_path_terminator")
+        model = self.keep_only_one_graph(model, self.start_addr)
+        return self.convert_to_data_sensitive_irsb(model, self.project, None)
+
     def new_model_without_terminator_graph(self, old_graph, proj, identifier):
         # the CFG graph is owned by its model in modern angr, so we take the graph of the new model
-        new_nodes = []
         node_map = {}
         node_map_by_addr = defaultdict(list)
 
@@ -7598,19 +7584,19 @@ class VMDeobfuscation(Analysis):
         new_model = VMCFGModel.from_model(proj.kb.cfgs.new_model(identifier, addr_type="block_id"))
         new_cfg_graph = new_model.graph
 
-        # All four call sites drop the source graph afterwards, so the new nodes take over the IRSBs of the source
+        # The caller drops the source graph afterwards, so the new nodes take over the IRSBs of the source
         # graph by default. `irsb_owned` keeps VMCFGENode from cloning the IRSBs again.
         copy_irsbs = _project_bool_attr(self.project, "vm_deob_copy_irsbs_on_model_rebuild", False)
-        # an exploration-memo record keeps the IRSB of its node, which the next pass must see unedited
-        memo = getattr(self, "_exploration_memo", None)
-        memo_held = memo.irsb_clone_ids() if memo is not None else ()
-        for node in old_graph.nodes():
-            if "PathTerminator" not in str(node.name):
-                take_over = not copy_irsbs and id(node.irsb) not in memo_held
+        # A name lookup can query the loader. Do it once per node, even for high-degree nodes.
+        terminators = set()
+        for node in old_graph:
+            if "PathTerminator" in str(node.name):
+                terminators.add(node)
+            else:
                 new_node = VMCFGENode(
                     irsb=copy.deepcopy(node.irsb) if copy_irsbs else node.irsb,
-                    irsb_owned=copy_irsbs or take_over,
-                    block_id=copy.deepcopy(node.block_id),
+                    irsb_owned=True,
+                    block_id=copy.copy(node.block_id),
                     size=node.size,
                     vm_vpc=node.vm_vpc,
                     looping_times=node.looping_times,
@@ -7623,21 +7609,18 @@ class VMDeobfuscation(Analysis):
                     cfg=new_model,
                 )
 
-                new_nodes.append(new_node)
                 node_map[new_node.block_id] = new_node
                 node_map_by_addr[new_node.addr].append(new_node)
 
-        new_edges = []
-        for src, dst, data in old_graph.edges(data=True):
-            if "PathTerminator" not in str(src.name) and "PathTerminator" not in str(dst.name):
-                if src.block_id not in node_map or dst.block_id not in node_map:
-                    # an endpoint of the edge is no longer a node in the graph
-                    continue
-                new_edges.append((node_map[src.block_id], node_map[dst.block_id], {"jumpkind": data["jumpkind"]}))
-
         for block_id, node in node_map.items():
             new_model.add_node(block_id, node)
-        new_cfg_graph.add_edges_from(new_edges)
+        for src, dst, data in old_graph.edges(data=True):
+            if terminators and (src in terminators or dst in terminators):
+                continue
+            new_src = node_map.get(src.block_id)
+            new_dst = node_map.get(dst.block_id)
+            if new_src is not None and new_dst is not None:
+                new_cfg_graph.add_edge(new_src, new_dst, jumpkind=data["jumpkind"])
 
         new_model._nodes_by_addr = node_map_by_addr
 
@@ -7737,6 +7720,8 @@ class VMDeobfuscation(Analysis):
             max_iterations=1,
             resolve_indirect_jumps=False,
             keep_state=False,
+            consume_successors=type(proj.factory.default_engine) is InputConcretizeEngine
+            and _project_bool_attr(proj, "vm_deob_consume_successors", True),
             state_add_options={
                 angr.sim_options.DO_CCALLS,
                 angr.sim_options.REPLACEMENT_SOLVER,
@@ -7879,7 +7864,7 @@ class VMDeobfuscation(Analysis):
                         if loc.stmt_idx == -2:
                             node.irsb.next = new
                         else:
-                            new_stmts[loc.stmt_idx].replace_expression({old: new})
+                            replace_one_expression(new_stmts[loc.stmt_idx], old, new)
 
         tmp_syb_blockwise = defaultdict(dict)
         for codeloc, expr_list in prop.symbolic_expr_locations_blockwise.items():

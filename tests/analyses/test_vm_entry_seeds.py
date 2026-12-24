@@ -7,15 +7,19 @@ __package__ = __package__ or "tests.analyses"  # pylint:disable=redefined-builti
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import angr
 from angr import claripy
 from angr.analyses.cfg.cfg_vm_deobfuscation import CFGVMDeobfuscation
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
+from angr.analyses.cfg.vm_exploration_memo import MemoRecord
+from angr.analyses.vm_deobfuscation import entry_seeds
 from angr.analyses.vm_deobfuscation.deobf_reader import load_decompilation_input
 from angr.analyses.vm_deobfuscation.deobf_writer import dump_decompilation_input
 from angr.analyses.vm_deobfuscation.entry_seeds import seed_registers
 from angr.knowledge_plugins.cfg.block_id import BlockID
+from angr.knowledge_plugins.cfg.cfg_node import clone_irsb
 from angr.knowledge_plugins.functions.function import Function
 
 # a VMProtect-style handler that fetches a byte-code byte, decodes it with the rolling key, and pops the VM stack
@@ -59,6 +63,41 @@ class TestEntrySeedRecording(unittest.TestCase):
         keys, vsps = seed_registers(self.irsb, self.rsi[0], a)
         assert keys == {a.registers["rbx"][0]}
         assert vsps == {a.registers["rbp"][0]}
+
+    def test_reuse_scan_only_for_matching_replay(self):
+        record = MemoRecord()
+        record.artifacts["irsb"] = self.irsb
+        state = self.proj.factory.blank_state(addr=ADDR)
+        state.globals["cur_vm_reg"] = self.rsi
+        succ = state.copy()
+        vip = self.rsi[0]
+
+        def visit(irsb):
+            self.cfg._seed_regs_cache.clear()
+            self.cfg._track_operand_regs(state, irsb, [succ], record)
+            # Recording the entry uses the same per-pass result.
+            regs = self.cfg._seed_scan(irsb, state.globals["cur_vm_reg"][0], state)
+            assert regs[3] == succ.globals["vm_operand_regs"]
+            return regs
+
+        with mock.patch.object(entry_seeds, "seed_scan", wraps=entry_seeds.seed_scan) as scan:
+            original = visit(self.irsb)
+            assert visit(self.irsb) is original
+            assert scan.call_count == 1
+            # An identical address and statement count do not identify the code.
+            assert visit(clone_irsb(self.irsb)) == original
+            assert scan.call_count == 2
+            assert visit(self.irsb) is original
+            assert scan.call_count == 2
+            state.globals["cur_vm_reg"] = (vip + 8, 8)
+            visit(self.irsb)
+            assert scan.call_count == 3
+            state.globals["vm_operand_regs"] = frozenset(((vip, 8),))
+            visit(self.irsb)
+            assert scan.call_count == 4
+            self.cfg.project = mock.Mock(arch=self.proj.arch.copy())
+            visit(self.irsb)
+            assert scan.call_count == 5
 
     def test_arrivals_intersect(self):
         rbx, rbp = self.proj.arch.registers["rbx"][0], self.proj.arch.registers["rbp"][0]

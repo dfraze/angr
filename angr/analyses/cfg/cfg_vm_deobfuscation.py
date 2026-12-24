@@ -14,6 +14,7 @@ from archinfo import ArchARM
 from angr import claripy, procedures
 from angr import sim_options as o
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
+from angr.analyses.vm_fastpath import has_external_breakpoints
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.procedures import SIM_PROCEDURES
 from angr.state_plugins.inspect import BP, BP_AFTER, BP_BEFORE
@@ -305,7 +306,6 @@ class CFGJob(CFGJobBase):
         self._memo_id = None
         self._memo_src_hit = False
         self._memo_hit = False
-        self._memo_record = None
 
     @property
     def block_id(self):
@@ -443,6 +443,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         artifacts_dir=None,
         exploration_memo=None,
         *,
+        consume_successors=False,
         fresh_vpc_block_addrs: Iterable[int] | None = None,
     ):
         """
@@ -495,11 +496,14 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         :param artifacts_dir:                       Directory for the diagnostic artifacts of this run. The default
                                                     is the current directory.
         :param exploration_memo:                    The ExplorationMemo that the symbolizer-loop passes share.
+        :param consume_successors:                  Allow the VM analysis to transfer a private, single successor
+                                                    directly to the next job when it keeps no states.
         :param fresh_vpc_block_addrs:               A per-sample workaround. Each visit of a block at one of these
                                                     addresses gets a block ID with a fresh VPC. None uses
                                                     `_DEFAULT_FRESH_VPC_BLOCK_ADDRS`.
         """
         self._memo = exploration_memo
+        self._consume_successors = consume_successors and not keep_state
         self._fresh_vpc_block_addrs = (
             _DEFAULT_FRESH_VPC_BLOCK_ADDRS if fresh_vpc_block_addrs is None else frozenset(fresh_vpc_block_addrs)
         )
@@ -2044,12 +2048,12 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
                     job.state.globals["cur_vm_vpc"] = new_vpc
 
         l.debug("\n\n")
-        l.debug("Job: " + str(job))
-        l.debug("Block Id: " + str(block_id))
-        l.debug("Pending Jobs: " + str(self._pending_jobs))
-        l.debug("Job List: " + str(self._job_info_queue))
+        l.debug("Job: %s", job)
+        l.debug("Block Id: %s", block_id)
+        l.debug("Pending Jobs: %s", self._pending_jobs)
+        l.debug("Job List: %s", self._job_info_queue)
         if block_id.vm_vpc:
-            l.debug("Data offset: " + str(hex(block_id.vm_vpc)))
+            l.debug("Data offset: %#x", block_id.vm_vpc)
             # Record that interpretation has begun on this path. The exit test needs this record because the VM entry
             # prologue has no VPC and is inside the extent of the protected function on some functions.
             job.state.globals["vm_vpc_seen"] = True
@@ -2124,7 +2128,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         if job.state.globals.get("use_ctf_vpc_finder", False):
             job.state.globals["ctf_vpc_block_entry_vpc"] = job.state.globals.get("cur_vm_vpc", None)
 
-        sim_successors, exception_info = self._memo_simsuccessors(
+        sim_successors, exception_info, memo_record = self._memo_simsuccessors(
             job, addr, entry_block_id, block_id, applied_symbolizations
         )
 
@@ -2185,7 +2189,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
             self.project.updated_block_id_map[block_id] = job.block_id
 
             block_id = job.block_id
-            l.debug("UPDATED Block Id!!: " + str(block_id))
+            l.debug("UPDATED Block Id!!: %s", block_id)
 
         if addr in self._fresh_vpc_block_addrs:
             job._block_id = BlockID.new(
@@ -2199,7 +2203,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
             block_id = job.block_id
             sim_successors.all_successors[0].globals["cur_vm_vpc"] = self.project.global_counter
             self.project.global_counter += 1
-            l.debug("UPDATED Block Id!!: " + str(block_id))
+            l.debug("UPDATED Block Id!!: %s", block_id)
 
         relabel = self._entry_vip_mismatch(block_id, job.state)
         if relabel is not None and len(sim_successors.all_successors) > 0:
@@ -2223,7 +2227,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
 
         self.project.existing_vpc_values.add(block_id.vm_vpc)
         irsb = (getattr(sim_successors, "artifacts", None) or {}).get("irsb", None)
-        self._track_operand_regs(job.state, irsb, sim_successors.all_successors)
+        self._track_operand_regs(job.state, irsb, sim_successors.all_successors, memo_record)
         self._record_block_entry_vip(block_id, job.state, irsb=irsb)
         if self.saved_call_stack is None:
             # save the call stack suffix at the start of the function
@@ -2578,8 +2582,9 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
                 symbolic_sim_successors.description = sim_successors.description
                 symbolic_sim_successors.sort = sim_successors.sort
                 for successor in sim_successors.all_successors:
-                    l.debug("Guard: " + str(successor.scratch.guard.shallow_repr()))
-                    l.debug("Guard annotations: " + str(successor.scratch.guard.annotations))
+                    if l.isEnabledFor(logging.DEBUG):
+                        l.debug("Guard: %s", successor.scratch.guard.shallow_repr())
+                        l.debug("Guard annotations: %s", successor.scratch.guard.annotations)
 
                     if not successor.ip.symbolic and successor.addr in self.nodes_to_prune:
                         continue
@@ -2768,9 +2773,8 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
 
         block_previously_seen = self.model.has_node_id(block_id)
         if not block_previously_seen:
-            # Create the CFGNode object
-            record = job._memo_record
-            irsb_clone = record.irsb_clone if record is not None and job._memo_hit else None
+            # The memo retains the pristine engine artifact. Each pass gets one
+            # private clone that the graph can label and later rewrite in place.
             cfg_node = self._create_cfgnode(
                 sim_successors,
                 job.call_stack,
@@ -2778,10 +2782,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
                 job.func_addr,
                 block_id=block_id,
                 depth=depth,
-                irsb_clone=irsb_clone,
             )
-            if record is not None and not cfg_node.is_simprocedure:
-                record.irsb_clone = cfg_node.irsb
 
             self._model.add_node(block_id, cfg_node)
             self._nodes_by_addr[cfg_node.addr].append(cfg_node)
@@ -3233,7 +3234,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         if irsb is not None:
             self._record_entry_seeds(block_id, state, irsb)
 
-    def _seed_scan(self, irsb, vip_off, state):
+    def _seed_scan(self, irsb, vip_off, state, record=None):
         """Return the cached `entry_seeds.seed_scan` of `irsb` for the operand registers that `state` arrives with."""
         from ..vm_deobfuscation import entry_seeds  # pylint:disable=import-outside-toplevel
 
@@ -3241,14 +3242,28 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         ckey = (irsb.addr, vip_off, len(irsb.statements), ops)
         cache = self.__dict__.setdefault("_seed_regs_cache", {})
         regs = cache.get(ckey)
-        if regs is None:
-            regs = cache[ckey] = entry_seeds.seed_scan(irsb, vip_off, self.project.arch, ops)
+        if regs is not None:
+            return regs
+
+        # A replay shares the pristine engine IRSB. The graph edits a clone.
+        # The per-pass cache key alone cannot identify code across passes.
+        arch = self.project.arch
+        if record is not None and record.artifacts.get("irsb") is irsb:
+            saved = record.seed_scan
+            if saved is not None and saved[0] is arch and saved[1] == ckey:
+                regs = saved[2]
+            else:
+                regs = entry_seeds.seed_scan(irsb, vip_off, arch, ops)
+                record.seed_scan = arch, ckey, regs
+        else:
+            regs = entry_seeds.seed_scan(irsb, vip_off, arch, ops)
+        cache[ckey] = regs
         return regs
 
-    def _track_operand_regs(self, state, irsb, successors):
+    def _track_operand_regs(self, state, irsb, successors, record=None):
         """Tell the successors which registers hold a byte-code operand when the block ends."""
         reg = state.globals.get("cur_vm_reg", None)
-        ops = self._seed_scan(irsb, reg[0], state)[3] if reg is not None and irsb is not None else frozenset()
+        ops = self._seed_scan(irsb, reg[0], state, record)[3] if reg is not None and irsb is not None else frozenset()
         for succ in successors:
             succ.globals["vm_operand_regs"] = ops
 
@@ -3368,12 +3383,12 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
     def _memo_simsuccessors(self, job, addr, entry_block_id, block_id, applied_symbolizations):
         """
         Call `_get_simsuccessors`, or replay its result from the cross-pass memo when the inputs of this job are
-        unchanged.
+        unchanged. Also return the record, if any, for the entry operand scan.
         """
         memo = self._memo
         if memo is None or job._memo_id is None:
             sim_successors, exception_info, _ = self._get_simsuccessors(addr, job, current_function_addr=job.func_addr)
-            return sim_successors, exception_info
+            return sim_successors, exception_info, None
 
         hook = self.project._sim_procedures.get(addr, None)
         symbolizations = live_symbolizations(applied_symbolizations)
@@ -3387,14 +3402,13 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
             if sim_successors is not None:
                 sim_successors.initial_state = job.state
             job._memo_hit = True
-            job._memo_record = record
             l.debug("Memo hit for job %d", job._memo_id)
-            return sim_successors, exception_info
+            return sim_successors, exception_info, record
 
         state_before = job.state
         sim_successors, exception_info, _ = self._get_simsuccessors(addr, job, current_function_addr=job.func_addr)
         swapped = job.state if job.state is not state_before else None
-        job._memo_record = memo.record(
+        record = memo.record(
             job._memo_id,
             entry_block_id,
             block_id,
@@ -3406,7 +3420,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
             swapped,
         )
         job._memo_hit = False
-        return sim_successors, exception_info
+        return sim_successors, exception_info, record
 
     def _merge_jobs(self, *jobs):
 
@@ -3852,6 +3866,27 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         if jumpkind == "Ijk_Call":
             extra_info["last_call_exit_target"] = target_addr
 
+    def _state_for_next_job(self, job, state, successors):
+        """Transfer an unobserved linear result. A memo replay already owns an isolated copy."""
+        if (
+            self._consume_successors
+            and state.history.jumpkind == "Ijk_Boring"
+            and len(successors) == 1
+            and job.sim_successors.sort == "IRSB"
+            and len(job.sim_successors.all_successors) == 1
+            and state is job.sim_successors.all_successors[0]
+            and state is not job.state
+            and state is not job.sim_successors.initial_state
+            and o.EFFICIENT_STATE_MERGING not in state.options
+            and not has_external_breakpoints(state)
+        ):
+            # Reset the block counters and bind the history to the successor IP,
+            # just as a full SimState.copy() would do.
+            state.register_plugin("scratch", state.scratch.copy({}))
+            state.register_plugin("history", state.history.copy({}))
+            return state
+        return state.copy()
+
     def _handle_successor(self, job, successor, successors):
         """
         Returns a new CFGJob instance for further analysis, or None if there is no immediate state to perform the
@@ -3869,7 +3904,6 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
 
         job.successor_status[state] = ""
 
-        new_state = state.copy()
         suc_jumpkind = state.history.jumpkind
         suc_exit_stmt_idx = state.scratch.exit_stmt_idx
         suc_exit_ins_addr = state.scratch.exit_ins_addr
@@ -3895,6 +3929,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
                 if sim_proc.NO_RET:
                     return []
 
+        new_state = self._state_for_next_job(job, state, successors)
         # Get target address
         try:
             target_addr = state.partial_symbolic_constraint_solver.eval_one(state.ip)
@@ -5301,11 +5336,9 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
         block_id=None,
         depth=None,
         exception_info=None,
-        irsb_clone=None,
     ):
         """
         Create a context-sensitive CFGNode instance for a specific block.
-        `irsb_clone` is a clone of `artifacts['irsb']` that the node may own.
 
         :param SimSuccessors sim_successors:         The SimSuccessors object.
         :param CallStack call_stack_suffix:          The call stack.
@@ -5368,8 +5401,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
                 function_address=func_addr,
                 block_id=block_id,
                 depth=depth,
-                irsb=sim_successors.artifacts["irsb"] if irsb_clone is None else irsb_clone,
-                irsb_owned=irsb_clone is not None,
+                irsb=sim_successors.artifacts["irsb"],
                 creation_failure_info=exception_info,
                 thumb=(isinstance(self.project.arch, ArchARM) and sim_successors.addr & 1),
             )

@@ -10,6 +10,7 @@ import pyvex
 
 from angr import ailment, claripy, sim_options
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
+from angr.analyses.vm_fastpath import VMFastpath, has_external_breakpoints
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32, DataSensitiveU64, is_same_ip_branch
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.utils.constants import DEFAULT_STATEMENT
@@ -56,6 +57,7 @@ _NO_REPLACEMENT = object()  # the expression has no replacement at a location
 
 
 class PropagatorEmulatedEngine(
+    VMFastpath,
     SimEngineFailure,
     SimEngineSyscall,
     HooksMixin,
@@ -70,6 +72,7 @@ class PropagatorEmulatedEngine(
         super().__init__(*args, **kwargs)
         self._eval_cache_hits = 0
         self._eval_cache_misses = 0
+        self._last_location = None
 
     def _eval_one_cached(self, ast, state=None):
         """
@@ -126,16 +129,24 @@ class PropagatorEmulatedEngine(
         return False
 
     def _handle_vex_expr(self, expr: pyvex.expr.IRExpr):
-        result = super()._handle_vex_expr(expr)
+        result = self._fast_expr(expr) if self._fast_block else super()._handle_vex_expr(expr)
+        # Literal constants never contribute a replacement. Their VEX hash
+        # recursively serializes the underlying constant, even for a lookup.
+        if self.state.globals["is_symbolizer"] or (self._fast_block and isinstance(expr, pyvex.expr.Const)):
+            return result
+
         simp_result = result
-        code_loc = CodeLocation(self.irsb.addr, self.stmt_idx, block_id=self.state.globals["cur_block_id"])
-
-        cur_abstract_state = self.state.globals["abstract_state"]()
-
-        if self.state.globals["is_symbolizer"]:
-            pass
-
-        elif self.state.globals["is_constant_propagation"]:
+        if self.state.globals["is_constant_propagation"]:
+            block_id = self.state.globals["cur_block_id"]
+            code_loc = self._last_location
+            if (
+                code_loc is None
+                or code_loc.stmt_idx != self.stmt_idx
+                or code_loc.block_addr != self.irsb.addr
+                or code_loc.block_id is not block_id
+            ):
+                code_loc = self._last_location = CodeLocation(self.irsb.addr, self.stmt_idx, block_id=block_id)
+            cur_abstract_state = self.state.globals["abstract_state"]()
             skip_prop = False
             # this is to prevent concretization of wo same ip indirect jmp branches for vmp
             if (
@@ -252,41 +263,29 @@ class PropagatorEmulatedEngine(
             # this is for the new constant propagation that doesn't merge states........... check if its a non constant
             # is this still needed? i think now we merge the states, and use TOP for merged values
             # Yes, this is used for VMProtect samples where late merging is needed
-            if (
-                not self.state.solver.symbolic(simp_result)
-                and has_replacement
-                and not (cur_replacement == "TOP")
-                and cur_replacement.con.value != simp_result.args[0]
-            ):
-                cur_abstract_state._replacements[code_loc][expr] = "TOP"
-
-            elif (
-                not has_replacement
-                and not self.state.solver.symbolic(simp_result)
-                and not (isinstance(expr, pyvex.expr.Const))
-            ):
+            symbolic = self.state.solver.symbolic(simp_result)
+            if has_replacement:
+                if cur_replacement != "TOP" and (symbolic or cur_replacement.con.value != simp_result.args[0]):
+                    loc_replacements[expr] = "TOP"
+            elif not symbolic and not isinstance(expr, pyvex.expr.Const):
                 expr_type = expr.result_type(self.state.scratch.tyenv)
                 if expr_type == "Ity_INVALID":
                     cur_abstract_state._replacements[code_loc][expr] = "TOP"
                     return simp_result
                 const_class = pyvex.const.ty_to_const_class(expr_type)
-                if len(simp_result.args) > 2:
+                args = simp_result.args
+                if len(args) > 2:
                     l.warning("Hmmm possible need to simplify the expr")
                 if isinstance(expr, DataSensitiveRdTmp):
                     if const_class == pyvex.const.U64:
                         const_class = DataSensitiveU64
                     elif const_class == pyvex.const.U32:
                         const_class = DataSensitiveU32
-                    cur_abstract_state.add_replacement(
-                        code_loc, expr, pyvex.expr.Const(const_class(simp_result.args[0], expr.block_id))
-                    )
+                    constant = const_class(args[0], expr.block_id)
                 else:
-                    cur_abstract_state.add_replacement(
-                        code_loc, expr, pyvex.expr.Const(const_class(simp_result.args[0]))
-                    )
-            ### Check if the result is symbolic now, but was constant in some previous iteration and put in the replacements. If so then remove the replacement
-            elif self.state.solver.symbolic(simp_result) and has_replacement and not (cur_replacement == "TOP"):
-                cur_abstract_state._replacements[code_loc][expr] = "TOP"
+                    constant = const_class(args[0])
+                # The lookup above already established this is the first write.
+                cur_abstract_state._replacements[code_loc][expr] = pyvex.expr.Const(constant)
 
         return simp_result
 
@@ -316,61 +315,37 @@ class PropagatorEmulatedEngine(
                 pass
         result = super()._perform_vex_expr_Load(simplified_addr, ty, endness, **kwargs)
 
-        if (
-            isinstance(result.args[0], str)
-            and result.args[0].startswith("symbolic_read_unconstrained_")
-            and result.args[0] not in self.project.symbolic_reads
-        ):
-            self.project.symbolic_reads[result.args[0]] = simplified_addr
+        # Only an unconstrained read can be refined using alternative
+        # addresses. Do not enumerate addresses for an ordinary load.
+        name = result.args[0]
+        if not isinstance(name, str) or not name.startswith("symbolic_read_unconstrained_"):
+            return result
 
-        # Check if the addr is a stack address, if so skip it
-        merged_stack_address = None
-        var_dict = {}
+        self.project.symbolic_reads.setdefault(name, simplified_addr)
+        if not self.state.solver.symbolic(simplified_addr):
+            return result
+
+        # Merged stack addresses are excluded only when *all* variables
+        # are stack or merge variables and both kinds occur.
+        has_merge = has_stack = False
         for var in addr.variables:
             if var.startswith("state_merge"):
-                var_dict["state_merge"] = True
+                has_merge = True
             elif var.startswith("precon_sp"):
-                var_dict["precon_sp"] = True
+                has_stack = True
             else:
-                merged_stack_address = False
                 break
-
-        if merged_stack_address is None and len(var_dict.keys()) == 2:
-            merged_stack_address = True
         else:
-            merged_stack_address = False
+            if has_merge and has_stack:
+                return result
 
-        save = False
-        var_ast_list = []
-        conc_addrs = None
+        try:
+            choices = self.state.partial_symbolic_constraint_solver.eval_upto(simplified_addr, 3)
+        except SOLVER_EVAL_ERRORS:
+            return result
 
-        if self.state.solver.symbolic(simplified_addr):
-            try:
-                conc_addrs = self.state.partial_symbolic_constraint_solver.eval_upto(simplified_addr, 3)
-            except SOLVER_EVAL_ERRORS:
-                pass
-
-        if conc_addrs:
-            ast_addrs = []
-            for con_addr in conc_addrs:
-                ast_addrs.append(claripy.BVV(con_addr, addr.size()))
-
-            conc_addrs = ast_addrs
-
-            if len(conc_addrs) <= 3:
-                if (
-                    isinstance(result.args[0], str)
-                    and result.args[0].startswith("symbolic_read_unconstrained_")
-                    and not merged_stack_address
-                ):
-                    if not self.state.solver.symbolic(simplified_addr):
-                        return result
-                    save = True
-
-            if len(var_ast_list) > 1:
-                l.debug("More than one variables? which one to save.... maybe both")
-
-        if save:
+        if choices and len(choices) <= 3:
+            conc_addrs = [claripy.BVV(value, addr.size()) for value in choices]
             if (
                 len(conc_addrs) > 2
                 and len(simplified_addr.variables) == 1
@@ -724,14 +699,6 @@ class EmulatedCFGVisitor(GraphVisitor):
         return sorted_nodes
 
 
-class _PluginPages:
-    __slots__ = ("_pages", "page_size")
-
-    def __init__(self, plugin):
-        self._pages = dict(plugin._pages)
-        self.page_size = plugin.page_size
-
-
 class _InputPages:
     """
     The memory pages and the register pages of the input state of a node.
@@ -741,7 +708,9 @@ class _InputPages:
     __slots__ = ("plugins",)
 
     def __init__(self, state):
-        self.plugins = {name: _PluginPages(state.plugins[name]) for name in ("memory", "registers")}
+        # Let the plugins count this snapshot as a page owner. An otherwise unshared
+        # state may continue in place and write one of these pages on a later block.
+        self.plugins = {name: state.plugins[name].copy({}) for name in ("memory", "registers")}
 
 
 # The base state
@@ -1068,6 +1037,8 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         start=None,
         graph=None,
         iropt_level=None,
+        reuse_linear_states=False,
+        private_state=False,
     ):
         start = self._resolve_graph_start_node(graph, self.project.entry if start is None else start)
         graph_visitor = EmulatedCFGVisitor(graph, start)
@@ -1089,6 +1060,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         self._load_callback = load_callback
         self._stack_pointer_tracker = stack_pointer_tracker  # only used when analyzing AIL functions
         self._iropt_level = iropt_level
+        self._reuse_linear_states = reuse_linear_states
         self._node_iterations = defaultdict(int)
         self._states = {}
         self.replacements = {}
@@ -1099,6 +1071,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         self._input_taken = set()
         self.project.simprocedures_to_remove = set()
         self._engine = PropagatorEmulatedEngine(project=self.project)
+        self._engine.private_state = private_state
 
         backs = self.back_edges_from_start(self._graph, start)
         headers = self.loop_headers_from_back_edges(backs)
@@ -1584,6 +1557,30 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                 continue
             succ.registers.store(reg.vex_offset, claripy.BVV(new_val, reg.size * arch.byte_width))
 
+    def _can_reuse_input(self, node, state):
+        """Only consume a private state after its sole reader took it from the input map."""
+        if (
+            not self._reuse_linear_states
+            or node is self._start_node
+            or node.input_state is not None
+            or node.block_id in self.project.loop_start_nodes
+            or node.block_id in self._shared_block_ids
+            or self._graph.in_degree(node) != 1
+            or node.is_simprocedure
+            or node.irsb is None
+            or node.irsb.jumpkind != "Ijk_Boring"
+            or state.history.jumpkind != "Ijk_Boring"
+            or sim_options.EFFICIENT_STATE_MERGING in state.options
+            or self.project.selfmodifying_code
+            or self.project.is_hooked(node.addr)
+        ):
+            return False
+        # ForwardAnalysis gives the same abstract state to all successors of a branch.
+        pred = next(iter(self._graph.predecessors(node)))
+        if self._graph.out_degree(pred) != 1 or pred.is_simprocedure:
+            return False
+        return not has_external_breakpoints(state)
+
     def _run_on_node(self, node, abstract_state):
         l.debug(node)
         if (
@@ -1594,7 +1591,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         ):
             return False, abstract_state
         concrete_states = abstract_state.get_concrete_state(node.block_id)
-        l.debug("Total concrete states: " + str(len(concrete_states)))
+        l.debug("Total concrete states: %d", len(concrete_states))
         if len(concrete_states) == 0:
             l.debug("No concrete state..... so no executing")
             # didn't find any state going here
@@ -1670,7 +1667,11 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                 if split_block_id == node.block_id:
                     conc_state.globals["skip_same_ip_constant_prop"] = True
 
-            sim_successors = engine.process(conc_state, opt_level=self._iropt_level, irsb=node.irsb)
+            inline = len(concrete_states) == 1 and self._can_reuse_input(node, conc_state)
+            if inline:
+                # Reset per-block bookkeeping as SimState.copy would do. VEX still forks at exits.
+                conc_state.register_plugin("scratch", conc_state.scratch.copy({}))
+            sim_successors = engine.process(conc_state, opt_level=self._iropt_level, irsb=node.irsb, inline=inline)
             drop_emulation_warning_exits(sim_successors)
 
             for succ in sim_successors.all_successors:
@@ -1699,7 +1700,8 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                 ) and not sim_successors.all_successors[0].solver.symbolic(sim_successors.all_successors[0].regs.rax):
                     self.project.simprocedures_to_remove.add(node)
 
-            l.debug("The length of the constraints is: " + str(len(conc_state.solver.constraints)))
+            if l.isEnabledFor(logging.DEBUG):
+                l.debug("The length of the constraints is: %d", len(conc_state.solver.constraints))
             l.debug(sim_successors)
 
             if False:
@@ -2176,8 +2178,8 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
                 self._pin_vip_to_label(succ)
                 all_successors[succ.globals["cur_block_id"]].append(succ)
 
-        l.debug("replacemtns: " + str(len(self.replacements)))
-        l.debug("symb locs: " + str(len(self.symbolic_expr_locations)))
+        l.debug("replacements: %d", len(self.replacements))
+        l.debug("symb locs: %d", len(self.symbolic_expr_locations))
 
         # trying to merge same addr successors, this is part of the late mergning strategy
         merged_state_collection = []

@@ -48,6 +48,15 @@ class TestSymbolizerConstPropReplacements(unittest.TestCase):
         with mock.patch.object(parent, "_handle_vex_expr", lambda _self, _e: value):
             return self.engine._handle_vex_expr(expr)
 
+    def test_symbolizer_skips_replacement_bookkeeping(self):
+        self.state.globals["is_symbolizer"] = True
+        self.state.globals["is_constant_propagation"] = False
+        del self.state.globals["abstract_state"]
+        expr = pyvex.expr.Get(16, "Ity_I64")
+        for value in (claripy.BVV(5, 64), claripy.BVS("v", 64)):
+            assert self._run(expr, value) is value
+        assert not self.abstract._replacements
+
     def test_constant_then_conflict_then_top(self):
         expr = pyvex.expr.Get(16, "Ity_I64")
         assert self._run(expr, claripy.BVV(5, 64)).concrete_value == 5
