@@ -162,7 +162,7 @@ class SimLabeledMemoryObject(SimMemoryObject):
         self.label = label
 
 
-def bv_slice(value: claripy.ast.BV, offset: int, size: int, rev: bool, bw: int) -> claripy.ast.BV:
+def bv_slice(value: claripy.ast.BV, offset: int, size: int | None, rev: bool, bw: int) -> claripy.ast.BV:
     """
     Extremely cute utility to pretend you've serialized a value to stored bytes, sliced it a la python slicing, and then
     deserialized those bytes to an integer again.
@@ -176,20 +176,19 @@ def bv_slice(value: claripy.ast.BV, offset: int, size: int, rev: bool, bw: int) 
     :return:        The new bitvector
     """
 
-    vsize = len(value) // bw
-
+    bits = len(value)
+    vsize = bits // bw
     if offset < 0:
         offset = vsize + offset
-
-    if size is None or offset + size > vsize:
+    if offset == 0:
+        if size is None or size >= vsize:
+            return value
+    elif size is None or offset + size > vsize:
         size = vsize - offset
     if rev:
         offset = vsize - (offset + size)
 
-    if offset == 0 and size == vsize:
-        return value
-
-    bitstart = len(value) - offset * bw
+    bitstart = bits - offset * bw
     if size == 0:
         return claripy.BVV(b"")
     return value[bitstart - 1 : bitstart - size * bw]

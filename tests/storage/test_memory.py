@@ -26,6 +26,7 @@ from angr.storage.memory_mixins import (
 from angr.storage.memory_mixins.memory_mixin import MemoryMixin
 from angr.storage.memory_mixins.paged_memory.pages.multi_values import MultiValues
 from angr.storage.memory_mixins.paged_memory.pages.symbolic_bitmap import SymbolicBitmap
+from angr.storage.memory_object import bv_slice
 from angr.utils.dynamic_dictlist import LIST2DICT_THRESHOLD, DynamicDictList
 from tests.common import minimal_project
 
@@ -60,6 +61,17 @@ class MVPageMemory(
 
 
 class TestMemory(unittest.TestCase):
+    def test_memory_slice_bounds_and_endness(self):
+        for value in (claripy.BVV(0x12345678, 32), claripy.BVS("memory_slice", 32)):
+            for rev in (False, True):
+                for offset in (0, -4):
+                    for size in (4, 9, None):
+                        assert bv_slice(value, offset, size, rev, 8) is value
+                assert bv_slice(value, 0, 0, rev, 8) is claripy.BVV(b"")
+                assert bv_slice(value, 0, 1, rev, 8) is (value[7:0] if rev else value[31:24])
+                for size in (9, None):
+                    assert bv_slice(value, -1, size, rev, 8) is (value[31:24] if rev else value[7:0])
+
     def test_list_page_ranges_across_density_threshold(self):
         end = LIST2DICT_THRESHOLD
         values = DynamicDictList(max_size=end + 8)
