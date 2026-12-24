@@ -223,6 +223,20 @@ class TestGoPreambleEncodings(unittest.TestCase):
             assert aligned
             assert [s - 10 for s, _, _ in find_go_stack_check_preambles(padded, arch, BASE + 2)] == aligned
 
+    def test_large_unaligned_slice(self):
+        # The first word is two bytes into the slice. Place preambles across
+        # potential parallel partitions, plus an incomplete one at the end.
+        for arch in ("ARMEL", "AARCH64"):
+            preamble = ARCHES[arch][0][0](0x30)
+            [hit] = find_go_stack_check_preambles(preamble, arch, BASE)
+            blob = bytearray(2 + 0x100000)
+            offsets = [2 + i - 4 for i in (0x20000, 0x80000, 0xC0000)]
+            for pos in offsets:
+                blob[pos : pos + len(preamble)] = preamble
+            blob[-4:] = preamble[:4]
+            expected = [tuple(pos + x for x in hit) for pos in offsets]
+            assert list(find_go_stack_check_preambles(bytes(blob), arch, BASE + 2)) == expected
+
     def test_patterns_are_arch_gated(self):
         for arch in ARCHES:
             blob, _entries, _deltas = _go_blob(arch)

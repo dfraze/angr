@@ -34,7 +34,7 @@ class TestCompleteCallingConventionsConcurrentEviction(unittest.TestCase):
             # keep evicting whatever the analysis thread loads; the call graph itself stays untouched
             while not stop.is_set():
                 try:
-                    with sfd._db_store_lock:
+                    with sfd._lock:
                         sfd._evict_n(sfd.cached_count)
                 except RuntimeError:
                     pass  # LRU OrderedDict mutated by the analysis thread; covered by the SpillingFunctionDict test

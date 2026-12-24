@@ -36,6 +36,17 @@ class TestLargeYoungGeneration(unittest.TestCase):
             assert gc.get_threshold()[0] == YOUNG_GENERATION_THRESHOLD
         assert gc.get_threshold() == (2000, 10, 10)
 
+    def test_paged_cfg(self):
+        project = angr.Project(
+            os.path.join(test_location, "x86_64", "fauxware"),
+            auto_load_libs=False,
+            cache_limits={"cfg_segment_bytes": 1 << 20},
+        )
+        seen = []
+        project.analyses.CFGFast(progress_callback=lambda *_args, **_kwargs: seen.append(gc.get_threshold()[0]))
+        assert YOUNG_GENERATION_THRESHOLD in seen
+        assert gc.get_threshold() == (2000, 10, 10)
+
     def test_decompiler(self):
         proj = angr.Project(os.path.join(test_location, "x86_64", "fauxware"), auto_load_libs=False)
         cfg = proj.analyses.CFGFast(normalize=True)
