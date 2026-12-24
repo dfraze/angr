@@ -65,7 +65,7 @@ fn cvm_blocks(
     let Ok(rec) = st.rec(func_addr) else {
         return Ok(Err("no_function"));
     };
-    let g = rec.graph.bind(py).shared()?;
+    let g = rec.graph.try_borrow(py)?;
     let Some(start) = g.get_startpoint() else {
         // the mapping stays empty
         return Ok(Ok(None));

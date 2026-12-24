@@ -34,6 +34,13 @@ def go_project(*path):
 # pylint: disable=missing-class-docstring
 # pylint: disable=no-self-use
 class TestGoRuntimeNoReturn(unittest.TestCase):
+    def test_go_hint_in_large_backer(self):
+        magic = b"\xff Go buildinf:"
+        for offset in (0, (1 << 20) - 5):
+            data = bytes(offset) + magic + bytes(1 << 20)
+            assert has_go_hint(angr.load_shellcode(data, arch="amd64"))
+        assert not has_go_hint(angr.load_shellcode(bytes(1 << 20), arch="amd64"))
+
     def test_name_table(self):
         assert is_go_noreturn_name("runtime.morestackc")
         assert is_go_noreturn_name("runtime.gopanic")

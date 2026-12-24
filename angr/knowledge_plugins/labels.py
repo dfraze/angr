@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Container
+
 import cle
 from archinfo.arch_arm import is_arm_arch
 
@@ -100,6 +102,16 @@ class Labels(KnowledgeBasePlugin):
             if new_label not in self._reverse_labels:
                 return new_label
             i += 1
+
+
+_default_contains = Labels.__contains__
+
+
+def label_addresses(labels: Labels) -> Container[int]:
+    """Use the live address dictionary for bulk lookups, honoring custom label policies."""
+    if type(labels) is Labels and Labels.__contains__ is _default_contains:
+        return labels._labels
+    return labels
 
 
 KnowledgeBasePlugin.register_default("labels", Labels)

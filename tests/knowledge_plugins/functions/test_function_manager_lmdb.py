@@ -12,6 +12,7 @@ import weakref
 
 import angr
 from angr.calling_conventions import SimCCMicrosoftAMD64
+from angr.rustylib.function_graph import NodeKind
 from angr.sim_type import SimCppClass, SimTypeFunction, TypeRef
 from tests.common import bin_location
 
@@ -22,6 +23,27 @@ class TestFunctionManagerLMDB(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.bin_path = os.path.join(test_location, "x86_64", "fauxware")
+
+    def test_initial_bulk_spill_keeps_lru_and_size_info(self):
+        proj = angr.Project(self.bin_path, auto_load_libs=False)
+        fm = proj.kb.functions
+        fm.cache_limit = 500
+        # Two full 4096-record transactions and a partial tail exercise the
+        # writer pipeline. LRU order differs from both database and address order.
+        addresses = list(range(16800, 6900, -1))
+        with fm._batch_function_updates():
+            for addr in addresses:
+                func = fm.function(addr=addr, create=True)
+                func._graph.register_node(True, NodeKind.BLOCK, addr, addr % 7 + 1, False)
+        assert fm._spilled_addrs == set(addresses[:-500])
+        assert list(fm._function_map._lru_order) == addresses[-500:]
+        for addr in addresses[:-500]:
+            assert fm._index.size_info(addr) == (addr % 7 + 1, 1)
+        for addr in (16800, 12000, 9999, 10000, 7401):
+            func = fm.get_by_addr(addr)
+            assert func.addr == addr
+            assert (func.size, func.cyclomatic_complexity) == (addr % 7 + 1, 1)
+            assert not func.evicted
 
     def test_default_unlimited_cache(self):
         """Test that default cache is unlimited (no eviction)."""

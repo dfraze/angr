@@ -5,6 +5,7 @@ from __future__ import annotations
 import pickle
 import unittest
 
+from angr.rustylib.function_core import FunctionIndex
 from angr.rustylib.function_graph import (
     PRESENT_CONFIRMED,
     PRESENT_INS_ADDR,
@@ -37,6 +38,31 @@ def _sample():
 
 
 class TestFunctionGraphStore(unittest.TestCase):
+    def test_finalize_calls_in_caller_order(self):
+        index = FunctionIndex()
+        index.add(0x3000)
+        index.set_returning(0x3000, False)
+        index.add(0x4000)
+        index.set_returning(0x4000, True)
+        callers = []
+        expected = []
+        for i in range(256):
+            graph, (src, call, dst, _) = _sample()
+            graph.remove_edge(call, dst)
+            if i % 2:
+                # A returning target at the same call site keeps the fake return.
+                other, _ = graph.add_node(NodeKind.FUNC, 0x4000, 0, False)
+                graph.add_edge(call, other, EdgeKind.CALL, PRESENT_TYPE)
+            graph.add_edge(call, dst, EdgeKind.FAKE_RETURN, PRESENT_TYPE)
+            callers.append(graph)
+            serial = graph.copy()
+            assert serial.finalize_calls(index)
+            assert serial.has_edge(call, dst) == bool(i % 2)
+            assert serial.has_edge(src, call)
+            expected.append(serial.to_bytes())
+        assert FunctionGraph.finalize_call_batch(callers, index) == [(i, bool(i % 2)) for i in range(256)]
+        assert [g.to_bytes() for g in callers] == expected
+
     def test_register_node_semantics(self):
         g = FunctionGraph(0x1000)
         idx, created, new_local, changed = g.register_node(True, NodeKind.BLOCK, 0x1000, 8, False)
@@ -107,6 +133,17 @@ class TestFunctionGraphStore(unittest.TestCase):
         assert g.local_at(0x1008) == b
         assert g.block_size(0x1008) == 4
         assert g.sites(SiteKind.JUMPOUT) == [b]
+
+    def test_plain_block_endpoints(self):
+        g, (_, b, _, f) = _sample()
+        assert g._block_endpoints() == [(0x1008, 4)]
+        g.add_endpoint(b, EndpointKind.RETURN)
+        assert g._block_endpoints() == [(0x1008, 4)] * 2
+        g.add_endpoint(f, EndpointKind.CALL)
+        assert g._block_endpoints() is None
+        g, _ = _sample()
+        g.register_node(True, NodeKind.BLOCK, 0x1008, 8, False)
+        assert g._block_endpoints() is None
 
     def test_sites_endpoints_call_sites(self):
         g, (_, b, _, _) = _sample()

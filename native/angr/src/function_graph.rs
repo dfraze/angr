@@ -5,6 +5,8 @@
 //! `remove_node` only clears graph membership (and edges), so the ID maps (`local_at`, `addr_to_block`, ...)
 //! keep pointing at the same records.
 
+use std::sync::OnceLock;
+
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
@@ -15,6 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cfg::scan::signed_distance;
 use crate::shared_borrow::SharedBorrow;
+
+mod packed;
+use packed::CallSite;
 
 const FORMAT_VERSION: u8 = 2;
 
@@ -197,20 +202,20 @@ const INDEX_MIN_LEN: usize = 16;
 const N_THUMB: u8 = 1;
 const N_IN_GRAPH: u8 = 2;
 const N_HUB: u8 = 4;
+const N_ALIAS: u8 = 8;
+const N_DELTA: u8 = 16;
+// When a private walk has unique addresses, a node is either a
+// registered local block or a graph-only vertex such as a callee.
+const N_LOCAL: u8 = 32;
 
-/// A node and the heads and tails of its edge lists. An edge list keeps the order in which the edges were added.
+/// Adjacencies are circular, in insertion order. A tail is enough to
+/// append in constant time and its next link gives the oldest edge.
 #[derive(Clone, Copy, Debug)]
 struct Node {
     addr: u64,
     size: u32,
-    /// `addr + delta` is where the block's bytes live (-1 for Thumb blocks, 0 for other blocks).
-    delta: i32,
-    first_out: u32,
     last_out: u32,
-    first_in: u32,
     last_in: u32,
-    /// The next node with the same address.
-    next_at_addr: u32,
     kind: NodeKind,
     /// `N_*`
     bits: u8,
@@ -218,7 +223,26 @@ struct Node {
     flags: u8,
 }
 
+const _: () = assert!(size_of::<Node>() <= 24);
+
+/// A node normally has a unique address and points at its own bytes
+/// (one byte earlier for Thumb). Only aliases and unusual byte offsets
+/// need the extension, indexed by the node's stable ID.
+#[derive(Clone, Copy)]
+struct NodeExtra {
+    next: u32,
+    delta: i32,
+}
+
 impl Node {
+    fn delta(&self, g: &FunctionGraph, id: u32) -> i32 {
+        if self.bits & N_DELTA != 0 {
+            g.side.as_ref().unwrap().node_extra[&id].delta
+        } else {
+            -i32::from(self.thumb())
+        }
+    }
+
     fn key(&self) -> NodeKey {
         (self.kind, self.addr, self.size, self.thumb())
     }
@@ -313,6 +337,7 @@ const E_OUTSIDE: u8 = 1;
 const E_CONFIRMED: u8 = 2;
 const E_HAS_INS_ADDR: u8 = 4;
 const E_HAS_STMT_IDX: u8 = 8;
+const E_WIDE_SITE: u8 = 16;
 
 /// An edge in the edge table. It is a member of the out-list of `src` and of the in-list of `dst`. A free slot is
 /// linked through `next_out`.
@@ -322,40 +347,52 @@ struct EdgeSlot {
     dst: u32,
     next_out: u32,
     next_in: u32,
-    ins_addr: u64,
-    stmt_idx: i64,
+    ins_offset: u16,
+    stmt_idx: i16,
     kind: EdgeKind,
     present: u8,
     /// `E_*`
     bits: u8,
 }
 
+// A branch instruction normally falls within its source block. Store
+// its offset and the VEX statement inline, retaining full-width values
+// for a site elsewhere or a large custom statement index.
+const _: () = assert!(size_of::<EdgeSlot>() <= 24);
+
 impl EdgeSlot {
-    fn new(src: u32, dst: u32, e: &Edge) -> Self {
+    fn new(src: u32, dst: u32, e: &Edge, base: u64) -> Self {
         let mut slot = EdgeSlot {
             src,
             dst,
             next_out: NIL,
             next_in: NIL,
-            ins_addr: 0,
+            ins_offset: 0,
             stmt_idx: 0,
             kind: e.kind,
             present: 0,
             bits: 0,
         };
-        slot.set(e);
+        slot.set(e, base);
         slot
     }
 
-    fn set(&mut self, e: &Edge) {
+    fn set(&mut self, e: &Edge, base: u64) {
         self.kind = e.kind;
         self.present = e.present;
-        self.ins_addr = e.ins_addr.unwrap_or(0);
-        self.stmt_idx = e.stmt_idx.unwrap_or(0);
+        let offset = u16::try_from(e.ins_addr.unwrap_or(base).wrapping_sub(base));
+        self.ins_offset = offset.unwrap_or_default();
+        let stmt = i16::try_from(e.stmt_idx.unwrap_or(0));
+        self.stmt_idx = stmt.unwrap_or_default();
         self.bits = (if e.outside { E_OUTSIDE } else { 0 })
             | (if e.confirmed { E_CONFIRMED } else { 0 })
             | (if e.ins_addr.is_some() {
                 E_HAS_INS_ADDR
+            } else {
+                0
+            })
+            | (if stmt.is_err() || offset.is_err() {
+                E_WIDE_SITE
             } else {
                 0
             })
@@ -366,13 +403,23 @@ impl EdgeSlot {
             });
     }
 
-    fn edge(&self) -> Edge {
+    fn edge(&self, graph: &FunctionGraph) -> Edge {
+        let (ins, stmt) = if self.bits & E_WIDE_SITE != 0 {
+            graph.side.as_ref().unwrap().wide_sites[&(self.src, self.dst)]
+        } else {
+            (
+                graph.nodes[self.src as usize]
+                    .addr
+                    .wrapping_add(u64::from(self.ins_offset)),
+                i64::from(self.stmt_idx),
+            )
+        };
         Edge {
             kind: self.kind,
             present: self.present,
             outside: self.outside(),
-            ins_addr: (self.bits & E_HAS_INS_ADDR != 0).then_some(self.ins_addr),
-            stmt_idx: (self.bits & E_HAS_STMT_IDX != 0).then_some(self.stmt_idx),
+            ins_addr: (self.bits & E_HAS_INS_ADDR != 0).then_some(ins),
+            stmt_idx: (self.bits & E_HAS_STMT_IDX != 0).then_some(stmt),
             confirmed: self.bits & E_CONFIRMED != 0,
         }
     }
@@ -401,31 +448,47 @@ impl EdgeSlot {
 #[derive(Clone, Copy, Debug)]
 struct AddrRec {
     addr: u64,
-    /// The first node at this address; the others follow through `Node::next_at_addr`.
+    /// The first node at this address. Later aliases link to the previous head.
     head: u32,
     /// `addr_to_block[addr]`
     block: u32,
     /// `local_at[addr]`
     local: u32,
-    /// `block_sizes[addr]` when `has_size`
+    /// A missing size uses the sole value which needs a side lookup.
     size: u32,
-    has_size: bool,
+}
+
+const _: () = assert!(size_of::<AddrRec>() <= 24);
+
+impl AddrRec {
+    fn has_size(&self, graph: &FunctionGraph) -> bool {
+        self.size != u32::MAX
+            || graph
+                .side
+                .as_ref()
+                .is_some_and(|s| s.max_sizes.contains(&self.addr))
+    }
 }
 
 /// What few graphs have: the hash indexes of large tables, and user-supplied bytes.
 #[derive(Clone, Default)]
 struct Side {
-    /// address -> index into `addrs`; filled once `addrs` has `INDEX_MIN_LEN` entries
-    addr_index: FxHashMap<u64, u32>,
-    /// call site address -> index into `call_sites`; filled once `call_sites` has `INDEX_MIN_LEN` entries
-    call_index: FxHashMap<u64, u32>,
+    /// Large tables build their address indexes only on the first lookup.
+    /// Closed walks already know the IDs of their own local blocks.
+    addr_index: OnceLock<FxHashMap<u64, u32>>,
+    /// The call-site table is often only streamed through the encoder.
+    call_index: OnceLock<FxHashMap<u64, u32>>,
     /// `(src, dst)` -> edge slot, for the out-edges of hub nodes
     hub_edges: FxHashMap<(u32, u32), u32>,
+    wide_sites: FxHashMap<(u32, u32), (u64, i64)>,
+    /// Addresses explicitly registered with a u32::MAX size.
+    max_sizes: FxHashSet<u64>,
+    node_extra: FxHashMap<u32, NodeExtra>,
     /// User-supplied bytes for blocks, by node id.
     node_bytes: FxHashMap<u32, Vec<u8>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Payload {
     func_addr: u64,
     nodes: Vec<NodeRec>,
@@ -439,18 +502,44 @@ struct Payload {
     node_bytes: Vec<(u32, Vec<u8>)>,
 }
 
+/// Reuse allocation capacity while serializing a batch of functions.
+/// Each Rayon task owns one encoder, including the node ID remapping.
+#[derive(Default)]
+pub(crate) struct GraphEncoder {
+    payload: Payload,
+    remap: Vec<u32>,
+}
+
+impl GraphEncoder {
+    pub(crate) fn encode(
+        &mut self,
+        graph: &FunctionGraph,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), postcard::Error> {
+        graph.fill_payload(&mut self.payload, &mut self.remap);
+        buf.clear();
+        buf.push(FORMAT_VERSION);
+        *buf = postcard::to_extend(&self.payload, std::mem::take(buf))?;
+        Ok(())
+    }
+}
+
 #[pyclass(module = "angr.rustylib.function_graph")]
 #[derive(Clone)]
 pub struct FunctionGraph {
     func_addr: u64,
+    // Union of node flags. Sites and endpoints are only added, or moved
+    // from one node to another when a block is split.
+    flags: u8,
     nodes: Vec<Node>,
     edges: Vec<EdgeSlot>,
-    /// One record per address that a node or a map entry has.
+    /// Empty while the address records can be derived from the nodes.
+    /// Aliases and independent map edits materialize these records once.
     addrs: Vec<AddrRec>,
     /// Indices into `addrs` of the local blocks, in the insertion order of `local_at`.
-    locals: Vec<u32>,
+    locals: smallvec::SmallVec<[u32; 4]>,
     /// `(call site, target, return address)` in insertion order.
-    call_sites: Vec<(u64, Option<u64>, Option<u64>)>,
+    call_sites: Vec<CallSite>,
     startpoint: Option<u32>,
     /// The first free slot of `edges`.
     free_edge: u32,
@@ -462,6 +551,7 @@ pub struct FunctionGraph {
 struct EdgeIter<'a> {
     edges: &'a [EdgeSlot],
     cur: u32,
+    last: u32,
     out: bool,
 }
 
@@ -473,8 +563,128 @@ impl<'a> Iterator for EdgeIter<'a> {
             return None;
         }
         let e = &self.edges[self.cur as usize];
-        self.cur = if self.out { e.next_out } else { e.next_in };
+        self.cur = if self.cur == self.last {
+            NIL
+        } else if self.out {
+            e.next_out
+        } else {
+            e.next_in
+        };
         Some(e)
+    }
+}
+
+pub(crate) enum GraphRef<G, P> {
+    Private(G),
+    Shared(P),
+}
+
+impl<G: std::ops::Deref<Target = FunctionGraph>, P: std::ops::Deref<Target = FunctionGraph>>
+    std::ops::Deref for GraphRef<G, P>
+{
+    type Target = FunctionGraph;
+    fn deref(&self) -> &FunctionGraph {
+        match self {
+            Self::Private(g) => g,
+            Self::Shared(g) => g,
+        }
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = FunctionGraph>, P: std::ops::DerefMut<Target = FunctionGraph>>
+    std::ops::DerefMut for GraphRef<G, P>
+{
+    fn deref_mut(&mut self) -> &mut FunctionGraph {
+        match self {
+            Self::Private(g) => g,
+            Self::Shared(g) => g,
+        }
+    }
+}
+
+/// Nodes use compact local IDs. Keep the two visitation states together,
+/// and allocate the common small function's worklists on the stack.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) enum Reach {
+    Unseen,
+    Reached,
+    Undecided,
+}
+
+pub(crate) struct Reachability(smallvec::SmallVec<[Reach; 64]>);
+
+impl Reachability {
+    pub(crate) fn status(&self, id: u32) -> Reach {
+        self.0[id as usize]
+    }
+}
+
+pub(crate) type ReadGraph<'a> = GraphRef<&'a FunctionGraph, PyRef<'a, FunctionGraph>>;
+pub(crate) type WriteGraph<'a> = GraphRef<&'a mut FunctionGraph, PyRefMut<'a, FunctionGraph>>;
+
+// A finished graph belongs to the builder, then to its Function. Keep it
+// native through publication, indexing and eviction. The first Python
+// observer gets a single, stable object, including on repeated reads or
+// when another owner already exposed this graph.
+pub(crate) type StoredGraph = GraphRef<Box<FunctionGraph>, Py<FunctionGraph>>;
+
+impl StoredGraph {
+    pub(crate) fn read<'a>(&'a self, py: Python<'a>) -> PyResult<ReadGraph<'a>> {
+        Ok(match self {
+            Self::Private(g) => GraphRef::Private(g),
+            Self::Shared(g) => GraphRef::Shared(g.bind(py).try_borrow()?),
+        })
+    }
+
+    pub(crate) fn write<'a>(&'a mut self, py: Python<'a>) -> PyResult<WriteGraph<'a>> {
+        Ok(match self {
+            Self::Private(g) => GraphRef::Private(g),
+            Self::Shared(g) => GraphRef::Shared(g.bind(py).try_borrow_mut()?),
+        })
+    }
+
+    pub(crate) fn publish(&mut self, py: Python<'_>) -> PyResult<Py<FunctionGraph>> {
+        match self {
+            Self::Private(g) => {
+                // Only move the contents out after allocation succeeds.
+                let obj = FunctionGraph::untracked(py, FunctionGraph::new(0))?;
+                std::mem::swap(&mut *obj.borrow_mut(py), g);
+                *self = Self::Shared(obj.clone_ref(py));
+                Ok(obj)
+            }
+            Self::Shared(g) => Ok(g.clone_ref(py)),
+        }
+    }
+}
+
+impl FunctionGraph {
+    pub(crate) fn finalize_batch<'a>(
+        graphs: impl ExactSizeIterator<Item = &'a mut Self>,
+        index: &crate::function_core::FunctionIndex,
+    ) -> PyResult<Vec<(usize, bool)>> {
+        use rayon::prelude::*;
+        let work = |(i, graph): (usize, &mut Self)| -> PyResult<Option<(usize, bool)>> {
+            let count = graph.local_count();
+            Ok(graph
+                .finalize_calls(index)?
+                .then_some((i, count != graph.local_count())))
+        };
+        let n = graphs.len();
+        let inputs = graphs.enumerate();
+        if n >= 128
+            && let Some(pool) = crate::cfg::parallel::pool()
+        {
+            let inputs: Vec<_> = inputs.collect();
+            pool.install(|| {
+                inputs
+                    .into_par_iter()
+                    .with_min_len(32)
+                    .filter_map(|arg| work(arg).transpose())
+                    .collect()
+            })
+        } else {
+            inputs.filter_map(|arg| work(arg).transpose()).collect()
+        }
     }
 }
 
@@ -488,19 +698,100 @@ impl FunctionGraph {
         self.call_sites.shrink_to_fit();
     }
 
+    pub(crate) fn has_call_to(&self, target: u64) -> bool {
+        self.all_edges()
+            .any(|e| e.has_kind(EdgeKind::Call) && self.nodes[e.dst as usize].addr == target)
+    }
+
+    pub(crate) fn single_local(&self) -> Option<(u64, u32)> {
+        if self.locals.len() != 1 {
+            return None;
+        }
+        self.local_iter().next()
+    }
+
     pub fn new(func_addr: u64) -> Self {
         FunctionGraph {
             func_addr,
+            flags: 0,
             nodes: Vec::new(),
             edges: Vec::new(),
             addrs: Vec::new(),
-            locals: Vec::new(),
+            locals: smallvec::SmallVec::new(),
             call_sites: Vec::new(),
             startpoint: None,
             free_edge: NIL,
             n_edges: 0,
             side: None,
         }
+    }
+
+    pub(crate) fn reserve_blocks(&mut self, count: usize) {
+        self.nodes.reserve(count);
+        self.locals.reserve(count);
+        self.edges.reserve(count);
+    }
+
+    pub(crate) fn reserve_edits(&mut self, edges: usize, calls: usize) {
+        self.reserve_walk(edges.saturating_sub(calls) + 1, edges, calls, 0);
+    }
+
+    pub(crate) fn reserve_walk(
+        &mut self,
+        locals: usize,
+        edges: usize,
+        calls: usize,
+        outside: usize,
+    ) {
+        // A completed walk gives us the number of discoveries and an
+        // upper bound for each output. Most short functions only need
+        // one or two slots, below Vec's usual first growth step.
+        let count = locals + calls + outside;
+        self.nodes.reserve_exact(count);
+        self.locals.reserve_exact(locals);
+        self.edges.reserve_exact(edges);
+        self.call_sites.reserve_exact(calls);
+    }
+
+    /// A fresh walk numbers each address once. Its callees belong to
+    /// the known head set, which excludes every interior local. The entry
+    /// is the first registration, including in recursive functions.
+    /// Existing graph-only nodes must use register_node instead.
+    pub(crate) fn register_new_local(&mut self, addr: u64, size: u32) -> u32 {
+        debug_assert!(!self.records().any(|r| r.addr == addr));
+        if self.addrs.is_empty() && size != u32::MAX {
+            let id = self.push_unique(NodeKind::Block, addr, size, N_IN_GRAPH | N_LOCAL);
+            self.locals.push(id);
+            if addr == self.func_addr {
+                self.startpoint = Some(id);
+            }
+            return id;
+        }
+        self.materialize_addrs();
+        let r = self.push_addr_rec(addr);
+        let id = self.push_entry(r, NodeKind::Block, addr, size, false, 0);
+        self.nodes[id as usize].set_in_graph(true);
+        let rec = &mut self.addrs[r];
+        rec.local = id;
+        rec.block = id;
+        self.record_size(r, size);
+        self.locals.push(r as u32);
+        if addr == self.func_addr {
+            self.startpoint = Some(id);
+        }
+        id
+    }
+
+    pub(crate) fn register_new_call(&mut self, addr: u64, target: u64, ret: Option<u64>) {
+        self.push_call_site(addr, Some(target), ret);
+    }
+
+    pub(crate) fn has_aliases(&self) -> bool {
+        (!self.addrs.is_empty() && self.nodes.len() != self.addrs.len())
+            || self
+                .side
+                .as_ref()
+                .is_some_and(|s| s.node_extra.values().any(|e| e.next != NIL))
     }
 
     /// Wrap a graph in a Python object that the cycle collector does not track. A FunctionGraph holds no Python
@@ -535,49 +826,126 @@ impl FunctionGraph {
 
     // --- addresses -----------------------------------------------------------------------------
 
+    // Until an address has multiple nodes or independently edited
+    // metadata, address IDs are node IDs. Keep that numbering on expansion
+    // so the local order and the lazy hash index stay valid.
+    fn implicit_record(i: usize, n: &Node) -> AddrRec {
+        let local = n.bits & N_LOCAL != 0;
+        let id = if local { i as u32 } else { NIL };
+        AddrRec {
+            addr: n.addr,
+            head: i as u32,
+            block: id,
+            local: id,
+            size: if local { n.size } else { u32::MAX },
+        }
+    }
+
+    fn record(&self, i: usize) -> AddrRec {
+        if self.addrs.is_empty() {
+            Self::implicit_record(i, &self.nodes[i])
+        } else {
+            self.addrs[i]
+        }
+    }
+
+    fn records(&self) -> impl Iterator<Item = AddrRec> + '_ {
+        let count = if self.addrs.is_empty() {
+            self.nodes.len()
+        } else {
+            self.addrs.len()
+        };
+        (0..count).map(|i| self.record(i))
+    }
+
+    fn materialize_addrs(&mut self) {
+        if self.addrs.is_empty() && !self.nodes.is_empty() {
+            self.addrs.reserve_exact(self.nodes.capacity());
+            self.addrs.extend(
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| Self::implicit_record(i, n)),
+            );
+        }
+    }
+
+    fn push_unique(&mut self, kind: NodeKind, addr: u64, size: u32, bits: u8) -> u32 {
+        let i = self.nodes.len();
+        self.push_node(kind, addr, size, bits);
+        self.index_address(addr, i);
+        i as u32
+    }
+
+    fn push_node(&mut self, kind: NodeKind, addr: u64, size: u32, bits: u8) {
+        self.nodes.push(Node {
+            addr,
+            size,
+            last_out: NIL,
+            last_in: NIL,
+            kind,
+            bits,
+            flags: 0,
+        });
+    }
+
     /// The index of the record of an address.
     fn addr_rec(&self, addr: u64) -> Option<usize> {
-        if self.addrs.len() >= INDEX_MIN_LEN {
+        if self.addrs.len() >= INDEX_MIN_LEN
+            || (self.addrs.is_empty() && self.nodes.len() >= INDEX_MIN_LEN)
+        {
             return self
                 .side
                 .as_ref()?
                 .addr_index
+                .get_or_init(|| {
+                    self.records()
+                        .enumerate()
+                        .map(|(i, r)| (r.addr, i as u32))
+                        .collect()
+                })
                 .get(&addr)
                 .map(|&i| i as usize);
         }
-        self.addrs.iter().position(|r| r.addr == addr)
+        self.records().position(|r| r.addr == addr)
     }
 
-    fn rec(&self, addr: u64) -> Option<&AddrRec> {
-        self.addr_rec(addr).map(|i| &self.addrs[i])
+    fn rec(&self, addr: u64) -> Option<AddrRec> {
+        self.addr_rec(addr).map(|i| self.record(i))
     }
 
     /// The index of the record of an address, which is created if missing.
     fn addr_rec_or_new(&mut self, addr: u64) -> usize {
+        self.materialize_addrs();
         if let Some(i) = self.addr_rec(addr) {
             return i;
         }
+        self.push_addr_rec(addr)
+    }
+
+    fn push_addr_rec(&mut self, addr: u64) -> usize {
         let i = self.addrs.len();
         self.addrs.push(AddrRec {
             addr,
             head: NIL,
             block: NIL,
             local: NIL,
-            size: 0,
-            has_size: false,
+            size: u32::MAX,
         });
-        if self.addrs.len() == INDEX_MIN_LEN {
-            let index: FxHashMap<u64, u32> = self
-                .addrs
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.addr, i as u32))
-                .collect();
-            self.side_mut().addr_index = index;
-        } else if self.addrs.len() > INDEX_MIN_LEN {
-            self.side_mut().addr_index.insert(addr, i as u32);
-        }
+        self.index_address(addr, i);
         i
+    }
+
+    fn index_address(&mut self, addr: u64, i: usize) {
+        if i + 1 == INDEX_MIN_LEN {
+            // Allocate the lazy cell at the threshold. Later lookups
+            // only have shared access.
+            self.side_mut();
+        } else if i + 1 > INDEX_MIN_LEN
+            && let Some(index) = self.side_mut().addr_index.get_mut()
+        {
+            index.insert(addr, i as u32);
+        }
     }
 
     fn local_get(&self, addr: u64) -> Option<u32> {
@@ -594,17 +962,18 @@ impl FunctionGraph {
     }
 
     fn local_remove(&mut self, addr: u64) {
+        self.materialize_addrs();
         if let Some(r) = self.addr_rec(addr)
             && self.addrs[r].local != NIL
         {
             self.addrs[r].local = NIL;
-            self.locals.retain(|&x| x as usize != r);
+            self.locals.retain(|x| *x as usize != r);
         }
     }
 
     fn local_iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.locals.iter().map(|&r| {
-            let rec = &self.addrs[r as usize];
+            let rec = self.record(r as usize);
             (rec.addr, rec.local)
         })
     }
@@ -619,45 +988,78 @@ impl FunctionGraph {
     }
 
     fn size_get(&self, addr: u64) -> Option<u32> {
-        self.rec(addr).filter(|r| r.has_size).map(|r| r.size)
+        self.rec(addr).filter(|r| r.has_size(self)).map(|r| r.size)
     }
 
     fn size_insert(&mut self, addr: u64, size: u32) {
         let r = self.addr_rec_or_new(addr);
-        self.addrs[r].size = size;
-        self.addrs[r].has_size = true;
+        self.record_size(r, size);
+    }
+
+    fn record_size(&mut self, r: usize, size: u32) {
+        let rec = &mut self.addrs[r];
+        let addr = rec.addr;
+        let prev = std::mem::replace(&mut rec.size, size);
+        if size == u32::MAX {
+            self.side_mut().max_sizes.insert(addr);
+        } else if prev == u32::MAX
+            && let Some(side) = &mut self.side
+            && !side.max_sizes.is_empty()
+        {
+            side.max_sizes.remove(&addr);
+        }
     }
 
     // --- nodes ---------------------------------------------------------------------------------
 
     fn find_key(&self, key: NodeKey) -> Option<u32> {
-        let mut cur = self.rec(key.1)?.head;
+        self.find_at(self.addr_rec(key.1)?, key)
+    }
+
+    /// All node keys for one address share the same row. Follow its
+    /// alias chain without repeating the address lookup.
+    fn find_at(&self, r: usize, key: NodeKey) -> Option<u32> {
+        let mut cur = self.record(r).head;
         while cur != NIL {
             let n = &self.nodes[cur as usize];
             if n.key() == key {
                 return Some(cur);
             }
-            cur = n.next_at_addr;
+            if n.bits & N_ALIAS == 0 {
+                return None;
+            }
+            cur = self.side.as_ref().unwrap().node_extra[&cur].next;
         }
         None
     }
 
     fn new_entry(&mut self, kind: NodeKind, addr: u64, size: u32, thumb: bool, delta: i32) -> u32 {
-        let idx = self.nodes.len() as u32;
         let r = self.addr_rec_or_new(addr);
-        self.nodes.push(Node {
-            addr,
-            size,
-            delta,
-            first_out: NIL,
-            last_out: NIL,
-            first_in: NIL,
-            last_in: NIL,
-            next_at_addr: self.addrs[r].head,
-            kind,
-            bits: if thumb { N_THUMB } else { 0 },
-            flags: 0,
-        });
+        self.push_entry(r, kind, addr, size, thumb, delta)
+    }
+
+    fn push_entry(
+        &mut self,
+        r: usize,
+        kind: NodeKind,
+        addr: u64,
+        size: u32,
+        thumb: bool,
+        delta: i32,
+    ) -> u32 {
+        let idx = self.nodes.len() as u32;
+        let next = self.addrs[r].head;
+        let mut bits = if thumb { N_THUMB } else { 0 };
+        if next != NIL || delta != -i32::from(thumb) {
+            self.side_mut()
+                .node_extra
+                .insert(idx, NodeExtra { next, delta });
+            bits |= N_DELTA;
+            if next != NIL {
+                bits |= N_ALIAS;
+            }
+        }
+        self.push_node(kind, addr, size, bits);
         self.addrs[r].head = idx;
         idx
     }
@@ -671,41 +1073,60 @@ impl FunctionGraph {
         thumb: bool,
         delta: i32,
     ) -> (u32, bool) {
-        match self.find_key((kind, addr, size, thumb)) {
+        if self.addrs.is_empty() && !thumb && delta == 0 {
+            match self.addr_rec(addr) {
+                None => return (self.push_unique(kind, addr, size, 0), true),
+                Some(i) if self.nodes[i].key() == (kind, addr, size, thumb) => {
+                    return (i as u32, false);
+                }
+                Some(_) => {} // recursive call or another alias
+            }
+        }
+        let r = self.addr_rec_or_new(addr);
+        self.find_or_create_at(r, (kind, addr, size, thumb), delta)
+    }
+
+    fn find_or_create_at(&mut self, r: usize, key: NodeKey, delta: i32) -> (u32, bool) {
+        match self.find_at(r, key) {
             Some(idx) => (idx, false),
-            None => (self.new_entry(kind, addr, size, thumb, delta), true),
+            None => (self.push_entry(r, key.0, key.1, key.2, key.3, delta), true),
         }
     }
 
     // --- edges ---------------------------------------------------------------------------------
 
     fn outs(&self, idx: u32) -> EdgeIter<'_> {
+        let last = self.nodes[idx as usize].last_out;
         EdgeIter {
             edges: &self.edges,
-            cur: self.nodes[idx as usize].first_out,
+            cur: if last == NIL {
+                NIL
+            } else {
+                self.edges[last as usize].next_out
+            },
+            last,
             out: true,
         }
     }
 
     /// `CFGBase._nodes_reached_by_startpoint`. `callee_returning` gives the returning status of a callee address.
-    pub(crate) fn reached_nodes(
+    pub(crate) fn reachability(
         &self,
         callee_returning: impl Fn(u64) -> Option<bool>,
-    ) -> Option<(FxHashSet<u32>, FxHashSet<u32>)> {
-        let mut reached = FxHashSet::default();
-        let mut undecided = FxHashSet::default();
-        let mut undecided_return_sites = Vec::new();
-        let mut queue = vec![self.startpoint?];
-        for in_undecided in [false, true] {
+    ) -> Option<Reachability> {
+        let start = self.startpoint?;
+        let mut marks: smallvec::SmallVec<[Reach; 64]> =
+            smallvec::smallvec![Reach::Unseen; self.nodes.len()];
+        let mut undecided_return_sites = smallvec::SmallVec::<[u32; 4]>::new();
+        let mut queue = smallvec::SmallVec::<[u32; 16]>::new();
+        queue.push(start);
+        for phase in [Reach::Reached, Reach::Undecided] {
             while let Some(node) = queue.pop() {
-                if reached.contains(&node) || undecided.contains(&node) {
+                let mark = &mut marks[node as usize];
+                if *mark != Reach::Unseen {
                     continue;
                 }
-                if in_undecided {
-                    undecided.insert(node);
-                } else {
-                    reached.insert(node);
-                }
+                *mark = phase;
                 if self.nodes[node as usize].kind == NodeKind::Func {
                     continue;
                 }
@@ -723,7 +1144,9 @@ impl FunctionGraph {
                 }
                 let returns = any_returning || !has_callee;
                 for e in self.outs(node).filter(|e| !e.has_kind(EdgeKind::Call)) {
-                    if !e.has_kind(EdgeKind::FakeReturn) || returns || (any_unknown && in_undecided)
+                    if !e.has_kind(EdgeKind::FakeReturn)
+                        || returns
+                        || (any_unknown && phase == Reach::Undecided)
                     {
                         queue.push(e.dst);
                     } else if any_unknown {
@@ -731,15 +1154,40 @@ impl FunctionGraph {
                     }
                 }
             }
-            queue.append(&mut undecided_return_sites);
+            queue.extend(undecided_return_sites.drain(..));
+        }
+        Some(Reachability(marks))
+    }
+
+    // Only the Python API needs the two sets. The native fixpoint queries
+    // individual site IDs directly from the visitation table.
+    fn reached_nodes(
+        &self,
+        callee_returning: impl Fn(u64) -> Option<bool>,
+    ) -> Option<(FxHashSet<u32>, FxHashSet<u32>)> {
+        let marks = self.reachability(callee_returning)?;
+        let mut reached = FxHashSet::default();
+        let mut undecided = FxHashSet::default();
+        for (id, mark) in marks.0.into_iter().enumerate() {
+            match mark {
+                Reach::Reached => reached.insert(id as u32),
+                Reach::Undecided => undecided.insert(id as u32),
+                Reach::Unseen => continue,
+            };
         }
         Some((reached, undecided))
     }
 
     fn ins(&self, idx: u32) -> EdgeIter<'_> {
+        let last = self.nodes[idx as usize].last_in;
         EdgeIter {
             edges: &self.edges,
-            cur: self.nodes[idx as usize].first_in,
+            cur: if last == NIL {
+                NIL
+            } else {
+                self.edges[last as usize].next_in
+            },
+            last,
             out: false,
         }
     }
@@ -750,24 +1198,40 @@ impl FunctionGraph {
         if n.is_hub() {
             return self.side.as_ref()?.hub_edges.get(&(src, dst)).copied();
         }
-        let mut cur = n.first_out;
-        while cur != NIL {
+        if n.last_out == NIL {
+            return None;
+        }
+        let mut cur = self.edges[n.last_out as usize].next_out;
+        loop {
             let e = &self.edges[cur as usize];
             if e.dst == dst {
                 return Some(cur);
             }
+            if cur == n.last_out {
+                return None;
+            }
             cur = e.next_out;
         }
-        None
     }
 
     fn slot(&self, src: u32, dst: u32) -> Option<&EdgeSlot> {
         self.find_edge(src, dst).map(|s| &self.edges[s as usize])
     }
 
+    #[cold]
+    fn save_wide_site(&mut self, src: u32, dst: u32, edge: &Edge) {
+        self.side_mut().wide_sites.insert(
+            (src, dst),
+            (edge.ins_addr.unwrap_or(0), edge.stmt_idx.unwrap_or(0)),
+        );
+    }
+
     /// Appends a new edge to the edge lists of its ends. The edge must not exist.
     fn link_edge(&mut self, src: u32, dst: u32, edge: &Edge) {
-        let slot = EdgeSlot::new(src, dst, edge);
+        let slot = EdgeSlot::new(src, dst, edge, self.nodes[src as usize].addr);
+        if slot.bits & E_WIDE_SITE != 0 {
+            self.save_wide_site(src, dst, edge);
+        }
         let s = if self.free_edge != NIL {
             let s = self.free_edge;
             self.free_edge = self.edges[s as usize].next_out;
@@ -777,31 +1241,40 @@ impl FunctionGraph {
             self.edges.push(slot);
             (self.edges.len() - 1) as u32
         };
-        let last_out = self.nodes[src as usize].last_out;
-        if last_out == NIL {
-            self.nodes[src as usize].first_out = s;
+        let last_out = std::mem::replace(&mut self.nodes[src as usize].last_out, s);
+        let first_out = if last_out == NIL {
+            s
         } else {
-            self.edges[last_out as usize].next_out = s;
-        }
-        self.nodes[src as usize].last_out = s;
-        let last_in = self.nodes[dst as usize].last_in;
-        if last_in == NIL {
-            self.nodes[dst as usize].first_in = s;
+            std::mem::replace(&mut self.edges[last_out as usize].next_out, s)
+        };
+        self.edges[s as usize].next_out = first_out;
+        let last_in = std::mem::replace(&mut self.nodes[dst as usize].last_in, s);
+        let first_in = if last_in == NIL {
+            s
         } else {
-            self.edges[last_in as usize].next_in = s;
-        }
-        self.nodes[dst as usize].last_in = s;
+            std::mem::replace(&mut self.edges[last_in as usize].next_in, s)
+        };
+        self.edges[s as usize].next_in = first_in;
         self.n_edges += 1;
 
         if self.nodes[src as usize].is_hub() {
             self.side_mut().hub_edges.insert((src, dst), s);
-        } else if self.outs(src).nth(HUB_MIN_DEGREE).is_some() {
+        } else if last_out != NIL
+            && first_out != last_out
+            && self.outs(src).nth(HUB_MIN_DEGREE).is_some()
+        {
+            // The previous tail is either absent or the head when
+            // appending the first two edges. Neither case needs a walk.
+            const { assert!(HUB_MIN_DEGREE >= 2) }
             self.nodes[src as usize].bits |= N_HUB;
             let all: Vec<(u32, u32)> = {
                 let mut out = Vec::new();
-                let mut cur = self.nodes[src as usize].first_out;
-                while cur != NIL {
+                let mut cur = first_out;
+                loop {
                     out.push((self.edges[cur as usize].dst, cur));
+                    if cur == s {
+                        break;
+                    }
                     cur = self.edges[cur as usize].next_out;
                 }
                 out
@@ -813,11 +1286,23 @@ impl FunctionGraph {
         }
     }
 
+    fn replace_edge(&mut self, s: u32, edge: &Edge) {
+        let slot = &mut self.edges[s as usize];
+        let (src, dst) = (slot.src, slot.dst);
+        let was_wide = slot.bits & E_WIDE_SITE != 0;
+        slot.set(edge, self.nodes[src as usize].addr);
+        if slot.bits & E_WIDE_SITE != 0 {
+            self.save_wide_site(src, dst, edge);
+        } else if was_wide {
+            self.side_mut().wide_sites.remove(&(src, dst));
+        }
+    }
+
     fn insert_edge(&mut self, src: u32, dst: u32, edge: Edge) -> bool {
         if let Some(s) = self.find_edge(src, dst) {
-            let mut merged = self.edges[s as usize].edge();
+            let mut merged = self.edges[s as usize].edge(self);
             merged.merge(&edge);
-            self.edges[s as usize].set(&merged);
+            self.replace_edge(s, &merged);
             return false;
         }
         self.nodes[src as usize].set_in_graph(true);
@@ -832,19 +1317,18 @@ impl FunctionGraph {
             let e = &self.edges[s as usize];
             (e.src as usize, e.next_out)
         };
-        let mut prev = NIL;
-        let mut cur = self.nodes[src].first_out;
-        while cur != s {
-            prev = cur;
-            cur = self.edges[cur as usize].next_out;
+        let tail = &mut self.nodes[src].last_out;
+        if next == s {
+            *tail = NIL;
+            return;
         }
-        if prev == NIL {
-            self.nodes[src].first_out = next;
-        } else {
-            self.edges[prev as usize].next_out = next;
+        let mut prev = *tail;
+        while self.edges[prev as usize].next_out != s {
+            prev = self.edges[prev as usize].next_out;
         }
-        if self.nodes[src].last_out == s {
-            self.nodes[src].last_out = prev;
+        self.edges[prev as usize].next_out = next;
+        if *tail == s {
+            *tail = prev;
         }
     }
 
@@ -854,19 +1338,18 @@ impl FunctionGraph {
             let e = &self.edges[s as usize];
             (e.dst as usize, e.next_in)
         };
-        let mut prev = NIL;
-        let mut cur = self.nodes[dst].first_in;
-        while cur != s {
-            prev = cur;
-            cur = self.edges[cur as usize].next_in;
+        let tail = &mut self.nodes[dst].last_in;
+        if next == s {
+            *tail = NIL;
+            return;
         }
-        if prev == NIL {
-            self.nodes[dst].first_in = next;
-        } else {
-            self.edges[prev as usize].next_in = next;
+        let mut prev = *tail;
+        while self.edges[prev as usize].next_in != s {
+            prev = self.edges[prev as usize].next_in;
         }
-        if self.nodes[dst].last_in == s {
-            self.nodes[dst].last_in = prev;
+        self.edges[prev as usize].next_in = next;
+        if *tail == s {
+            *tail = prev;
         }
     }
 
@@ -877,6 +1360,9 @@ impl FunctionGraph {
             && let Some(side) = self.side.as_mut()
         {
             side.hub_edges.remove(&(src, dst));
+        }
+        if self.edges[s as usize].bits & E_WIDE_SITE != 0 {
+            self.side_mut().wide_sites.remove(&(src, dst));
         }
         self.edges[s as usize].next_out = self.free_edge;
         self.free_edge = s;
@@ -898,24 +1384,30 @@ impl FunctionGraph {
             return false;
         }
         self.nodes[idx as usize].set_in_graph(false);
-        let mut cur = self.nodes[idx as usize].first_out;
+        let last = std::mem::replace(&mut self.nodes[idx as usize].last_out, NIL);
+        let mut cur = if last == NIL {
+            NIL
+        } else {
+            std::mem::replace(&mut self.edges[last as usize].next_out, NIL)
+        };
         while cur != NIL {
             let next = self.edges[cur as usize].next_out;
             self.unlink_in(cur);
             self.free_slot(cur);
             cur = next;
         }
-        self.nodes[idx as usize].first_out = NIL;
-        self.nodes[idx as usize].last_out = NIL;
-        let mut cur = self.nodes[idx as usize].first_in;
+        let last = std::mem::replace(&mut self.nodes[idx as usize].last_in, NIL);
+        let mut cur = if last == NIL {
+            NIL
+        } else {
+            std::mem::replace(&mut self.edges[last as usize].next_in, NIL)
+        };
         while cur != NIL {
             let next = self.edges[cur as usize].next_in;
             self.unlink_out(cur);
             self.free_slot(cur);
             cur = next;
         }
-        self.nodes[idx as usize].first_in = NIL;
-        self.nodes[idx as usize].last_in = NIL;
         true
     }
 
@@ -946,13 +1438,30 @@ impl FunctionGraph {
         self.graph_nodes().flat_map(move |u| self.outs(u))
     }
 
-    fn nodes_with_flag(&self, bit: u8) -> Vec<u32> {
-        self.nodes
+    pub(crate) fn has_sites(&self, kind: SiteKind) -> bool {
+        self.flags & kind.bit() != 0
+    }
+
+    fn nodes_with_flag(&self, bit: u8) -> impl Iterator<Item = u32> + '_ {
+        let nodes = if self.flags & bit == 0 {
+            &[][..]
+        } else {
+            self.nodes.as_slice()
+        };
+        nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.flags & bit != 0)
+            .filter(move |(_, n)| n.flags & bit != 0)
             .map(|(i, _)| i as u32)
-            .collect()
+    }
+
+    pub(crate) fn iter_sites(&self, kind: SiteKind) -> impl Iterator<Item = u32> + '_ {
+        self.nodes_with_flag(kind.bit())
+    }
+
+    pub(crate) fn iter_successors(&self, site: u32) -> PyResult<impl Iterator<Item = u32> + '_> {
+        self.node_ref(site)?;
+        Ok(self.outs(site).map(|e| e.dst))
     }
 
     fn call_site_pos(&self, addr: u64) -> Option<usize> {
@@ -961,80 +1470,174 @@ impl FunctionGraph {
                 .side
                 .as_ref()?
                 .call_index
+                .get_or_init(|| {
+                    self.call_sites
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.address(self.func_addr), i as u32))
+                        .collect()
+                })
                 .get(&addr)
                 .map(|&i| i as usize);
         }
-        self.call_sites.iter().position(|c| c.0 == addr)
+        self.call_sites
+            .iter()
+            .position(|c| c.address(self.func_addr) == addr)
     }
 
-    fn to_payload(&self) -> Payload {
-        let mut keep = vec![false; self.nodes.len()];
-        for (i, n) in self.nodes.iter().enumerate() {
-            keep[i] = n.in_graph() || n.flags != 0;
+    /// Necessary conditions for merging a function into its immediate predecessor
+    /// in CFGBase._process_irrational_function_starts.
+    pub(crate) fn jumps_to_next_function(&self, next: u64) -> bool {
+        if !self.has_sites(SiteKind::Jumpout) {
+            return false;
         }
-        for r in &self.addrs {
+        let mut sites = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.flags & SITE_JUMPOUT != 0);
+        let Some((src, node)) = sites.next() else {
+            return false;
+        };
+        if sites.next().is_some() || self.local_count() == 0 {
+            return false;
+        }
+        if !node.in_graph() {
+            return true;
+        }
+        self.outs(src as u32).any(|e| {
+            let dst = e.dst;
+            self.nodes[dst as usize].addr == next
+                && self.edge_kind(src as u32, dst) == Some(EdgeKind::Transition)
+                && self.edge_is_outside(src as u32, dst) == Some(true)
+        })
+    }
+
+    /// Scan-time endpoints use the first block registered at the source
+    /// address, even if the edge itself belongs to a different-sized alias.
+    pub(crate) fn nonreturning_calls(&self, callees: &FxHashSet<u64>) -> Vec<u32> {
+        self.all_edges()
+            .filter(|e| {
+                e.has_kind(EdgeKind::Call) && callees.contains(&self.nodes[e.dst as usize].addr)
+            })
+            .filter_map(|e| self.block_node_at(self.nodes[e.src as usize].addr))
+            .collect()
+    }
+
+    /// The jumpout block for an adjacent-function merge. The flag says that
+    /// the only edge is the default transition of a single-local function.
+    pub(crate) fn merge_jumpout(&self, next: u64) -> Option<(u64, u32, bool)> {
+        if self.locals.is_empty() {
+            return None;
+        }
+        let sites = self.sites(SiteKind::Jumpout);
+        let &[src] = sites.as_slice() else {
+            return None;
+        };
+        let node = &self.nodes[src as usize];
+        if node.kind != NodeKind::Block
+            || node.size == 0
+            || !node.in_graph()
+            || self.has_node_bytes(src)
+        {
+            return None;
+        }
+        let record = self.rec(node.addr)?;
+        if record.head != src || node.bits & N_ALIAS != 0 {
+            return None;
+        }
+        let edge = self.outs(src).find(|e| {
+            self.nodes[e.dst as usize].addr == next
+                && e.has_kind(EdgeKind::Transition)
+                && e.present & PRESENT_OUTSIDE != 0
+                && e.outside()
+        })?;
+        let join = self.locals.len() == 1
+            && self.outs(src).nth(1).is_none()
+            && edge.present & PRESENT_STMT_IDX != 0
+            && edge.bits & E_HAS_STMT_IDX != 0
+            && edge.stmt_idx == -2;
+        Some((node.addr, node.size, join))
+    }
+
+    /// Exit targets in the same order as `successors`, borrowing the adjacency list.
+    pub(crate) fn exit_targets(
+        &self,
+        site: u32,
+    ) -> PyResult<impl Iterator<Item = (NodeKind, u64)> + '_> {
+        self.node_ref(site)?;
+        Ok(self.outs(site).map(|e| {
+            let node = &self.nodes[e.dst as usize];
+            (node.kind, node.addr)
+        }))
+    }
+
+    #[cfg(test)]
+    fn to_payload(&self) -> Payload {
+        let mut out = Payload::default();
+        self.fill_payload(&mut out, &mut Vec::new());
+        out
+    }
+
+    fn fill_payload(&self, out: &mut Payload, remap: &mut Vec<u32>) {
+        out.func_addr = self.func_addr;
+        out.nodes.clear();
+        out.node_bytes.clear();
+        remap.clear();
+        remap.resize(self.nodes.len(), NIL);
+        for r in self.records() {
             if r.local != NIL {
-                keep[r.local as usize] = true;
+                remap[r.local as usize] = 0;
             }
             if r.block != NIL {
-                keep[r.block as usize] = true;
+                remap[r.block as usize] = 0;
             }
         }
         if let Some(sp) = self.startpoint {
-            keep[sp as usize] = true;
+            remap[sp as usize] = 0;
         }
-        let mut remap = vec![u32::MAX; self.nodes.len()];
-        let mut nodes = Vec::new();
-        let mut node_bytes = Vec::new();
         for (i, n) in self.nodes.iter().enumerate() {
-            if keep[i] {
-                remap[i] = nodes.len() as u32;
-                nodes.push(NodeRec {
+            if n.in_graph() || n.flags != 0 || remap[i] != NIL {
+                remap[i] = out.nodes.len() as u32;
+                out.nodes.push(NodeRec {
                     addr: n.addr,
                     size: n.size,
                     kind: n.kind,
                     thumb: n.thumb(),
                     in_graph: n.in_graph(),
                     flags: n.flags,
-                    delta: n.delta,
+                    delta: n.delta(self, i as u32),
                 });
                 if let Some(b) = self.bytes_of(i as u32) {
-                    node_bytes.push((remap[i], b.clone()));
+                    out.node_bytes.push((remap[i], b.clone()));
                 }
             }
         }
-        let edges = self
-            .all_edges()
-            .map(|e| (remap[e.src as usize], remap[e.dst as usize], e.edge()))
-            .collect();
-        let mut block_sizes: Vec<(u64, u32)> = self
-            .addrs
-            .iter()
-            .filter(|r| r.has_size)
-            .map(|r| (r.addr, r.size))
-            .collect();
-        block_sizes.sort_unstable();
-        let mut addr_to_block: Vec<(u64, u32)> = self
-            .addrs
-            .iter()
-            .filter(|r| r.block != NIL)
-            .map(|r| (r.addr, remap[r.block as usize]))
-            .collect();
-        addr_to_block.sort_unstable();
-        Payload {
-            func_addr: self.func_addr,
-            nodes,
-            edges,
-            startpoint: self.startpoint.map(|i| remap[i as usize]),
-            local_at: self
-                .local_iter()
-                .map(|(a, i)| (a, remap[i as usize]))
-                .collect(),
-            addr_to_block,
-            block_sizes,
-            call_sites: self.call_sites.clone(),
-            node_bytes,
+        let wire = |i: u32| remap[i as usize];
+        out.edges.clear();
+        out.edges.extend(
+            self.all_edges()
+                .map(|e| (wire(e.src), wire(e.dst), e.edge(self))),
+        );
+        out.block_sizes.clear();
+        out.addr_to_block.clear();
+        for r in self.records() {
+            if r.has_size(self) {
+                out.block_sizes.push((r.addr, r.size));
+            }
+            if r.block != NIL {
+                out.addr_to_block.push((r.addr, wire(r.block)));
+            }
         }
+        out.block_sizes.sort_unstable();
+        out.addr_to_block.sort_unstable();
+        out.startpoint = self.startpoint.map(wire);
+        out.local_at.clear();
+        out.local_at
+            .extend(self.local_iter().map(|(a, i)| (a, wire(i))));
+        out.call_sites.clear();
+        out.call_sites
+            .extend(self.call_sites.iter().map(|c| c.values(self.func_addr)));
     }
 
     fn from_payload(p: Payload) -> PyResult<Self> {
@@ -1056,6 +1659,7 @@ impl FunctionGraph {
             let entry = &mut g.nodes[idx as usize];
             entry.set_in_graph(node.in_graph);
             entry.flags = node.flags;
+            g.flags |= node.flags;
         }
         g.startpoint = p.startpoint.map(check).transpose()?;
         for (a, s) in p.block_sizes {
@@ -1072,7 +1676,7 @@ impl FunctionGraph {
             check(src)?;
             check(dst)?;
             match g.find_edge(src, dst) {
-                Some(s) => g.edges[s as usize].set(&edge),
+                Some(s) => g.replace_edge(s, &edge),
                 None => g.link_edge(src, dst, &edge),
             }
         }
@@ -1091,29 +1695,36 @@ impl FunctionGraph {
     /// `call_sites[addr] = (target, ret)`: a new key goes to the end, an existing key keeps its position.
     fn put_call_site(&mut self, addr: u64, target: Option<u64>, ret: Option<u64>) {
         if let Some(i) = self.call_site_pos(addr) {
-            self.call_sites[i] = (addr, target, ret);
+            self.call_sites[i] = CallSite::new(self.func_addr, addr, target, ret);
             return;
         }
+        self.push_call_site(addr, target, ret);
+    }
+
+    fn push_call_site(&mut self, addr: u64, target: Option<u64>, ret: Option<u64>) {
         let i = self.call_sites.len();
-        self.call_sites.push((addr, target, ret));
+        self.call_sites
+            .push(CallSite::new(self.func_addr, addr, target, ret));
         if self.call_sites.len() == INDEX_MIN_LEN {
-            let index: FxHashMap<u64, u32> = self
-                .call_sites
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.0, i as u32))
-                .collect();
-            self.side_mut().call_index = index;
-        } else if self.call_sites.len() > INDEX_MIN_LEN {
-            self.side_mut().call_index.insert(addr, i as u32);
+            // Allocate the lazy cell at the threshold. Later lookups
+            // only have shared access.
+            self.side_mut();
+        } else if self.call_sites.len() > INDEX_MIN_LEN
+            && let Some(index) = self.side_mut().call_index.get_mut()
+        {
+            index.insert(addr, i as u32);
         }
     }
 
     /// The bytes of `to_bytes`.
     pub(crate) fn encode(&self) -> PyResult<Vec<u8>> {
-        let mut out = vec![FORMAT_VERSION];
-        postcard::to_io(&self.to_payload(), &mut out)
-            .map_err(|e| PyValueError::new_err(format!("FunctionGraph.to_bytes: {e}")))?;
+        self.encode_raw()
+            .map_err(|e| PyValueError::new_err(format!("FunctionGraph.to_bytes: {e}")))
+    }
+
+    pub(crate) fn encode_raw(&self) -> Result<Vec<u8>, postcard::Error> {
+        let mut out = Vec::new();
+        GraphEncoder::default().encode(self, &mut out)?;
         Ok(out)
     }
 
@@ -1189,7 +1800,7 @@ impl FunctionGraph {
 
     /// `delta` of a node id: its bytes live at `addr + delta`.
     pub fn node_delta(&self, idx: u32) -> PyResult<i32> {
-        Ok(self.node_ref(idx)?.delta)
+        Ok(self.node_ref(idx)?.delta(self, idx))
     }
 
     /// The user-supplied bytes of a node, or None if its bytes come from the loader.
@@ -1223,21 +1834,47 @@ impl FunctionGraph {
         delta: i32,
     ) -> (u32, bool, bool, bool) {
         let key = (kind, addr, size, thumb);
-        if is_local
-            && let Some(idx) = self.local_get(addr)
-            && self.nodes[idx as usize].key() == key
+        if self.addrs.is_empty()
+            && is_local
+            && kind == NodeKind::Block
+            && !thumb
+            && delta == 0
+            && size != u32::MAX
+            && (addr != self.func_addr
+                || self
+                    .startpoint
+                    .is_none_or(|i| self.nodes[i as usize].kind != NodeKind::Hook))
         {
-            return (idx, false, false, false);
+            match self.addr_rec(addr) {
+                None => return (self.register_new_local(addr, size), true, true, true),
+                Some(i) if self.nodes[i].key() == key => {
+                    if self.nodes[i].bits & N_LOCAL != 0 {
+                        return (i as u32, false, false, false);
+                    }
+                    // A previously unconfirmed fake return can become a
+                    // local block later, without changing its vertex ID.
+                    self.nodes[i].bits |= N_LOCAL | N_IN_GRAPH;
+                    self.locals.push(i as u32);
+                    if addr == self.func_addr {
+                        self.startpoint = Some(i as u32);
+                    }
+                    return (i as u32, false, true, true);
+                }
+                Some(_) => {} // alias
+            }
         }
-        let (idx, created) = self.find_or_create(kind, addr, size, thumb, delta);
-        // the node has this address, so its record exists
         let r = self.addr_rec_or_new(addr);
-        if !self.addrs[r].has_size {
+        let local = self.addrs[r].local;
+        if is_local && local != NIL && self.nodes[local as usize].key() == key {
+            return (local, false, false, false);
+        }
+        let (idx, created) = self.find_or_create_at(r, key, delta);
+        let fresh = !self.addrs[r].has_size(self);
+        if fresh {
             self.nodes[idx as usize].set_in_graph(true);
         }
-        if !self.addrs[r].has_size || self.addrs[r].size == 0 {
-            self.addrs[r].size = size;
-            self.addrs[r].has_size = true;
+        if fresh || self.addrs[r].size == 0 {
+            self.record_size(r, size);
         }
         if addr == self.func_addr {
             let startpoint_is_hook = self
@@ -1347,7 +1984,10 @@ impl FunctionGraph {
         dst: u32,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         // Building a dict may run Python code, so we release the borrow before we build the dicts
-        let edge = slf.shared()?.slot(src, dst).map(|e| e.edge());
+        let edge = {
+            let g = slf.shared()?;
+            g.slot(src, dst).map(|e| e.edge(&g))
+        };
         edge.map(|e| e.to_dict(slf.py())).transpose()
     }
 
@@ -1390,11 +2030,10 @@ impl FunctionGraph {
     pub fn edges_with_data<'py>(
         slf: &Bound<'py, Self>,
     ) -> PyResult<Vec<(u32, u32, Bound<'py, PyDict>)>> {
-        let edges: Vec<(u32, u32, Edge)> = slf
-            .shared()?
-            .all_edges()
-            .map(|e| (e.src, e.dst, e.edge()))
-            .collect();
+        let edges: Vec<(u32, u32, Edge)> = {
+            let g = slf.shared()?;
+            g.all_edges().map(|e| (e.src, e.dst, e.edge(&g))).collect()
+        };
         Self::edge_dicts(slf.py(), edges)
     }
 
@@ -1402,12 +2041,13 @@ impl FunctionGraph {
     pub fn local_edges_with_data<'py>(
         slf: &Bound<'py, Self>,
     ) -> PyResult<Vec<(u32, u32, Bound<'py, PyDict>)>> {
-        let edges: Vec<(u32, u32, Edge)> = slf
-            .shared()?
-            .all_edges()
-            .filter(|e| e.is_local())
-            .map(|e| (e.src, e.dst, e.edge()))
-            .collect();
+        let edges: Vec<(u32, u32, Edge)> = {
+            let g = slf.shared()?;
+            g.all_edges()
+                .filter(|e| e.is_local())
+                .map(|e| (e.src, e.dst, e.edge(&g)))
+                .collect()
+        };
         Self::edge_dicts(slf.py(), edges)
     }
 
@@ -1505,6 +2145,66 @@ impl FunctionGraph {
             .collect()
     }
 
+    /// Process callers in parallel once callee return facts have settled.
+    /// PyO3 keeps all exclusive borrows on the caller thread. Only mutable
+    /// Rust references are sent to workers, one graph per caller.
+    #[staticmethod]
+    fn finalize_call_batch(
+        mut graphs: Vec<PyRefMut<'_, Self>>,
+        index: &crate::function_core::FunctionIndex,
+    ) -> PyResult<Vec<(usize, bool)>> {
+        Self::finalize_batch(graphs.iter_mut().map(|g| &mut **g), index)
+    }
+
+    /// Resolve unconfirmed fake returns and mark nonreturning calls on
+    /// the freshly built graph before Python has made any graph views.
+    /// Multiple targets at a call site must *all* be known not to return.
+    pub fn finalize_calls(
+        &mut self,
+        index: &crate::function_core::FunctionIndex,
+    ) -> PyResult<bool> {
+        let calls = self.edges_of_kind(EdgeKind::Call);
+        let mut nonreturning = FxHashMap::default();
+        let mut endpoints = Vec::new();
+        for (src, dst) in calls {
+            let site = self.nodes[src as usize].addr;
+            let callee = self.nodes[dst as usize].addr;
+            let no_ret = index.is_nonreturning(callee) && index.contains_addr(callee);
+            *nonreturning.entry(site).or_insert(true) &= no_ret;
+            if no_ret {
+                endpoints.push(site);
+            }
+        }
+        let mut changed = false;
+        let mut removals = Vec::new();
+        for (src, dst) in self.edges_of_kind(EdgeKind::FakeReturn) {
+            if self.edge_confirmed(src, dst) == Some(Some(true)) {
+                continue;
+            }
+            changed = true;
+            if nonreturning.get(&self.nodes[src as usize].addr) == Some(&true) {
+                removals.push((src, dst));
+                continue;
+            }
+            if self.edge_is_outside(src, dst) != Some(true) {
+                let n = &self.nodes[dst as usize];
+                self.register_node(true, n.kind, n.addr, n.size, n.thumb(), n.delta(self, dst));
+            }
+            self.set_edge_confirmed(src, dst, true)?;
+        }
+        for (src, dst) in removals {
+            self.remove_edge(src, dst);
+        }
+        for addr in endpoints {
+            if let Some(id) = self.block_node_at(addr) {
+                self.add_site(id, SiteKind::Callout)?;
+                self.add_endpoint(id, EndpointKind::Call)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     pub fn out_edges(&self, idx: u32) -> PyResult<Vec<(u32, u32)>> {
         self.node_ref(idx)?;
         Ok(self.outs(idx).map(|e| (idx, e.dst)).collect())
@@ -1577,7 +2277,7 @@ impl FunctionGraph {
             g.node_ref(idx)?;
             g.outs(idx)
                 .filter(|e| e.is_local())
-                .map(|e| (e.dst, e.edge()))
+                .map(|e| (e.dst, e.edge(&g)))
                 .collect()
         };
         edges
@@ -1688,10 +2388,17 @@ impl FunctionGraph {
 
     /// Sum of the recorded block sizes of all local blocks (`Function.size`).
     pub fn local_size(&self) -> u64 {
+        if self.addrs.is_empty() {
+            return self
+                .locals
+                .iter()
+                .map(|&i| u64::from(self.nodes[i as usize].size))
+                .sum();
+        }
         self.locals
             .iter()
-            .map(|&r| &self.addrs[r as usize])
-            .filter(|r| r.has_size)
+            .map(|&r| self.record(r as usize))
+            .filter(|r| r.has_size(self))
             .map(|r| r.size as u64)
             .sum()
     }
@@ -1723,6 +2430,7 @@ impl FunctionGraph {
     pub fn add_site(&mut self, idx: u32, kind: SiteKind) -> PyResult<()> {
         self.node_ref(idx)?;
         self.nodes[idx as usize].flags |= kind.bit();
+        self.flags |= kind.bit();
         Ok(())
     }
 
@@ -1731,7 +2439,7 @@ impl FunctionGraph {
     }
 
     pub fn sites(&self, kind: SiteKind) -> Vec<u32> {
-        self.nodes_with_flag(kind.bit())
+        self.iter_sites(kind).collect()
     }
 
     /// `CFGBase._nodes_reached_by_startpoint` for callees that are given as two sets of addresses.
@@ -1752,21 +2460,40 @@ impl FunctionGraph {
     pub fn add_endpoint(&mut self, idx: u32, kind: EndpointKind) -> PyResult<()> {
         self.node_ref(idx)?;
         self.nodes[idx as usize].flags |= kind.bit();
+        self.flags |= kind.bit();
         Ok(())
     }
 
     pub fn endpoints(&self, kind: EndpointKind) -> Vec<u32> {
-        self.nodes_with_flag(kind.bit())
+        self.nodes_with_flag(kind.bit()).collect()
     }
 
     pub fn has_endpoint(&self, idx: u32, kind: EndpointKind) -> PyResult<bool> {
         Ok(self.node_ref(idx)?.flags & kind.bit() != 0)
     }
 
+    /// Ordinary block endpoints without building Python CodeNodes.
+    /// Preserve repeats across endpoint kinds. For aliases, the Python
+    /// sets apply CodeNode equality and remain the source of truth.
+    pub fn _block_endpoints(&self) -> Option<Vec<(u64, u32)>> {
+        if self.has_aliases() {
+            return None;
+        }
+        let mask = EP_CALL | EP_RETURN | EP_TRANSITION | EP_EXCEPTION;
+        let mut endpoints = Vec::new();
+        for id in self.nodes_with_flag(mask) {
+            let node = &self.nodes[id as usize];
+            if node.kind != NodeKind::Block {
+                return None;
+            }
+            let count = (node.flags & mask).count_ones() as usize;
+            endpoints.extend(std::iter::repeat_n((node.addr, node.size), count));
+        }
+        Some(endpoints)
+    }
+
     pub fn has_any_endpoint(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|n| n.flags & (EP_CALL | EP_RETURN | EP_TRANSITION | EP_EXCEPTION) != 0)
+        self.flags & (EP_CALL | EP_RETURN | EP_TRANSITION | EP_EXCEPTION) != 0
     }
 
     // --- call sites ----------------------------------------------------------------------------
@@ -1777,17 +2504,23 @@ impl FunctionGraph {
 
     pub fn call_site(&self, addr: u64) -> Option<(Option<u64>, Option<u64>)> {
         self.call_site_pos(addr).map(|i| {
-            let (_, target, ret) = self.call_sites[i];
+            let (_, target, ret) = self.call_sites[i].values(self.func_addr);
             (target, ret)
         })
     }
 
     pub fn call_sites(&self) -> Vec<(u64, Option<u64>, Option<u64>)> {
-        self.call_sites.clone()
+        self.call_sites
+            .iter()
+            .map(|c| c.values(self.func_addr))
+            .collect()
     }
 
     pub fn call_site_addrs(&self) -> Vec<u64> {
-        self.call_sites.iter().map(|c| c.0).collect()
+        self.call_sites
+            .iter()
+            .map(|c| c.address(self.func_addr))
+            .collect()
     }
 
     // --- normalization -------------------------------------------------------------------------
@@ -1861,7 +2594,7 @@ impl FunctionGraph {
             for &n in &others {
                 let n_addr = g.nodes[n as usize].addr;
                 let n_thumb = g.nodes[n as usize].thumb();
-                let n_delta = g.nodes[n as usize].delta;
+                let n_delta = g.nodes[n as usize].delta(&g, n);
                 let new_size = signed_distance(real(g.nodes[smallest as usize].addr), real(n_addr));
                 if new_size <= 0 {
                     continue;
@@ -1890,8 +2623,8 @@ impl FunctionGraph {
                     }
                 };
 
-                let preds: Vec<(u32, Edge)> = g.ins(n).map(|e| (e.src, e.edge())).collect();
-                let succs: Vec<(u32, Edge)> = g.outs(n).map(|e| (e.dst, e.edge())).collect();
+                let preds: Vec<(u32, Edge)> = g.ins(n).map(|e| (e.src, e.edge(&g))).collect();
+                let succs: Vec<(u32, Edge)> = g.outs(n).map(|e| (e.dst, e.edge(&g))).collect();
 
                 for &(d, data) in &succs {
                     if data.present & PRESENT_INS_ADDR != 0
@@ -2040,6 +2773,296 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordered_adjacency_survives_detaching_a_self_loop() {
+        let mut g = FunctionGraph::new(0);
+        for addr in 0..6 {
+            g.register_new_local(addr, 1);
+        }
+        let add = |g: &mut FunctionGraph, a, b| {
+            assert!(
+                g.add_edge(
+                    a,
+                    b,
+                    EdgeKind::Transition,
+                    PRESENT_TYPE,
+                    false,
+                    None,
+                    None,
+                    false
+                )
+                .unwrap()
+            );
+        };
+        for i in [3, 0, 5, 2, 4, 1] {
+            add(&mut g, 2, i);
+            if i != 2 {
+                add(&mut g, i, 2);
+                add(&mut g, i, i);
+            }
+        }
+        for i in [3, 1, 4] {
+            assert!(g.remove_edge(i, 2));
+            assert!(g.remove_edge(2, i));
+        }
+        assert_eq!(g.successors(2).unwrap(), vec![0, 5, 2]);
+        assert_eq!(g.predecessors(2).unwrap(), vec![0, 5, 2]);
+        assert!(g.remove_node(2).unwrap());
+        for i in [0, 1, 3, 4, 5] {
+            assert_eq!(g.predecessors(i).unwrap(), vec![i]);
+            assert_eq!(g.successors(i).unwrap(), vec![i]);
+        }
+        add(&mut g, 2, 2);
+        add(&mut g, 2, 5);
+        add(&mut g, 5, 2);
+        assert_eq!(g.successors(2).unwrap(), vec![2, 5]);
+        assert_eq!(g.predecessors(2).unwrap(), vec![2, 5]);
+        assert!(g.remove_node(2).unwrap());
+        assert_eq!(g.successors(5).unwrap(), vec![5]);
+        assert_eq!(g.predecessors(5).unwrap(), vec![5]);
+    }
+
+    #[test]
+    fn wide_branches_preserve_order_and_reuse_slots() {
+        let mut graph = FunctionGraph::new(0);
+        let ids: Vec<_> = (0..40)
+            .map(|addr| graph.add_node(NodeKind::Block, addr, 1, false, 0).0)
+            .collect();
+        let link = |g: &mut FunctionGraph, from: u32, to: u32| {
+            g.add_edge(
+                from,
+                to,
+                EdgeKind::Transition,
+                PRESENT_TYPE | PRESENT_INS_ADDR,
+                false,
+                Some(to as u64 + 10),
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        for &dst in &ids {
+            assert!(link(&mut graph, 0, dst));
+            assert!(!link(&mut graph, 0, dst));
+        }
+        for &dst in &ids[1..35] {
+            assert!(graph.remove_edge(0, dst));
+            assert!(!graph.has_edge(0, dst));
+        }
+        for &dst in ids[1..35].iter().rev() {
+            assert!(link(&mut graph, 0, dst));
+        }
+        let order = graph.successors(0).unwrap();
+        assert_eq!(order[..7], [0, 35, 36, 37, 38, 39, 34]);
+        let mut back = FunctionGraph::decode(&graph.encode().unwrap()).unwrap();
+        assert_eq!(back.successors(0).unwrap(), order);
+        for dst in ids {
+            assert_eq!(
+                back.edges[back.find_edge(0, dst).unwrap() as usize]
+                    .edge(&back)
+                    .ins_addr,
+                Some(dst as u64 + 10)
+            );
+        }
+        assert!(link(&mut back, 1, 0));
+        assert!(back.remove_node(0).unwrap());
+        assert_eq!(back.number_of_edges(), 0);
+        assert!(!back.has_edge(0, 35));
+        assert!(link(&mut back, 1, 2));
+        assert_eq!(back.predecessors(2).unwrap(), [1]);
+    }
+
+    #[test]
+    fn predecessor_order_survives_interleaved_removal_and_reinsertion() {
+        let mut g = FunctionGraph::new(0);
+        for a in 0..12 {
+            g.add_node(NodeKind::Block, a, 1, false, 0);
+        }
+        let link = |g: &mut FunctionGraph, src: u32, dst: u32| {
+            g.add_edge(
+                src,
+                dst,
+                EdgeKind::Transition,
+                PRESENT_TYPE | PRESENT_STMT_IDX,
+                false,
+                None,
+                Some(i64::MIN),
+                false,
+            )
+            .unwrap()
+        };
+        for src in (0..12).rev() {
+            for dst in 0..12 {
+                assert!(link(&mut g, src, dst));
+            }
+        }
+        for src in [0, 11, 6, 1] {
+            assert!(g.remove_edge(src, 6));
+            assert!(!g.remove_edge(src, 6));
+        }
+        assert_eq!(g.predecessors(6).unwrap(), [10, 9, 8, 7, 5, 4, 3, 2]);
+        for src in [11, 6, 1, 0] {
+            assert!(link(&mut g, src, 6));
+            assert!(!link(&mut g, src, 6));
+        }
+        assert_eq!(
+            g.predecessors(6).unwrap(),
+            [10, 9, 8, 7, 5, 4, 3, 2, 11, 6, 1, 0]
+        );
+        assert_eq!(g.slot(6, 6).unwrap().edge(&g).stmt_idx, Some(i64::MIN));
+        assert!(g.remove_node(6).unwrap());
+        assert_eq!(g.number_of_edges(), 121);
+        assert_eq!(
+            g.successors(1).unwrap(),
+            [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+        );
+        assert_eq!(
+            g.predecessors(1).unwrap(),
+            [11, 10, 9, 8, 7, 5, 4, 3, 2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn alias_chains_keep_thumb_and_custom_byte_offsets() {
+        let mut g = FunctionGraph::new(7);
+        let specs = [
+            (NodeKind::Block, 4, false, 0),
+            (NodeKind::Block, 4, true, -1),
+            (NodeKind::Hook, 4, true, 0),
+            (NodeKind::Block, 0, false, i32::MIN),
+            (NodeKind::Func, 8, false, i32::MAX),
+        ];
+        for (kind, size, thumb, delta) in specs {
+            assert!(g.add_node(kind, 7, size, thumb, delta).1);
+        }
+        let back = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+        for graph in [&g, &back] {
+            assert!(graph.has_aliases());
+            for (kind, size, thumb, delta) in specs {
+                let id = graph.find_node(kind, 7, size, thumb).unwrap();
+                assert_eq!(graph.node_delta(id).unwrap(), delta);
+            }
+            assert_eq!(graph.find_node(NodeKind::Block, 7, 2, false), None);
+        }
+    }
+
+    #[test]
+    fn distinguish_maximum_block_size_from_absence() {
+        let mut g = FunctionGraph::new(7);
+        g.add_node(NodeKind::Block, 7, 1, false, 0);
+        assert_eq!(g.block_size(7), None);
+        for size in [u32::MAX, 0, 1, u32::MAX] {
+            g.size_insert(7, size);
+            assert_eq!(g.block_size(7), Some(size));
+            let back = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+            assert_eq!(back.block_size(7), Some(size));
+        }
+        g.register_new_local(8, u32::MAX);
+        assert_eq!(g.local_size(), u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn edge_sites_use_the_source_even_after_partial_updates() {
+        let mut g = FunctionGraph::new(0);
+        let start = u64::MAX - 32;
+        let src = g.register_new_local(start, 4);
+        let dst = g.register_new_local(32, 1);
+        for (addr, wide) in [
+            (start, false),
+            (3, false),
+            (start - 1, true),
+            (70000, true),
+            (start + 3, false),
+        ] {
+            g.add_edge(
+                src,
+                dst,
+                EdgeKind::Call,
+                PRESENT_TYPE | PRESENT_INS_ADDR,
+                false,
+                Some(addr),
+                None,
+                false,
+            )
+            .unwrap();
+            g.add_edge(
+                src,
+                dst,
+                EdgeKind::Call,
+                PRESENT_STMT_IDX,
+                false,
+                None,
+                Some(-2),
+                false,
+            )
+            .unwrap();
+            let slot = g.slot(src, dst).unwrap();
+            assert_eq!(slot.bits & E_WIDE_SITE != 0, wide);
+            let restored = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+            let edge = restored.slot(src, dst).unwrap().edge(&restored);
+            assert_eq!((edge.ins_addr, edge.stmt_idx), (Some(addr), Some(-2)));
+        }
+    }
+
+    #[test]
+    fn full_width_statements_survive_merges_and_slot_reuse() {
+        let mut g = FunctionGraph::new(1);
+        for a in 1..=3 {
+            g.add_node(NodeKind::Block, a, 1, false, 0);
+        }
+        let put = |g: &mut FunctionGraph, dst, stmt| {
+            g.add_edge(
+                0,
+                dst,
+                EdgeKind::Transition,
+                PRESENT_TYPE | PRESENT_STMT_IDX,
+                false,
+                None,
+                stmt,
+                false,
+            )
+            .unwrap()
+        };
+        assert!(put(&mut g, 1, Some(i64::MAX)));
+        for value in [
+            Some(i64::MIN),
+            Some(-2),
+            None,
+            Some(i32::MIN.into()),
+            Some(i64::MAX),
+        ] {
+            assert!(!put(&mut g, 1, value));
+            let back = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+            assert_eq!(back.slot(0, 1).unwrap().edge(&back).stmt_idx, value);
+            assert_eq!(
+                g.side.as_ref().unwrap().wide_sites.len(),
+                usize::from(value.is_some_and(|v| i16::try_from(v).is_err()))
+            );
+        }
+        assert!(g.remove_edge(0, 1));
+        assert!(g.side.as_ref().unwrap().wide_sites.is_empty());
+        assert!(put(&mut g, 2, Some(4)));
+        assert_eq!(g.slot(0, 2).unwrap().edge(&g).stmt_idx, Some(4));
+    }
+
+    #[test]
+    fn changing_a_local_invalidates_recent_registrations() {
+        let mut g = FunctionGraph::new(7);
+        let (a, ..) = g.register_node(true, NodeKind::Block, 7, 5, false, 0);
+        let (b, ..) = g.register_node(true, NodeKind::Block, 7, 3, false, 0);
+        assert_eq!(
+            g.register_node(true, NodeKind::Block, 7, 5, false, 0),
+            (a, false, false, false)
+        );
+        g.set_local_at(7, b).unwrap();
+        assert_eq!(
+            g.register_node(true, NodeKind::Block, 7, 5, false, 0),
+            (a, false, false, true)
+        );
+        assert_eq!(g.local_at(7), Some(b));
+        assert_eq!(g.local_addrs(), [7]);
+    }
+
+    #[test]
     fn normalize_keeps_a_branch_and_its_delay_slot_together() {
         // The block at 0 ends with a branch at 4 to 0x20 and its delay slot at 8. The block at 8 is a jump target.
         let mut g = FunctionGraph::new(0);
@@ -2097,6 +3120,32 @@ mod tests {
     }
 
     #[test]
+    fn encoder_reuses_storage_across_removed_and_live_nodes() {
+        let mut encoder = GraphEncoder::default();
+        let mut buf = Vec::new();
+        let mut graph = FunctionGraph::new(0x1000);
+        let (a, _) = graph.add_node(NodeKind::Block, 0x900, 2, false, 0);
+        let (b, _, _, _) = graph.register_node(true, NodeKind::Block, 0x1000, 1, false, 0);
+        graph.set_node_bytes(a, &[1, 2]).unwrap();
+        graph.set_node_bytes(b, &[3]).unwrap();
+        graph.add_call_site(0x1000, Some(0x8000), None);
+        encoder.encode(&graph, &mut buf).unwrap();
+        let dense = buf.clone();
+        let mut sparse = graph.clone();
+        sparse.remove_node(a).unwrap();
+        encoder.encode(&sparse, &mut buf).unwrap();
+        let back = FunctionGraph::decode(&buf).unwrap();
+        assert_eq!(back.nodes(), vec![0]);
+        assert_eq!(back.bytes_of(0).unwrap(), &[3]);
+        assert_eq!(back.local_at(0x1000), Some(0));
+        let empty = FunctionGraph::new(0x2000);
+        encoder.encode(&empty, &mut buf).unwrap();
+        assert_eq!(buf, empty.encode().unwrap());
+        encoder.encode(&graph, &mut buf).unwrap();
+        assert_eq!(buf, dense);
+    }
+
+    #[test]
     fn round_trip_keeps_nodes_edges_and_maps() {
         let mut g = FunctionGraph::new(0x1000);
         let (a, _, _, _) = g.register_node(true, NodeKind::Block, 0x1000, 8, false, 0);
@@ -2124,8 +3173,12 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(!g.has_sites(SiteKind::Ret));
+        assert!(!g.has_any_endpoint());
         g.add_site(b, SiteKind::Ret).unwrap();
         g.add_endpoint(b, EndpointKind::Return).unwrap();
+        assert!(g.has_sites(SiteKind::Ret));
+        assert!(g.has_any_endpoint());
         g.add_call_site(0x1008, Some(0x2000), None);
 
         let payload = g.to_payload();
@@ -2137,12 +3190,47 @@ mod tests {
         assert_eq!(back.get_startpoint(), Some(0));
         assert_eq!(back.local_addrs(), vec![0x1000, 0x1008]);
         assert_eq!(back.block_size(0x1008), Some(4));
+        assert!(back.has_sites(SiteKind::Ret));
+        assert!(!back.has_sites(SiteKind::Jumpout));
+        assert!(back.has_any_endpoint());
         assert_eq!(back.sites(SiteKind::Ret), vec![1]);
         assert_eq!(back.endpoints(EndpointKind::Return), vec![1]);
         assert_eq!(back.call_sites(), vec![(0x1008, Some(0x2000), None)]);
-        let e = back.slot(1, 2).unwrap().edge();
+        let e = back.slot(1, 2).unwrap().edge(&back);
         assert_eq!(e.stmt_idx, Some(-2));
         assert_eq!(e.present, PRESENT_TYPE | PRESENT_STMT_IDX);
+    }
+
+    #[test]
+    fn address_index_preserves_registration_and_detached_nodes() {
+        let mut g = FunctionGraph::new(0);
+        g.register_node(false, NodeKind::Block, 1, 4, false, 0);
+        g.register_node(true, NodeKind::Block, 0, 8, false, 0);
+        g.add_node(NodeKind::Block, 2, 4, false, 0);
+        g.remove_node(0).unwrap();
+        assert_eq!(
+            g.register_node(true, NodeKind::Block, 1, 4, false, 0),
+            (0, false, true, true)
+        );
+        assert!(!g.contains_node(0));
+        assert_eq!(g.local_items(), vec![(0, 1), (1, 0)]);
+        assert_eq!(g.block_size(2), None);
+        assert!(g.side.is_none());
+        let mut indexed = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+        assert_eq!(indexed.encode().unwrap(), g.encode().unwrap());
+        for addr in 3..32 {
+            g.register_node(true, NodeKind::Block, addr, 4, false, 0);
+            indexed.register_node(true, NodeKind::Block, addr, 4, false, 0);
+        }
+        assert_eq!(indexed.encode().unwrap(), g.encode().unwrap());
+        assert!(
+            g.side
+                .as_ref()
+                .is_some_and(|s| s.addr_index.get().is_some_and(|a| a.len() == 32))
+        );
+        assert_eq!(g.block_node_at(1), Some(0));
+        assert_eq!(g.local_at(0), Some(1));
+        assert_eq!(g.block_size(2), None);
     }
 
     #[test]
@@ -2285,6 +3373,55 @@ mod tests {
     }
 
     #[test]
+    fn hub_promotion_survives_shrink_and_reinsertion() {
+        let mut g = FunctionGraph::new(1);
+        let src = g.add_node(NodeKind::Block, 1, 4, false, 0).0;
+        let mut dst = Vec::new();
+        for i in 0..=HUB_MIN_DEGREE {
+            let n = g.add_node(NodeKind::Block, 10 + i as u64, 4, false, 0).0;
+            dst.push(n);
+            assert!(
+                g.add_edge(
+                    src,
+                    n,
+                    EdgeKind::Transition,
+                    PRESENT_TYPE,
+                    false,
+                    None,
+                    None,
+                    false
+                )
+                .unwrap()
+            );
+            assert_eq!(g.nodes[src as usize].is_hub(), i == HUB_MIN_DEGREE);
+        }
+        for &n in &dst {
+            assert!(g.remove_edge(src, n));
+            assert!(!g.has_edge(src, n));
+        }
+        for &n in dst.iter().rev() {
+            assert!(
+                g.add_edge(
+                    src,
+                    n,
+                    EdgeKind::Transition,
+                    PRESENT_TYPE,
+                    false,
+                    None,
+                    None,
+                    false
+                )
+                .unwrap()
+            );
+            assert!(g.has_edge(src, n));
+        }
+        assert_eq!(
+            g.successors(src).unwrap(),
+            dst.into_iter().rev().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn add_edge_merges_like_networkx() {
         let mut g = FunctionGraph::new(0);
         let (a, _) = g.add_node(NodeKind::Block, 0, 1, false, 0);
@@ -2311,7 +3448,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let e = g.slot(a, b).unwrap().edge();
+        let e = g.slot(a, b).unwrap().edge(&g);
         assert_eq!(e.kind, EdgeKind::Transition);
         assert!(!e.outside);
         assert_eq!(e.ins_addr, Some(7));
@@ -2384,5 +3521,181 @@ mod tests {
         assert_eq!(g.nodes(), vec![a]);
         assert_eq!(g.local_at(0x12), Some(b));
         assert_eq!(g.out_degree(a).unwrap(), 0);
+    }
+    #[test]
+    fn streamed_records_need_no_index_until_queried() {
+        let mut g = FunctionGraph::new(0);
+        for i in 0..32 {
+            g.register_new_local(i, 1);
+            g.register_new_call(i, 0, None);
+        }
+        let side = g.side.as_ref().unwrap();
+        assert!(side.call_index.get().is_none());
+        assert!(side.addr_index.get().is_none());
+        assert_eq!(g.call_site_pos(13), Some(13));
+        assert_eq!(g.addr_rec(24), Some(24));
+        for i in 32..65 {
+            g.register_new_local(i, 1);
+            g.register_new_call(i, 0, None);
+            assert_eq!(g.call_site_pos(i), Some(i as usize));
+            assert_eq!(g.addr_rec(i), Some(i as usize));
+        }
+        let copy = g.clone();
+        assert_eq!(copy.local_at(64), Some(64));
+        assert_eq!(copy.call_site_pos(64), Some(64));
+    }
+
+    #[test]
+    fn derived_addresses_expand_without_changing_order_or_size() {
+        let base = 0x1234;
+        let mut g = FunctionGraph::new(base);
+        g.register_new_local(base, 7);
+        let callee = g.add_node(NodeKind::Func, 0x9000, 0, false, 0);
+        let delayed = g.add_node(NodeKind::Block, base + 7, 4, false, 0);
+        assert_eq!(g.block_size(base + 7), None);
+        for i in 1..32 {
+            g.register_new_local(base + 16 * i, 2);
+        }
+        assert_eq!(g.addr_rec(0x9000), Some(callee.0 as usize));
+        assert_eq!(
+            g.register_node(true, NodeKind::Block, base + 7, 4, false, 0),
+            (delayed.0, false, true, true)
+        );
+        assert_eq!(g.local_items().last(), Some(&(base + 7, delayed.0)));
+        assert_eq!(g.local_size(), 73);
+        assert_eq!(g.block_node_at(0x9000), None);
+        assert!(g.addrs.is_empty());
+        let expected = g.encode().unwrap();
+        let mut buf = Vec::new();
+        assert!(GraphEncoder::default().spill(&g, &mut buf).unwrap());
+        GraphEncoder::expand_spill(&mut buf).unwrap();
+        assert_eq!(expected, buf);
+        let mut expanded = g.clone();
+        expanded.materialize_addrs();
+        assert_eq!(expanded.encode().unwrap(), expected);
+        for graph in [&mut expanded, &mut g] {
+            graph.set_block_size(base + 7, u32::MAX);
+            graph.set_block_node_at(base, delayed.0).unwrap();
+            graph.set_local_at(0xbeef, callee.0).unwrap();
+            assert_eq!(graph.local_size(), u64::from(u32::MAX) + 69);
+            assert_eq!(graph.local_at(0xbeef), Some(callee.0));
+            assert_eq!(graph.block_node_at(base), Some(delayed.0));
+            assert_eq!(
+                graph.find_node(NodeKind::Func, 0x9000, 0, false),
+                Some(callee.0)
+            );
+        }
+        assert_eq!(expanded.encode().unwrap(), g.encode().unwrap());
+    }
+
+    #[test]
+    fn discovered_blocks_use_the_same_ids_and_wire_records() {
+        let mut fresh = FunctionGraph::new(0x1000);
+        let mut normal = fresh.clone();
+        for i in 0..40 {
+            let addr = 0x1000 + i * 256;
+            let size = (i % 17) as u32;
+            let id = fresh.register_new_local(addr, size);
+            assert_eq!(
+                id,
+                normal
+                    .register_node(true, NodeKind::Block, addr, size, false, 0)
+                    .0
+            );
+            if i == 20 {
+                for g in [&mut fresh, &mut normal] {
+                    g.add_node(NodeKind::Func, 0x1000, 0, false, 0);
+                }
+            }
+            assert_eq!(fresh.local_items(), normal.local_items());
+            assert_eq!(fresh.encode().unwrap(), normal.encode().unwrap());
+        }
+    }
+
+    #[test]
+    fn call_site_offsets_preserve_full_width_values_and_order() {
+        let base = 0x1_0000_0000;
+        let mut g = FunctionGraph::new(base);
+        let boundary = base - (1_u64 << 31);
+        let mut expected = vec![
+            (0, None, Some(u64::MAX)),
+            (base + 4, Some(boundary), Some(base + 6)),
+            (boundary, Some(base), None),
+            (base - 1, Some(base + (1_u64 << 31)), Some(boundary)),
+            (u64::MAX, Some(0), None),
+        ];
+        expected.extend((1..=24).map(|n| (base + n * 16, Some(base - n), None)));
+        for &(a, t, r) in &expected {
+            g.add_call_site(a, t, r);
+        }
+        // Replace a far record with a near one while the index exists,
+        // then promote a different entry without changing its order.
+        assert_eq!(
+            g.call_site(base + 4),
+            Some((Some(boundary), Some(base + 6)))
+        );
+        g.add_call_site(base + 4, Some(base), None);
+        expected[1] = (base + 4, Some(base), None);
+        g.add_call_site(boundary, None, Some(boundary));
+        expected[2] = (boundary, None, Some(boundary));
+        let restored = FunctionGraph::decode(&g.encode().unwrap()).unwrap();
+        for graph in [&g, &restored] {
+            assert_eq!(graph.call_sites(), expected);
+            for &(addr, target, ret) in &expected {
+                assert_eq!(graph.call_site(addr), Some((target, ret)));
+            }
+            assert_eq!(
+                graph.call_site_addrs(),
+                expected.iter().map(|r| r.0).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn private_spill_preserves_wire_order_and_full_width_values() {
+        let mut encoder = GraphEncoder::default();
+        let mut buf = Vec::new();
+        let mut check = |g: &FunctionGraph, packed: bool| {
+            assert_eq!(encoder.spill(g, &mut buf).unwrap(), packed);
+            if packed {
+                GraphEncoder::expand_spill(&mut buf).unwrap();
+            }
+            assert_eq!(buf, g.encode().unwrap());
+        };
+        for base in [0, 1 << 63, u64::MAX - 5] {
+            let mut g = FunctionGraph::new(base);
+            let a = g.register_new_local(base, 4);
+            let f = g
+                .add_node(NodeKind::Func, base.wrapping_sub(8), 0, false, 0)
+                .0;
+            let b = g
+                .register_node(true, NodeKind::Block, base.wrapping_add(6), 8, false, 0)
+                .0;
+            for (u, v, ins) in [(a, f, Some(u64::MAX)), (a, b, Some(0)), (f, b, None)] {
+                g.add_edge(
+                    u,
+                    v,
+                    EdgeKind::Call,
+                    PRESENT_TYPE | PRESENT_INS_ADDR | PRESENT_STMT_IDX,
+                    true,
+                    ins,
+                    Some(i64::MIN),
+                    false,
+                )
+                .unwrap();
+            }
+            g.add_call_site(base, Some(0), Some(u64::MAX));
+            g.add_call_site(base.wrapping_sub(5), None, Some(base));
+            check(&g, true);
+            g.set_local_at(base.wrapping_sub(8), f).unwrap();
+            g.set_block_node_at(base, b).unwrap();
+            check(&g, true);
+            let alias = g.add_node(NodeKind::Hook, base, 1, true, -1).0;
+            check(&g, true);
+            g.remove_node(alias).unwrap();
+            check(&g, false);
+            g.set_node_bytes(a, &[1, 2, 3, 4]).unwrap();
+            check(&g, false);
+        }
     }
 }

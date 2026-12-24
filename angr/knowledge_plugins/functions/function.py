@@ -361,7 +361,17 @@ class Function(FunctionCore, Serializable):
     _prototype_sources: dict[str, PrototypeSource] | None
     _prototypes_resolved: set[str] | None
     _prototype_ref_warned: set[str] | None
-    _info: FunctionInfo | None
+    # Bulk creation and deserialization own fresh dictionaries. Only a public
+    # .info access needs the dirty-tracking wrapper and its weak reference.
+    # The rebuild copies the frame flag before deriving x87 use from the
+    # new graph. Share these immutable combinations until .info is accessed.
+    _X86_INFO = {
+        (bp, x87): MappingProxyType({k: v for k, v in (("bp_as_gpr", bp), ("uses_x87_stack", x87)) if v is not None})
+        for bp in (None, False, True)
+        for x87 in (None, False, True)
+        if bp is not None or x87 is not None
+    }
+    _info: FunctionInfo | dict | MappingProxyType | None
     _node_objs: dict[int, CodeNode] | None
     _argument_registers: list[int] | None
     _argument_stack_variables: list[int] | None
@@ -526,7 +536,16 @@ class Function(FunctionCore, Serializable):
             func._init_derived(r.name, r.syscall, r.is_simprocedure, r.binary_name, r.is_plt, r.returning)
             func._init_prototype_and_calling_convention()
             if r.info:
-                func.info.data = dict(r.info)
+                bp = r.info.get("bp_as_gpr")
+                x87 = r.info.get("uses_x87_stack")
+                if (bp is None or type(bp) is bool) and (x87 is None or type(x87) is bool):
+                    shared = cls._X86_INFO.get((bp, x87))
+                    if shared is not None and tuple(r.info) == tuple(shared):
+                        func._info = shared
+                    else:
+                        func._info = dict(r.info)
+                else:
+                    func._info = dict(r.info)
             if r.normalized:
                 func.normalized = True
         return funcs
@@ -1012,14 +1031,20 @@ class Function(FunctionCore, Serializable):
     @property
     def info(self) -> FunctionInfo:
         info = self._info
-        if info is None:
-            info = self._info = FunctionInfo(self)
-        return info
+        if isinstance(info, FunctionInfo):
+            return info
+        wrapper = FunctionInfo(self)
+        if info is not None:
+            wrapper.data = info.copy() if isinstance(info, MappingProxyType) else info
+        self._info = wrapper
+        return wrapper
 
     def _info_data(self) -> Mapping[str, Any]:
         """The info dict, without creating a FunctionInfo for a function that has none."""
         info = self._info
-        return _NO_INFO if info is None else info.data
+        if info is None:
+            return _NO_INFO
+        return info.data if isinstance(info, FunctionInfo) else info
 
     @info.setter
     @dirty_func
@@ -1826,8 +1851,10 @@ class Function(FunctionCore, Serializable):
         for k in ("_argument_registers", "_argument_stack_variables"):
             if d[k] is None:
                 d[k] = []
-        if d["_info"] is None:
+        if not isinstance(d["_info"], FunctionInfo):
             d["_info"] = FunctionInfo(self)
+            if self._info is not None:
+                d["_info"].data = dict(self._info_data())
         return d
 
     @property
@@ -1836,8 +1863,8 @@ class Function(FunctionCore, Serializable):
 
     def has_endpoints(self) -> bool:
         """``len(self.endpoints) > 0``, without creating CodeNode objects."""
-        graph = self._graph
-        return any(graph.endpoints(kind) for kind in _ENDPOINT_SORTS)
+        assert self._graph is not None
+        return self._graph.has_any_endpoint()
 
     @property
     def endpoints_with_type(self) -> defaultdict[str, set[CodeNode]]:
@@ -2394,6 +2421,22 @@ class Function(FunctionCore, Serializable):
                     data = graph.edge_data(src, dst) or {}
                     out.append((graph.node_addr(src), graph.node_addr(dst), data.get("ins_addr")))
         return out
+
+    def _can_finalize_calls(self) -> bool:
+        """Use the object API when materialized views need to be kept in sync."""
+        return (
+            self._transition_graph is None
+            and self._node_objs is None
+            and self._block_addrs_cache is None
+            and self._function_manager is not None
+        )
+
+    def _calls_changed(self, resized: bool) -> None:
+        self.mark_dirty()
+        self._local_transition_graph = None
+        if resized:
+            self._block_ranges = None
+            self.update_func_block_count()
 
     def unconfirmed_fakeret_edges(self) -> list[tuple[CodeNode, CodeNode]]:
         """
@@ -3102,7 +3145,12 @@ class Function(FunctionCore, Serializable):
         func._prototype_libname = self._prototype_libname
         func._returning = self._returning
         func._is_alignment = self.is_alignment
-        func._info = None if self._info is None else self._info.copy(func)
+        if isinstance(self._info, MappingProxyType):
+            func._info = self._info
+        elif isinstance(self._info, dict):
+            func._info = self._info.copy()
+        else:
+            func._info = None if self._info is None else self._info.copy(func)
         func._tags = self._tags
         func._dirty = self._dirty
 
@@ -3144,7 +3192,11 @@ class Function(FunctionCore, Serializable):
         if self._prototypes_resolved is not None:
             func._prototypes_resolved = set(self._prototypes_resolved)
         func._returning = self._returning
-        if self._info is not None:
+        if isinstance(self._info, MappingProxyType):
+            func._info = self._info
+        elif isinstance(self._info, dict):
+            func._info = self._info.copy()
+        elif self._info is not None:
             func._info = self._info.copy(func)
         func._tags = self._tags
         if self._argument_registers is not None:

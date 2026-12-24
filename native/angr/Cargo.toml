@@ -20,6 +20,7 @@ clarirs-vsa = { path = "../clarirs-vsa" }
 clarirs-z3 = { path = "../clarirs-z3" }
 dashmap = "6.2.1"
 log = "0.4.32"
+memchr = "2"
 thiserror = { workspace = true }
 icicle-fuzzing = { git = "https://github.com/angr/icicle-emu.git", rev = "be06123e33fb5270f5adcd8c0cbe5c725b03d4f2" }
 icicle-vm = { git = "https://github.com/angr/icicle-emu.git", rev = "be06123e33fb5270f5adcd8c0cbe5c725b03d4f2" }
@@ -29,6 +30,7 @@ pcode = { git = "https://github.com/angr/icicle-emu.git", rev = "be06123e33fb527
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+prost = "0.14"
 pyo3 = { version = "0.30.1", features = [
     "abi3-py312",
     "py-clone",
@@ -36,14 +38,23 @@ pyo3 = { version = "0.30.1", features = [
     "indexmap",
 ] }
 rangemap = "1.7.1"
+rayon = "1.12"
 regex = "1.11"
 send_wrapper = "0.6.0"
 strum = { version = "0.28", features = ["derive"] }
 indexmap = { version = "2.14", features = ["serde"] }
 fixedbitset = "0.5"
+hashbrown = { version = "0.17", default-features = false }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 rustc-hash = "2"
+smallvec = "1.16"
 target-lexicon = "0.13.5"
+
+bytemuck = { version = "1", features = ["derive"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc = { version = "0.1.52", features = ["local_dynamic_tls"] }
 
 [dev-dependencies]
 petgraph = { version = "0.8.3", default-features = false, features = ["stable_graph"] }

@@ -10,17 +10,20 @@
 //! (see `ailment::vex_ffi`), so there is no link-time dependency.
 
 use std::ffi::c_int;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyTuple};
+use smallvec::SmallVec;
 
 use crate::ailment::vex_ffi::{
     self, ICO_U1, ICO_U8, ICO_U16, ICO_U32, ICO_U64, IEX_CONST, IEX_RDTMP, IRConst, IRSB, IST_EXIT,
     JumpKind, VexArchInfo, VexCacheInfo,
 };
+
+pub(crate) mod prefetch;
 
 pub const MAX_EXITS: usize = 400;
 pub const MAX_DATA_REFS: usize = 2000;
@@ -32,11 +35,15 @@ pub const VEX_IRSB_MAX_SIZE: u32 = 400;
 pub const VEX_MAX_INSTRUCTIONS: u32 = 99;
 pub const VEX_MAX_BYTES: u32 = 5000;
 
+/// Size, jumpkind, no-op flag, IMarks-only flag and single-instruction jump target.
+type FactoryBlock = (u32, &'static str, bool, bool, Option<u64>);
+
 pub const IJK_INVALID: u32 = JumpKind::Invalid as u32;
 pub const IJK_BORING: u32 = JumpKind::Boring as u32;
 pub const IJK_CALL: u32 = JumpKind::Call as u32;
 pub const IJK_RET: u32 = JumpKind::Ret as u32;
 pub const IJK_NODECODE: u32 = JumpKind::NoDecode as u32;
+pub const IJK_SIGTRAP: u32 = JumpKind::SigTRAP as u32;
 pub const IJK_SIGFPE_INTDIV: u32 = JumpKind::SigFPEIntDiv as u32;
 
 /// `VexRegisterUpdates` values (pyvex.lifting.libvex.VexRegisterUpdates).
@@ -288,22 +295,26 @@ pub struct LiftSummary {
     pub next: NextExpr,
     #[pyo3(get)]
     pub is_noop_block: bool,
+    /// Only requested for post-analysis factory blocks.
+    pub(crate) only_imarks: bool,
     /// Whether the block reads or updates the x87 register stack (pyvex `IRSB.uses_x87_stack`).
     #[pyo3(get)]
     pub uses_x87_stack: bool,
     #[pyo3(get)]
     pub instructions: u32,
-    pub instruction_addresses: Vec<u64>,
-    #[pyo3(get, set)]
-    pub exits: Vec<Exit>,
+    // The scanner often consumes a summary on a different CPU than
+    // the worker that lifted it. Keep common short blocks in one allocation.
+    pub instruction_addresses: SmallVec<[u64; 6]>,
+    pub exits: SmallVec<[Exit; 1]>,
     #[pyo3(get)]
     pub default_exit_target: Option<u64>,
-    #[pyo3(get, set)]
-    pub data_refs: Vec<DataRef>,
+    pub data_refs: SmallVec<[DataRef; 2]>,
     #[pyo3(get)]
     pub const_vals: Vec<ConstVal>,
     /// The MIPS32 $gp prologue scan, when the lift asked for it.
-    pub mips_gp: Option<MipsGpScan>,
+    pub mips_gp: Option<Box<MipsGpScan>>,
+    /// Only the scan's live references and exit value are present.
+    pub(crate) projected: bool,
 }
 
 /// What `CFGFast._mips_determine_function_gp` reads from a MIPS32 block's statements.
@@ -373,24 +384,26 @@ impl LiftSummary {
     /// The conditional successors of the block, exactly as the statement-less branch of `CFGFast._scan_irsb`
     /// derives them: delay-slot attribution of the branch instruction, and division-fault and VEX-artifact exits
     /// dropped.
-    pub fn conditional_successors(&self, branch_delay_slot: bool, is_arm: bool) -> Vec<Successor> {
-        let mut out = Vec::with_capacity(self.exits.len());
-        for e in &self.exits {
+    pub fn conditional_successors(
+        &self,
+        branch_delay_slot: bool,
+        is_arm: bool,
+    ) -> impl Iterator<Item = Successor> + '_ {
+        self.exits.iter().filter_map(move |e| {
             if Self::is_division_fault_exit(is_arm, e) {
-                continue;
+                return None;
             }
             let branch_ins_addr = self.exit_branch_ins_addr(branch_delay_slot, e.ins_addr);
             if self.is_branch_vex_artifact_only(branch_delay_slot, branch_ins_addr, e) {
-                continue;
+                return None;
             }
-            out.push(Successor {
+            Some(Successor {
                 stmt_idx: e.stmt_idx,
                 ins_addr: branch_ins_addr,
                 dst: e.dst,
                 jumpkind: e.jumpkind,
-            });
-        }
-        out
+            })
+        })
     }
 }
 
@@ -410,7 +423,7 @@ impl LiftSummary {
 
     /// The default exit target when it is a constant, else None.
     #[getter]
-    fn next(&self) -> Option<u64> {
+    pub(crate) fn next(&self) -> Option<u64> {
         match self.next {
             NextExpr::Const(v) => Some(v),
             _ => None,
@@ -438,7 +451,27 @@ impl LiftSummary {
 
     #[setter]
     fn set_instruction_addresses(&mut self, addrs: Vec<u64>) {
-        self.instruction_addresses = addrs;
+        self.instruction_addresses = addrs.into();
+    }
+
+    #[getter]
+    fn exits(&self) -> Vec<Exit> {
+        self.exits.to_vec()
+    }
+
+    #[setter]
+    fn set_exits(&mut self, exits: Vec<Exit>) {
+        self.exits = exits.into();
+    }
+
+    #[getter]
+    fn data_refs(&self) -> Vec<DataRef> {
+        self.data_refs.to_vec()
+    }
+
+    #[setter]
+    fn set_data_refs(&mut self, refs: Vec<DataRef>) {
+        self.data_refs = refs.into();
     }
 
     /// pyvex `IRSB.exit_statements` shape: (ins_addr, stmt_idx, Exit) per conditional exit.
@@ -471,7 +504,6 @@ impl LiftSummary {
         is_arm: bool,
     ) -> Vec<(i32, u64, u64, &'static str)> {
         self.conditional_successors(branch_delay_slot, is_arm)
-            .into_iter()
             .map(|s| (s.stmt_idx, s.ins_addr, s.dst, jumpkind_name(s.jumpkind)))
             .collect()
     }
@@ -549,6 +581,21 @@ pub struct LiftOptions {
 }
 
 impl LiftOptions {
+    /// A post-analysis factory block (cross-instruction optimizations on),
+    /// or CFGFast._lift for the bad-function check (optimizations off).
+    pub fn post(cross_insn_opt: bool) -> Self {
+        Self {
+            opt_level: 1,
+            traceflags: 0,
+            strict_block_end: false,
+            collect_data_refs: false,
+            load_from_ro_regions: false,
+            const_prop: false,
+            cross_insn_opt,
+            max_inst: VEX_MAX_INSTRUCTIONS,
+        }
+    }
+
     /// What `CFGFast._generate_cfgnode` passes through `CFGFast._lift`.
     pub fn cfgfast_main(const_prop: bool) -> Self {
         LiftOptions {
@@ -662,6 +709,15 @@ impl Backer {
     fn ptr(&self) -> Option<*const u8> {
         self.buf.as_ref().map(|b| b.buf_ptr() as *const u8)
     }
+
+    fn bytes(&self, offset: usize, n: usize) -> Option<&[u8]> {
+        if offset.checked_add(n)? > self.len {
+            return None;
+        }
+        let ptr = self.ptr()?;
+        // The backer owns the buffer for the lifetime of the returned slice.
+        Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), n) })
+    }
 }
 
 /// The lifter core: the arch, the backer table and the `vex_lift` call. Usable from Rust directly.
@@ -695,12 +751,7 @@ impl LifterCore {
     /// `ClemoryReadOnlyView.load(addr, n)` for the single-backer case; None when it would read across backers.
     pub fn load(&self, addr: u64, n: usize) -> Option<&[u8]> {
         let b = self.find_backer(addr)?;
-        let offset = (addr - b.start) as usize;
-        if n > b.len - offset {
-            return None;
-        }
-        let ptr = b.ptr()?;
-        Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), n) })
+        b.bytes((addr - b.start) as usize, n)
     }
 
     /// Lift the block at `addr` (THUMB bit allowed on ARM) with at most `max_size` bytes, the way
@@ -716,7 +767,56 @@ impl LifterCore {
         opts: &LiftOptions,
     ) -> Result<LiftSummary, Fallback> {
         let (r, insn_addr) = self.raw_lift(addr, max_size, initial_regs, opts)?;
-        unsafe { summarize(r, insn_addr) }
+        unsafe { summarize(r, insn_addr, false) }
+    }
+
+    /// PyVEX retries a partial NoDecode with statements and then tries to
+    /// extend it with a fresh block. Reuse the retry only when VEX
+    /// rejects the suffix. The caller must rule out other lifters.
+    pub(crate) fn retry_partial_amd64(
+        &self,
+        addr: u64,
+        distance: i64,
+        opts: &LiftOptions,
+    ) -> Option<Box<LiftSummary>> {
+        let bytes = self.load(addr, usize::try_from(distance).ok()? + 16)?;
+        let mut retry = LiftOptions {
+            cross_insn_opt: true,
+            ..*opts
+        };
+        let (r, _) = self.raw_lift(addr, distance, &[], &retry).ok()?;
+        // SAFETY: caller holds the VEX lock. Copy the whole retry before
+        // the suffix lift overwrites the result. Leave conditional exits
+        // to PyVEX, which enumerates them from the full statement list.
+        let summary = unsafe { read_summary(r, addr, false, true).ok()? };
+        let size = summary.size as usize;
+        let insts = summary.instructions;
+        if summary.jumpkind != IJK_NODECODE
+            || !summary.exits.is_empty()
+            || !matches!(summary.next, NextExpr::Const(t) if Some(t) == addr.checked_add(size as u64))
+        {
+            return None;
+        }
+        if size + 2 > distance as usize
+            || insts >= retry.max_inst
+            || bytes[..size].ends_with(&[0x0f, 0x0b])
+        {
+            return None;
+        }
+        let prefix = [bytes[size], bytes[size + 1]];
+        // Keep the special handling of UD0, UD1 and UD2 on the object path.
+        if matches!(prefix, [0x0f, 0xff | 0xb9 | 0x0b]) {
+            return None;
+        }
+        retry.max_inst -= insts;
+        let suffix = addr.checked_add(size as u64)?;
+        if !matches!(
+            self.lift_block(suffix, distance - size as i64, &[], &retry),
+            Err(Fallback::NoInstructions)
+        ) {
+            return None;
+        }
+        Some(Box::new(summary))
     }
 
     /// [`Self::lift_block`] plus `mips32_gp_scan` with `mips_gp` = ($gp offset, $t9 offset, function address).
@@ -729,8 +829,10 @@ impl LifterCore {
         mips_gp: (i32, i32, u64),
     ) -> Result<LiftSummary, Fallback> {
         let (r, insn_addr) = self.raw_lift(addr, max_size, initial_regs, opts)?;
-        let mut summary = unsafe { summarize(r, insn_addr) }?;
-        summary.mips_gp = Some(unsafe { mips32_gp_scan(r, mips_gp.0, mips_gp.1, mips_gp.2) });
+        let mut summary = unsafe { summarize(r, insn_addr, false) }?;
+        summary.mips_gp = Some(Box::new(unsafe {
+            mips32_gp_scan(r, mips_gp.0, mips_gp.1, mips_gp.2)
+        }));
         Ok(summary)
     }
 
@@ -778,12 +880,6 @@ impl LifterCore {
             Some(copy) => unsafe { copy.as_ptr().add(thumb as usize) },
             None => unsafe { base.add(bytes_offset as usize) },
         };
-        let px_control = if opts.cross_insn_opt {
-            PX_UNWINDREGS_AT_MEM_ACCESS
-        } else {
-            PX_LD_ALLREGS_AT_EACH_INSN
-        };
-
         if !initial_regs.is_empty() {
             let reg = vex_ffi::register_initial_register_value_fn().ok_or(Fallback::NoSymbols)?;
             for &(off, sz, val) in initial_regs {
@@ -791,22 +887,15 @@ impl LifterCore {
             }
         }
         let lift_r = unsafe {
-            lift(
+            invoke(
+                lift,
                 self.guest,
-                self.archinfo.to_ffi(),
+                self.archinfo,
                 insn_start,
                 insn_addr,
-                opts.max_inst.min(VEX_MAX_INSTRUCTIONS),
                 max_bytes,
-                opts.opt_level,
-                opts.traceflags,
-                1,
-                opts.strict_block_end as c_int,
-                opts.collect_data_refs as c_int,
-                opts.load_from_ro_regions as c_int,
-                opts.const_prop as c_int,
-                px_control,
                 bytes_offset,
+                opts,
             )
         };
         if !initial_regs.is_empty()
@@ -822,6 +911,47 @@ impl LifterCore {
     }
 }
 
+/// # Safety
+/// The caller owns exclusive access to the libVEX instance behind `lift`,
+/// and supplies a live instruction window with the indicated lookback.
+#[expect(clippy::too_many_arguments)]
+unsafe fn invoke(
+    lift: vex_ffi::VexLiftFn,
+    guest: u32,
+    archinfo: ArchInfo,
+    insn_start: *const u8,
+    insn_addr: u64,
+    max_bytes: u32,
+    bytes_offset: u32,
+    opts: &LiftOptions,
+) -> *mut vex_ffi::VEXLiftResultHead {
+    let px_control = if opts.cross_insn_opt {
+        PX_UNWINDREGS_AT_MEM_ACCESS
+    } else {
+        PX_LD_ALLREGS_AT_EACH_INSN
+    };
+
+    unsafe {
+        lift(
+            guest,
+            archinfo.to_ffi(),
+            insn_start,
+            insn_addr,
+            opts.max_inst.min(VEX_MAX_INSTRUCTIONS),
+            max_bytes,
+            opts.opt_level,
+            opts.traceflags,
+            1,
+            opts.strict_block_end as c_int,
+            opts.collect_data_refs as c_int,
+            opts.load_from_ro_regions as c_int,
+            opts.const_prop as c_int,
+            px_control,
+            bytes_offset,
+        )
+    }
+}
+
 /// Read the C result into an owned summary. Must run before the next `vex_lift`.
 ///
 /// # Safety
@@ -829,6 +959,19 @@ impl LifterCore {
 pub(crate) unsafe fn summarize(
     r: *const VEXLiftResult,
     addr: u64,
+    inspect_statements: bool,
+) -> Result<LiftSummary, Fallback> {
+    // SAFETY: same lifetime as the input to summarize.
+    unsafe { read_summary(r, addr, inspect_statements, false) }
+}
+
+/// # Safety
+/// The same as [`summarize`]. Only the guarded AMD64 retry accepts a partial block.
+unsafe fn read_summary(
+    r: *const VEXLiftResult,
+    addr: u64,
+    inspect_statements: bool,
+    allow_partial: bool,
 ) -> Result<LiftSummary, Fallback> {
     let r = unsafe { &*r };
     let size = r.size;
@@ -856,7 +999,7 @@ pub(crate) unsafe fn summarize(
             _ => NextExpr::Other,
         }
     };
-    if jumpkind == IJK_NODECODE {
+    if jumpkind == IJK_NODECODE && !allow_partial {
         // pyvex.lift: only a NoDecode whose next is a constant other than the fall-through address is returned
         // as-is (an intentional NoDecode such as ud2); otherwise it re-lifts with statements and merges blocks.
         match next {
@@ -866,9 +1009,9 @@ pub(crate) unsafe fn summarize(
     }
 
     let insts = r.insts.max(0) as usize;
-    let instruction_addresses: Vec<u64> = r.inst_addrs[..insts.min(MAX_INST_ADDRS)].to_vec();
+    let instruction_addresses = SmallVec::from_slice(&r.inst_addrs[..insts.min(MAX_INST_ADDRS)]);
 
-    let mut exits = Vec::with_capacity(r.exit_count.max(0) as usize);
+    let mut exits = SmallVec::with_capacity(r.exit_count.max(0) as usize);
     for ex in &r.exits[..r.exit_count.max(0) as usize] {
         let stmt = unsafe { &*ex.stmt };
         if stmt.tag != IST_EXIT {
@@ -888,8 +1031,7 @@ pub(crate) unsafe fn summarize(
         });
     }
 
-    let data_refs: Vec<DataRef> = r.data_refs
-        [..(r.data_ref_count.max(0) as usize).min(MAX_DATA_REFS)]
+    let data_refs = r.data_refs[..(r.data_ref_count.max(0) as usize).min(MAX_DATA_REFS)]
         .iter()
         .map(|d| DataRef {
             data_addr: d.data_addr,
@@ -915,6 +1057,10 @@ pub(crate) unsafe fn summarize(
         jumpkind,
         next,
         is_noop_block: r.is_noop_block != 0,
+        // SAFETY: each used statement belongs to the live IRSB.
+        only_imarks: inspect_statements
+            && (0..irsb.stmts_used.max(0) as usize)
+                .all(|i| unsafe { (**irsb.stmts.add(i)).tag == vex_ffi::IST_IMARK }),
         uses_x87_stack: r.uses_x87_stack != 0,
         instructions: r.insts.max(0) as u32,
         instruction_addresses,
@@ -923,6 +1069,7 @@ pub(crate) unsafe fn summarize(
         data_refs,
         const_vals,
         mips_gp: None,
+        projected: false,
     })
 }
 
@@ -1070,7 +1217,7 @@ impl Drop for LibvexLock<'_, '_> {
 /// Lifts CFGFast's main-scan blocks straight from the loader backers into [`LiftSummary`] objects.
 #[pyclass(name = "VexLifter", module = "angr.rustylib.vexlift")]
 pub struct VexLifter {
-    pub core: LifterCore,
+    pub core: Arc<LifterCore>,
     /// pyvex's `_libvex_lock`, held around every `vex_lift`.
     pub(crate) lock: Py<PyAny>,
     last_fallback: Option<Fallback>,
@@ -1121,12 +1268,12 @@ impl VexLifter {
             ));
         }
         Ok(VexLifter {
-            core: LifterCore {
+            core: Arc::new(LifterCore {
                 guest,
                 archinfo,
                 is_arm,
                 backers: table,
-            },
+            }),
             lock,
             last_fallback: None,
         })
@@ -1169,16 +1316,7 @@ impl VexLifter {
     /// The jumpkind of `CFGBase._lift(addr).vex` (factory.block defaults: no strict block end, no data refs, no
     /// read-only loads), or None when the Python path must be taken.
     fn lift_jumpkind(&mut self, py: Python<'_>, addr: u64) -> PyResult<Option<&'static str>> {
-        let opts = LiftOptions {
-            opt_level: 1,
-            traceflags: 0,
-            strict_block_end: false,
-            collect_data_refs: false,
-            load_from_ro_regions: false,
-            const_prop: false,
-            cross_insn_opt: false,
-            max_inst: VEX_MAX_INSTRUCTIONS,
-        };
+        let opts = LiftOptions::post(false);
         let result = {
             let _lock = LibvexLock::acquire(self.lock.bind(py))?;
             self.core
@@ -1194,6 +1332,52 @@ impl VexLifter {
                 Ok(None)
             }
         }
+    }
+
+    /// The default factory block uses cross-instruction optimization and
+    /// stops before a hook. Read just the fields used by CFG recovery, and
+    /// leave partial decoding and re-lifting at stop points to the factory.
+    pub(crate) fn block_info(
+        &self,
+        py: Python<'_>,
+        addr: u64,
+        max_size: i64,
+        hooks: &Bound<'_, PyDict>,
+    ) -> PyResult<Option<FactoryBlock>> {
+        let opts = LiftOptions::post(true);
+        let lock = self.lock.bind(py);
+        lock.call_method0("acquire")?;
+        let result = self
+            .core
+            .raw_lift(addr, max_size, &[], &opts)
+            .and_then(|(r, a)| {
+                // SAFETY: pyvex's lock is held until all data has been copied.
+                // summarize rejects null IRSBs and partial NoDecode results.
+                unsafe { summarize(r, a, true) }
+            });
+        lock.call_method0("release")?;
+        let Ok(s) = result else {
+            return Ok(None);
+        };
+        if !hooks.is_empty() {
+            for &a in s.instruction_addresses.iter().skip(1) {
+                if hooks.contains(a)? || (self.core.is_arm && hooks.contains(a & !1)?) {
+                    return Ok(None);
+                }
+            }
+        }
+        let target = if s.jumpkind == IJK_BORING && s.instruction_addresses.len() == 1 {
+            s.next()
+        } else {
+            None
+        };
+        Ok(Some((
+            s.size,
+            jumpkind_name(s.jumpkind),
+            s.is_noop_block,
+            s.only_imarks,
+            target,
+        )))
     }
 
     /// `factory.block(addr, size=max_size, opt_level=..., cross_insn_opt=..., extra_stop_points=...).vex` as a
@@ -1329,7 +1513,18 @@ impl DataRefWindows {
     /// Returns None if libpyvex does not support data reference windows or does not take every window. No window
     /// is registered in that case.
     pub(crate) fn register(windows: &[(u64, u64)]) -> Option<Self> {
-        let (register, deregister_all) = vex_ffi::data_ref_window_fns()?;
+        Self::register_with(windows, vex_ffi::data_ref_window_fns()?)
+    }
+
+    /// Each VEX instance has its own registration table. Use the matching
+    /// register/clear functions, including on partial registration failure.
+    fn register_with(
+        windows: &[(u64, u64)],
+        (register, deregister_all): (
+            vex_ffi::RegisterDataRefWindowFn,
+            vex_ffi::DeregisterAllDataRefWindowsFn,
+        ),
+    ) -> Option<Self> {
         let registered = Self(deregister_all);
         windows
             .iter()
@@ -1344,7 +1539,7 @@ impl Drop for DataRefWindows {
     }
 }
 
-/// Buffers registered as read-only regions, kept alive until deregistration (pyvex's `_ro_region_cdata_cache`).
+/// Legacy pyvex has one process-wide registration table.
 static RO_REGION_BUFFERS: Mutex<Vec<PyBuffer<u8>>> = Mutex::new(Vec::new());
 
 /// libpyvex `register_readonly_region(start, size, content)`: `content` must support the buffer protocol and is
@@ -1357,6 +1552,14 @@ fn register_readonly_region(
     content: Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     vex_ffi::init_symbols(py);
+    if vex_ffi::thread_init_fn().is_some() {
+        // Share the calling thread's pinned buffers with Python. Another
+        // thread clearing its regions must not free our backing memory.
+        return py
+            .import("pyvex._pyvex")?
+            .call_method1("register_readonly_region", (start, size, content))?
+            .extract();
+    }
     let f = vex_ffi::register_readonly_region_fn()
         .ok_or_else(|| PyRuntimeError::new_err("libpyvex register_readonly_region not found"))?;
     let buf = PyBuffer::<u8>::get(&content)?;
@@ -1369,7 +1572,9 @@ fn register_readonly_region(
         return Err(PyValueError::new_err("size is larger than content"));
     }
     let ok = unsafe { f(start, size, buf.buf_ptr() as *const u8) } != 0;
-    RO_REGION_BUFFERS.lock().unwrap().push(buf);
+    if ok {
+        RO_REGION_BUFFERS.lock().unwrap().push(buf);
+    }
     Ok(ok)
 }
 
@@ -1377,6 +1582,11 @@ fn register_readonly_region(
 #[pyfunction]
 fn deregister_all_readonly_regions(py: Python<'_>) -> PyResult<()> {
     vex_ffi::init_symbols(py);
+    if vex_ffi::thread_init_fn().is_some() {
+        py.import("pyvex._pyvex")?
+            .call_method0("deregister_all_readonly_regions")?;
+        return Ok(());
+    }
     let f = vex_ffi::deregister_all_readonly_regions_fn().ok_or_else(|| {
         PyRuntimeError::new_err("libpyvex deregister_all_readonly_regions not found")
     })?;
