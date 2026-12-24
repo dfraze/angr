@@ -1,5 +1,3 @@
-use num_bigint::BigUint;
-use num_traits::Zero;
 use smallvec::SmallVec;
 
 use super::BitVec;
@@ -19,6 +17,13 @@ impl BitVec {
         }
 
         let extract_len = to - from + 1;
+        if from / 64 == to / 64 {
+            // A slice contained in one word only needs a shift and a mask.
+            return Ok(Self::from((
+                self.words[(from / 64) as usize] >> (from % 64),
+                extract_len,
+            )));
+        }
         let mut result = BitVec::zeros(extract_len);
 
         let mut remaining_bits = extract_len;
@@ -96,19 +101,25 @@ impl BitVec {
     }
 
     pub fn zero_extend(&self, additional_bits: u32) -> Result<BitVec, BitVecError> {
-        BitVec::from((0, additional_bits)).concat(self)
+        self.extend(additional_bits, 0)
     }
 
     pub fn sign_extend(&self, additional_bits: u32) -> Result<BitVec, BitVecError> {
-        let extension = if self.sign() {
-            BitVec::from((
-                (BigUint::from(1u8) << additional_bits) - 1u8,
-                additional_bits,
-            ))
-        } else {
-            BitVec::from((BigUint::zero(), additional_bits))
-        };
-        extension.concat(self)
+        self.extend(additional_bits, if self.sign() { u64::MAX } else { 0 })
+    }
+
+    fn extend(&self, additional_bits: u32, fill: u64) -> Result<Self, BitVecError> {
+        let length = self
+            .length
+            .checked_add(additional_bits)
+            .ok_or(BitVecError::ConversionError)?;
+        let mut words = SmallVec::with_capacity(length.div_ceil(64) as usize);
+        words.extend_from_slice(&self.words);
+        if let Some(last) = words.last_mut() {
+            *last |= fill & !self.final_word_mask();
+        }
+        words.resize(length.div_ceil(64) as usize, fill);
+        Self::new(words, length)
     }
 }
 
@@ -116,6 +127,50 @@ impl BitVec {
 mod tests {
     use crate::bitvec::BitVec;
     use crate::bitvec::BitVecError;
+
+    #[test]
+    fn extensions_and_slices_across_word_boundaries() -> Result<(), BitVecError> {
+        use num_bigint::BigUint;
+
+        for width in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 254] {
+            for value in [
+                BitVec::ones(width),
+                BitVec::from((0xabcde, width)),
+                BitVec::zeros(width),
+            ] {
+                for amount in [0, 1, 7, 63, 64, 65, 177] {
+                    let zero = value.zero_extend(amount)?;
+                    let sign = value.sign_extend(amount)?;
+                    let high = if value.sign() {
+                        ((BigUint::from(1u32) << amount) - 1u32) << width
+                    } else {
+                        BigUint::from(0u32)
+                    };
+                    assert_eq!(zero, BitVec::from((value.to_biguint(), width + amount)));
+                    assert_eq!(
+                        sign,
+                        BitVec::from((value.to_biguint() | high, width + amount))
+                    );
+                    for offset in [0, 5, 63, 64, 66, 128] {
+                        for bits in [1, 3, 32, 63, 64, 65] {
+                            if offset + bits <= sign.len() {
+                                let slice = sign.extract(offset, offset + bits - 1)?;
+                                assert_eq!(
+                                    slice,
+                                    BitVec::from((sign.to_biguint() >> offset, bits))
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            BitVec::ones(1).zero_extend(u32::MAX),
+            Err(BitVecError::ConversionError)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_concat() -> Result<(), BitVecError> {
