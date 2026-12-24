@@ -462,6 +462,14 @@ class Block(Serializable):
                 self._disassembly = self.capstone
         return self._disassembly
 
+    def _release_cached_disassembly(self) -> None:
+        """Release the Capstone view of a completed block, preserving its bytes and IR."""
+        cache = self._capstone
+        if type(cache) is CapstoneBlock and self._bytes is not None:
+            if self._disassembly is cache:
+                self._disassembly = None
+            self._capstone = None
+
     @property
     def capstone(self) -> CapstoneBlock:
         if self._capstone:

@@ -42,6 +42,27 @@ class TestVMDeobfuscationLift(unittest.TestCase):
         assert succ.addr == 0x1003
         assert succ.globals["cur_bbl"].addr == 0x1000
 
+    def test_saved_block_releases_temporary_view(self):
+        project = angr.load_shellcode(PLAIN, arch="amd64", load_address=0x1000)
+        project.vm_deobfuscation = True
+        engine = project.factory.default_engine
+        state = project.factory.blank_state(addr=0x1000)
+        make_block = engine._block_for_disassembly
+        captured = []
+
+        def capture(*args):
+            block = make_block(*args)
+            captured.append((block, block.disassembly))
+            return block
+
+        with mock.patch.object(engine, "_block_for_disassembly", side_effect=capture):
+            succ = project.factory.successors(state).all_successors[0]
+        saved = succ.globals["cur_bbl"]
+        assert saved is captured[0][0]
+        assert saved._disassembly is None
+        assert saved._capstone is None
+        assert str(saved.disassembly) == str(captured[0][1])
+
     def test_vm_deobfuscation_relifts_nodecode(self):
         succ, _ = _step(NODECODE, True)
         assert succ.addr == 0x1008

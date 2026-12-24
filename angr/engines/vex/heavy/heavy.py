@@ -186,6 +186,7 @@ class HeavyVEXMixin(SuccessorsEngine, ClaripyDataMixin, SimStateStorageMixin, VE
         addr = successors.addr
         self.state.scratch.bbl_addr = addr
 
+        disassembly_block = None
         while True:
             # check permissions, are we allowed to execute here? Do we care?
             if o.STRICT_PAGE_ACCESS in self.state.options:
@@ -218,6 +219,7 @@ class HeavyVEXMixin(SuccessorsEngine, ClaripyDataMixin, SimStateStorageMixin, VE
                     irsb = self._relift_around_nodecode(
                         irsb, addr, insn_bytes, thumb, size, num_inst, extra_stop_points, opt_level, strict_block_end
                     )
+                    disassembly_block = self.state.globals["cur_bbl"]
 
             if (
                 irsb.jumpkind == "Ijk_NoDecode"
@@ -268,6 +270,14 @@ class HeavyVEXMixin(SuccessorsEngine, ClaripyDataMixin, SimStateStorageMixin, VE
                 break
             else:
                 break
+
+        # Successors retain the block in their globals. The temporary Capstone
+        # view can be rebuilt from the saved bytes if it is requested later.
+        if disassembly_block is not None:
+            from angr.block import Block
+
+            if type(disassembly_block) is Block:
+                disassembly_block._release_cached_disassembly()
 
         # do return emulation and calless stuff
         for exit_state in list(successors.all_successors):
