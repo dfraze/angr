@@ -3,10 +3,11 @@
 use std::iter::once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use clarirs_num::bitvec::BitVecError;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::Euclid;
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::types::PySlice;
+use pyo3::types::{PyInt, PySlice};
 
 use crate::claripy::ast::fp::{PyFSort, PyRM};
 use crate::claripy::ast::{and, not, or, xor};
@@ -31,6 +32,75 @@ ast_wrapper!(BV, PY_BV_CACHE, |base, inner| {
         .add_subclass(Bits::new())
         .add_subclass(BV { inner })
 });
+
+impl BV {
+    /// Python operators immediately simplify their result. For two plain
+    /// literals, use the same fixed-width operations as the simplifier without
+    /// interning a temporary operator node. Keep coercion and annotations on
+    /// the ordinary path.
+    #[inline]
+    fn binary_op<'py>(
+        &self,
+        py: Python<'py>,
+        other: CoerceBV,
+        fold: impl FnOnce(BitVec, BitVec) -> Result<BitVec, BitVecError>,
+        build: impl FnOnce(&AstRef<'static>, &AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
+        let lhs = &self.inner;
+        let rhs = other.unpack_like(lhs)?;
+        let result = if let (AstOp::BVV(x), AstOp::BVV(y)) = (lhs.op(), rhs.op())
+            && x.len() > 0
+            && lhs.annotations().is_empty()
+            && rhs.annotations().is_empty()
+        {
+            GLOBAL_CONTEXT.bvv(fold(x.clone(), y.clone())?)?
+        } else {
+            build(lhs, &rhs)?.simplify_ext(true, true)?
+        };
+        BV::new(py, &result)
+    }
+
+    // Return the AST so a Python slice can finish simplifying it before
+    // creating a single wrapper. Partial register reads use this path.
+    #[inline]
+    fn extract_bits(&self, high: u32, low: u32) -> Result<AstRef<'static>, ClaripyError> {
+        if let AstOp::BVV(value) = self.inner.op()
+            && self.inner.annotations().is_empty()
+            && low <= high
+            && high < value.len()
+        {
+            return Ok(GLOBAL_CONTEXT.bvv(value.extract(low, high)?)?);
+        }
+        Ok(GLOBAL_CONTEXT
+            .extract(&self.inner, high, low)?
+            .simplify_ext(true, true)?)
+    }
+
+    #[inline]
+    fn extend_bits(&self, amount: u32, signed: bool) -> Result<AstRef<'static>, ClaripyError> {
+        if let AstOp::BVV(value) = self.inner.op()
+            && self.inner.annotations().is_empty()
+            && value.len() > 0
+            && value.len().checked_add(amount).is_some()
+        {
+            if amount == 0 {
+                return Ok(self.inner.clone());
+            }
+            let extended = if signed {
+                value.sign_extend(amount)?
+            } else {
+                value.zero_extend(amount)?
+            };
+            return Ok(GLOBAL_CONTEXT.bvv(extended)?);
+        }
+        let expr = if signed {
+            GLOBAL_CONTEXT.sign_ext(&self.inner, amount)?
+        } else {
+            GLOBAL_CONTEXT.zero_ext(&self.inner, amount)?
+        };
+        Ok(expr.simplify_ext(true, true)?)
+    }
+}
 
 #[pymethods]
 impl BV {
@@ -201,13 +271,8 @@ impl BV {
                 });
             }
 
-            BV::new(
-                py,
-                &Extract(self_.py(), start as u32, stop as u32, self_)?
-                    .get()
-                    .inner
-                    .simplify_ext(true, false)?,
-            )
+            let part = self_.get().extract_bits(start as u32, stop as u32)?;
+            BV::new(py, &part.simplify_ext(true, false)?)
         } else if let Ok(int_val) = range.extract::<u32>() {
             let size = self_.get().size() as u32;
             if int_val >= size {
@@ -283,12 +348,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .add(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x + y, |a, b| GLOBAL_CONTEXT.add(a, b))
     }
 
     pub fn __radd__<'py>(
@@ -304,12 +364,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sub(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x - y, |a, b| GLOBAL_CONTEXT.sub(a, b))
     }
 
     pub fn __rsub__<'py>(
@@ -317,12 +372,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sub(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| y - x, |a, b| GLOBAL_CONTEXT.sub(b, a))
     }
 
     pub fn __mul__<'py>(
@@ -330,12 +380,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .mul(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x * y, |a, b| GLOBAL_CONTEXT.mul(a, b))
     }
 
     pub fn __rmul__<'py>(
@@ -455,12 +500,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .and2(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x & y, |a, b| GLOBAL_CONTEXT.and2(a, b))
     }
 
     pub fn __rand__<'py>(
@@ -476,12 +516,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .or2(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x | y, |a, b| GLOBAL_CONTEXT.or2(a, b))
     }
 
     pub fn __ror__<'py>(
@@ -497,12 +532,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .xor2(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x ^ y, |a, b| GLOBAL_CONTEXT.xor2(a, b))
     }
 
     pub fn __rxor__<'py>(
@@ -790,12 +820,7 @@ impl BV {
         upper_bound: u32,
         lower_bound: u32,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .extract(&self.inner, upper_bound, lower_bound)?
-                .simplify_ext(true, true)?,
-        )
+        BV::new(py, &self.extract_bits(upper_bound, lower_bound)?)
     }
 
     #[pyo3(signature = (*args))]
@@ -812,12 +837,7 @@ impl BV {
         py: Python<'py>,
         amount: u32,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .zero_ext(&self.inner, amount)?
-                .simplify_ext(true, true)?,
-        )
+        BV::new(py, &self.extend_bits(amount, false)?)
     }
 
     pub fn sign_extend<'py>(
@@ -825,12 +845,7 @@ impl BV {
         py: Python<'py>,
         amount: u32,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sign_ext(&self.inner, amount)?
-                .simplify_ext(true, true)?,
-        )
+        BV::new(py, &self.extend_bits(amount, true)?)
     }
 
     #[getter]
@@ -1025,6 +1040,24 @@ pub fn BVV<'py>(
     value: Bound<PyAny>,
     size: Option<u32>,
 ) -> Result<Bound<'py, BV>, PyErr> {
+    // A word-sized BV needs only the low 64 bits, even for negative or
+    // arbitrarily large integers. Keep custom conversions on the general path.
+    if let Some(bits @ 1..=64) = size
+        && value.is_exact_instance_of::<PyInt>()
+    {
+        // SAFETY: value is a live, borrowed Python int. This stable ABI
+        // conversion reduces it modulo 2^64 without a signed overflow error.
+        let n = unsafe { pyo3::ffi::PyLong_AsUnsignedLongLongMask(value.as_ptr()) };
+        if n == u64::MAX
+            && let Some(err) = PyErr::take(py)
+        {
+            return Err(err);
+        }
+        let a = GLOBAL_CONTEXT
+            .bvv(BitVec::from((n, bits)))
+            .map_err(ClaripyError::from)?;
+        return Ok(BV::new(py, &a)?);
+    }
     if let Ok(int_val) = value.extract::<BigUint>() {
         if let Some(size) = size {
             let a = GLOBAL_CONTEXT
@@ -1187,12 +1220,7 @@ pub fn Extract<'py>(
         )));
     }
 
-    BV::new(
-        py,
-        &GLOBAL_CONTEXT
-            .extract(&base.get().inner, upper, lower)?
-            .simplify_ext(true, true)?,
-    )
+    base.get().Extract(py, upper, lower)
 }
 
 #[pyfunction]
@@ -1201,12 +1229,7 @@ pub fn ZeroExt<'py>(
     amount: u32,
     base: Bound<'py, BV>,
 ) -> Result<Bound<'py, BV>, ClaripyError> {
-    BV::new(
-        py,
-        &GLOBAL_CONTEXT
-            .zero_ext(&base.get().inner, amount)?
-            .simplify_ext(true, true)?,
-    )
+    base.get().zero_extend(py, amount)
 }
 
 #[pyfunction]
@@ -1215,12 +1238,7 @@ pub fn SignExt<'py>(
     amount: u32,
     base: Bound<'py, BV>,
 ) -> Result<Bound<'py, BV>, ClaripyError> {
-    BV::new(
-        py,
-        &GLOBAL_CONTEXT
-            .sign_ext(&base.get().inner, amount)?
-            .simplify_ext(true, true)?,
-    )
+    base.get().sign_extend(py, amount)
 }
 
 #[pyfunction]

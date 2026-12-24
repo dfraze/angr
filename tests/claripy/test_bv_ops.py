@@ -1,11 +1,67 @@
 from __future__ import annotations
 
+import operator
 import unittest
 
 from angr import claripy
 
 
 class TestBVOperations(unittest.TestCase):
+    def test_bvv_word_boundaries(self):
+        values = (
+            -(1 << 4096) + 9,
+            -(1 << 80),
+            -(1 << 63) - 1,
+            -(1 << 63),
+            -1,
+            0,
+            1,
+            (1 << 63) - 1,
+            1 << 63,
+            (1 << 64) - 1,
+            (1 << 80) - 1,
+            (1 << 4096) + 1,
+        )
+        for bits in (1, 8, 31, 32, 63, 64, 65, 128):
+            for value in values:
+                with self.subTest(bits=bits, value=value):
+                    literal = claripy.BVV(value, bits)
+                    assert len(literal) == bits
+                    assert literal.concrete_value == value % (1 << bits)
+
+    def test_literal_slices_and_extension_across_words(self):
+        for width in (1, 7, 8, 32, 63, 64, 65, 129):
+            for n in (1, (1 << (width - 1)) - 1, 1 << (width - 1), (1 << width) - 1):
+                literal = claripy.BVV(n, width)
+                for low, high in ((0, 0), (0, width - 1), (width // 3, width - 1)):
+                    extracted = (n >> low) % (1 << (high - low + 1))
+                    for v in (literal[high:low], literal.Extract(high, low), claripy.Extract(high, low, literal)):
+                        assert len(v) == high - low + 1
+                        assert v.concrete_value == extracted
+                for extra in (0, 1, 32, 64, 65):
+                    signed = n - (1 << width) if n >> (width - 1) else n
+                    for v in (literal.zero_extend(extra), claripy.ZeroExt(extra, literal)):
+                        assert len(v) == width + extra
+                        assert v.concrete_value == n
+                    for v in (literal.sign_extend(extra), claripy.SignExt(extra, literal)):
+                        assert len(v) == width + extra
+                        assert v.concrete_value == signed % (1 << (width + extra))
+
+    def test_literal_operators_wrap_at_the_declared_width(self):
+        for bits in (1, 7, 8, 16, 31, 32, 63, 64, 65, 127, 128, 193):
+            mask = (1 << bits) - 1
+            for a, b in ((0, 1), (mask, mask), (mask, 2), (mask // 3, mask // 5)):
+                left = claripy.BVV(a, bits)
+                right = claripy.BVV(b, bits)
+                for fn in (operator.add, operator.sub, operator.mul, operator.and_, operator.or_, operator.xor):
+                    with self.subTest(bits=bits, op=fn.__name__, a=a, b=b):
+                        result = fn(left, right)
+                        assert result.op == "BVV"
+                        assert len(result) == bits
+                        assert result.concrete_value == fn(a, b) & mask
+                        assert fn(left, b).concrete_value == fn(a, b) & mask
+                        assert fn(a, right).concrete_value == fn(a, b) & mask
+
     def setUp(self):
         """Set up common test values and solvers."""
         # Create some common BVs for testing

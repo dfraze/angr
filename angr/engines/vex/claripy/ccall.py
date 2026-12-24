@@ -23,9 +23,10 @@ l = logging.getLogger(name=__name__)
 ###############
 
 
-# There might be a better way of doing this
 def calc_paritybit(p, msb=7, lsb=0):
     p_part = p[msb:lsb] if len(p) > msb else p
+    if type(p_part) is claripy.ast.BV and p_part.op == "BVV" and not p_part.annotations:
+        return claripy.BVV(1 ^ (p_part.concrete_value.bit_count() & 1), 1)
 
     b = claripy.BVV(1, 1)
     for i in range(p_part.size()):
@@ -2217,6 +2218,25 @@ def _concat_flags(nbits, flags_vec):
     :return         : the resulting flag BV.
     :rtype          : claripy.BVV
     """
+
+    # Build a literal flags word once. Retain the original concatenation
+    # order for symbolic or annotated bits and for action-tracking wrappers.
+    if type(flags_vec) in (tuple, list):
+        word = 0
+        cursor = nbits
+        for offset, bit in flags_vec:
+            if (
+                type(bit) is not claripy.ast.BV
+                or bit.op != "BVV"
+                or len(bit) != 1
+                or bit.annotations
+                or not 0 <= offset < cursor
+            ):
+                break
+            word |= bit.concrete_value << offset
+            cursor = offset
+        else:
+            return claripy.BVV(word, nbits)
 
     result = claripy.BVV(0, 0)
     for offset, bit in flags_vec:
