@@ -1,18 +1,9 @@
-//! Raw FFI mirrors of the libVEX C structures, plus runtime resolution of
-//! the two libpyvex symbols the converter needs (`vex_lift`, `typeOfPrimop`).
+//! Raw libVEX layouts and the native pyvex API.
 //!
-//! The layouts mirror `pyvex/pyvex/vex_ffi.py` exactly. We never own this
-//! memory: `vex_lift` returns a pointer into libVEX's global `_lift_r` /
-//! arena, valid only until the next lift. The converter therefore reads it
-//! synchronously, before any other lift, while holding the GIL (and pyvex's
-//! `_libvex_lock`).
-//!
-//! Symbols are resolved at runtime against the already-loaded libpyvex: we
-//! reopen it by path (`dlopen` on POSIX, `LoadLibraryA` on Windows -- the
-//! library is already mapped once pyvex is imported, always true on this code
-//! path, so this just hands back a usable handle) and resolve `vex_lift` /
-//! `typeOfPrimop` against that handle. No link-time dependency on the shared
-//! object is needed. See the `dl` module below for the platform split.
+//! Pyvex publishes pointers to its already loaded library in a versioned
+//! capsule. The C library owns each thread's lift result and arena. Consume
+//! both synchronously, before the next lift on that thread. With older
+//! pyvex, use the existing serial resolver under the GIL and _libvex_lock.
 
 #![allow(non_camel_case_types)]
 #![allow(dead_code)]
@@ -23,6 +14,7 @@ use std::sync::OnceLock;
 use pyo3::Borrowed;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::OnceLockExt;
 
 // ---------------------------------------------------------------------------
 // Enum tag constants (values from pyvex/pyvex/vex_ffi.py)
@@ -735,11 +727,8 @@ pub unsafe fn cstr(p: *const c_char) -> String {
 // libpyvex symbol resolution (against the already-loaded library)
 // ---------------------------------------------------------------------------
 //
-// We reopen libpyvex *by path* and resolve symbols against the returned handle
-// rather than the global namespace, so no link-time dependency on the shared
-// object is needed. The two platform helpers below -- `lib_open(path)` and
-// `lib_sym(handle, name)` -- wrap the POSIX (`dlopen`/`dlsym`) and Windows
-// (`LoadLibraryA`/`GetProcAddress`) loaders behind one interface.
+// Compatibility for pyvex versions without the capsule. Only the serial
+// caller can use these symbols. Never create a second library instance.
 
 #[cfg(unix)]
 mod dl {
@@ -750,19 +739,14 @@ mod dl {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    // RTLD_NOW | RTLD_GLOBAL (Linux). cffi loads libpyvex RTLD_LOCAL, so its
-    // symbols aren't in the default scope; we reopen it by path (the library
-    // is already mapped, so this just returns a usable handle) and promote it
-    // global. We then resolve against that handle directly, so the flags only
-    // affect the bind mode / scope, not whether resolution succeeds.
+    // Look up the symbols through this handle without changing their scope.
     const RTLD_NOW: c_int = 0x0002;
-    const RTLD_GLOBAL: c_int = 0x0100;
 
     pub(super) fn lib_open(path: &str) -> *mut c_void {
         let Ok(cpath) = CString::new(path) else {
             return std::ptr::null_mut();
         };
-        unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) }
+        unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) }
     }
 
     pub(super) fn lib_sym(handle: *mut c_void, name: &CStr) -> *mut c_void {
@@ -849,7 +833,14 @@ pub type RegisterInitialRegisterValueFn =
 /// `Bool reset_initial_register_values(void)`.
 pub type ResetInitialRegisterValuesFn = unsafe extern "C" fn() -> u8;
 
+pub type VexInitFn = unsafe extern "C" fn() -> c_int;
+
+/// Function pointers in the order of pyvex.h's PyVexThreadApiV1.
+/// Option<extern fn> has the C nullable function pointer representation.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct Symbols {
+    thread_init: Option<VexInitFn>,
     vex_lift: Option<VexLiftFn>,
     type_of_primop: Option<TypeOfPrimopFn>,
     register_readonly_region: Option<RegisterReadonlyRegionFn>,
@@ -860,9 +851,56 @@ struct Symbols {
     reset_initial_register_values: Option<ResetInitialRegisterValuesFn>,
 }
 
-// SAFETY: function pointers into a permanently-loaded shared library.
-unsafe impl Send for Symbols {}
-unsafe impl Sync for Symbols {}
+#[repr(C)]
+struct ThreadApiV1 {
+    size: usize,
+    arch_info_size: usize,
+    result_size: usize,
+    irsb_size: usize,
+    functions: Symbols,
+}
+
+impl ThreadApiV1 {
+    fn matches(&self) -> bool {
+        self.size == size_of::<Self>()
+            && self.arch_info_size == size_of::<VexArchInfo>()
+            && self.result_size == size_of::<crate::vexlift::VEXLiftResult>()
+            && self.irsb_size == size_of::<IRSB>()
+    }
+}
+
+const THREAD_API_NAME: &CStr = c"pyvex._pyvex._vex_api_v1";
+
+/// A capsule with the right name but an incompatible layout must fail
+/// closed. In particular, do not call a by-value VexArchInfo of the wrong size.
+fn from_capsule(capsule: &Bound<'_, PyAny>) -> Option<Symbols> {
+    // SAFETY: the GIL and a reference to the capsule are held. Pyvex's v1
+    // contract guarantees a static, aligned table prefixed by its size.
+    unsafe {
+        if pyo3::ffi::PyCapsule_IsValid(capsule.as_ptr(), THREAD_API_NAME.as_ptr()) == 0 {
+            return None;
+        }
+        let ptr = pyo3::ffi::PyCapsule_GetPointer(capsule.as_ptr(), THREAD_API_NAME.as_ptr());
+        if ptr.cast::<usize>().read() != size_of::<ThreadApiV1>() {
+            return None;
+        }
+        let api = &*ptr.cast::<ThreadApiV1>();
+        if !api.matches() {
+            return None;
+        }
+        let functions = api.functions;
+        functions.thread_init?;
+        functions.vex_lift?;
+        functions.type_of_primop?;
+        functions.register_readonly_region?;
+        functions.deregister_all_readonly_regions?;
+        functions.register_data_ref_window?;
+        functions.deregister_all_data_ref_windows?;
+        functions.register_initial_register_value?;
+        functions.reset_initial_register_values?;
+        Some(functions)
+    }
+}
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 
@@ -895,11 +933,17 @@ fn pyvex_lib_path(py: pyo3::Python<'_>) -> Option<String> {
 }
 
 fn resolve_all(py: pyo3::Python<'_>) -> Symbols {
+    if let Ok(module) = py.import("pyvex._pyvex")
+        && let Ok(api) = module.getattr("_vex_api_v1")
+    {
+        return from_capsule(&api).unwrap_or_default();
+    }
     let handle = match pyvex_lib_path(py) {
         Some(path) => dl::lib_open(&path),
         None => std::ptr::null_mut(),
     };
     Symbols {
+        thread_init: None,
         vex_lift: sym_as::<VexLiftFn>(handle, "vex_lift"),
         type_of_primop: sym_as::<TypeOfPrimopFn>(handle, "typeOfPrimop"),
         register_readonly_region: sym_as::<RegisterReadonlyRegionFn>(
@@ -932,7 +976,14 @@ fn resolve_all(py: pyo3::Python<'_>) -> Symbols {
 /// Resolve the libpyvex symbols (idempotent). Must be called with the GIL held
 /// before [`vex_lift_fn`] / [`op_result_type`] are used.
 pub fn init_symbols(py: pyo3::Python<'_>) {
-    SYMBOLS.get_or_init(|| resolve_all(py));
+    // importlib.resources can release the GIL while resolving the path.
+    // A concurrent first lift must let the initializing thread reacquire it.
+    SYMBOLS.get_or_init_py_attached(py, || resolve_all(py));
+}
+
+/// Only the versioned, thread-safe API opts native workers into lifting.
+pub fn thread_init_fn() -> Option<VexInitFn> {
+    SYMBOLS.get()?.thread_init
 }
 
 pub fn vex_lift_fn() -> Option<VexLiftFn> {
@@ -985,4 +1036,36 @@ pub fn op_result_type(op_int: u32) -> u32 {
     let mut a4: u32 = ITY_INVALID;
     unsafe { f(op_int, &mut dst, &mut a1, &mut a2, &mut a3, &mut a4) };
     dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::PyCapsule;
+
+    #[test]
+    fn wrong_version_or_incomplete_api_never_enables_workers() {
+        Python::initialize();
+        Python::attach(|py| {
+            // A short table only contains the leading size field. Do not
+            // dereference the rest of it, even with a valid capsule name.
+            let other = PyCapsule::new_with_value(py, 1usize, c"pyvex._pyvex._vex_api_v2").unwrap();
+            assert!(from_capsule(&other).is_none());
+            let short = PyCapsule::new_with_value(py, size_of::<usize>(), THREAD_API_NAME).unwrap();
+            assert!(from_capsule(&short).is_none());
+            let mut table = ThreadApiV1 {
+                size: size_of::<ThreadApiV1>(),
+                arch_info_size: size_of::<VexArchInfo>(),
+                result_size: size_of::<crate::vexlift::VEXLiftResult>(),
+                irsb_size: size_of::<IRSB>(),
+                functions: Symbols::default(),
+            };
+            assert!(table.matches());
+            table.arch_info_size += 1;
+            assert!(!table.matches());
+            table.arch_info_size -= 1;
+            let missing = PyCapsule::new_with_value(py, table, THREAD_API_NAME).unwrap();
+            assert!(from_capsule(&missing).is_none());
+        });
+    }
 }
