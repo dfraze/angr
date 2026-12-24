@@ -15,6 +15,68 @@ use crate::claripy::pyslicemethodsext::PySliceMethodsExt;
 
 static BVS_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// The operators, methods and module functions use the same literal
+/// comparisons. Width inference and error reporting stay with each caller.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl Comparison {
+    fn fold(self, lhs: &BitVec, rhs: &BitVec) -> Result<bool, BitVecError> {
+        Ok(match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Ult => lhs < rhs,
+            Self::Ule => lhs <= rhs,
+            Self::Ugt => lhs > rhs,
+            Self::Uge => lhs >= rhs,
+            Self::Slt => lhs.signed_lt(rhs)?,
+            Self::Sle => lhs.signed_le(rhs)?,
+            Self::Sgt => lhs.signed_gt(rhs)?,
+            Self::Sge => lhs.signed_ge(rhs)?,
+        })
+    }
+
+    fn apply<'py>(
+        self,
+        py: Python<'py>,
+        lhs: &AstRef<'static>,
+        rhs: &AstRef<'static>,
+        error_on_dbz: bool,
+    ) -> Result<Bound<'py, Bool>, ClaripyError> {
+        if let (AstOp::BVV(x), AstOp::BVV(y)) = (lhs.op(), rhs.op())
+            && x.len() > 0
+            && lhs.annotations().is_empty()
+            && rhs.annotations().is_empty()
+        {
+            return Bool::new(py, &GLOBAL_CONTEXT.boolv(self.fold(x, y)?)?);
+        }
+        let expr = match self {
+            Self::Eq => GLOBAL_CONTEXT.eq_(lhs, rhs),
+            Self::Ne => GLOBAL_CONTEXT.neq(lhs, rhs),
+            Self::Ult => GLOBAL_CONTEXT.ult(lhs, rhs),
+            Self::Ule => GLOBAL_CONTEXT.ule(lhs, rhs),
+            Self::Ugt => GLOBAL_CONTEXT.ugt(lhs, rhs),
+            Self::Uge => GLOBAL_CONTEXT.uge(lhs, rhs),
+            Self::Slt => GLOBAL_CONTEXT.slt(lhs, rhs),
+            Self::Sle => GLOBAL_CONTEXT.sle(lhs, rhs),
+            Self::Sgt => GLOBAL_CONTEXT.sgt(lhs, rhs),
+            Self::Sge => GLOBAL_CONTEXT.sge(lhs, rhs),
+        }?;
+        Bool::new(py, &expr.simplify_ext(true, error_on_dbz)?)
+    }
+}
+
 #[pyclass(extends=Bits, subclass, frozen, weakref, module="angr.rustylib.claripy.ast.bv")]
 pub struct BV {
     pub(crate) inner: AstRef<'static>,
@@ -105,6 +167,25 @@ impl BV {
             return Self::fold_binary(py, fold(x.clone(), y.clone()));
         }
         BV::new(py, &build(lhs, rhs)?.simplify_ext(true, true)?)
+    }
+
+    #[inline]
+    fn compare<'py>(
+        &self,
+        py: Python<'py>,
+        other: CoerceBV,
+        op: Comparison,
+    ) -> Result<Bound<'py, Bool>, ClaripyError> {
+        if let AstOp::BVV(x) = self.inner.op()
+            && x.len() > 0
+            && self.inner.annotations().is_empty()
+            && let CoerceBV::Int(n) = other
+        {
+            // Use the same truncation as unpack_like, without interning the integer.
+            let y = n.to_bv(py, x.len())?;
+            return Bool::new(py, &GLOBAL_CONTEXT.boolv(op.fold(x, &y)?)?);
+        }
+        op.apply(py, &self.inner, &other.unpack_like(&self.inner)?, false)
     }
 
     fn fold_binary<'py>(
@@ -678,12 +759,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .eq_(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Eq)
     }
 
     pub fn __ne__<'py>(
@@ -691,12 +767,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .neq(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Ne)
     }
 
     // `Base` defines `__hash__`, but Python makes a class unhashable if it
@@ -710,12 +781,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ult(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Ult)
     }
 
     pub fn __le__<'py>(
@@ -723,12 +789,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ule(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Ule)
     }
 
     pub fn __gt__<'py>(
@@ -736,12 +797,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ugt(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Ugt)
     }
 
     pub fn __ge__<'py>(
@@ -749,12 +805,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .uge(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Uge)
     }
 
     pub fn ULT<'py>(
@@ -762,12 +813,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ult(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.__lt__(py, other)
     }
 
     pub fn ULE<'py>(
@@ -775,12 +821,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ule(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.__le__(py, other)
     }
 
     pub fn UGT<'py>(
@@ -788,12 +829,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .ugt(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.__gt__(py, other)
     }
 
     pub fn UGE<'py>(
@@ -801,12 +837,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .uge(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.__ge__(py, other)
     }
 
     pub fn SLT<'py>(
@@ -814,12 +845,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .slt(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Slt)
     }
 
     pub fn SLE<'py>(
@@ -827,12 +853,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sle(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Sle)
     }
 
     pub fn SGT<'py>(
@@ -840,12 +861,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sgt(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Sgt)
     }
 
     pub fn SGE<'py>(
@@ -853,12 +869,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, Bool>, ClaripyError> {
-        Bool::new(
-            py,
-            &GLOBAL_CONTEXT
-                .sge(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify()?,
-        )
+        self.compare(py, other, Comparison::Sge)
     }
 
     pub fn Extract<'py>(
@@ -1298,16 +1309,30 @@ pub fn Reverse<'py>(py: Python<'py>, base: Bound<'py, BV>) -> Result<Bound<'py, 
     )
 }
 
-binop!(ULT, ult, Bool);
-binop!(ULE, ule, Bool);
-binop!(UGT, ugt, Bool);
-binop!(UGE, uge, Bool);
-binop!(SLT, slt, Bool);
-binop!(SLE, sle, Bool);
-binop!(SGT, sgt, Bool);
-binop!(SGE, sge, Bool);
-binop!(Eq_, eq_, Bool);
-binop!(Neq, neq, Bool);
+macro_rules! comparison {
+    ($name:ident, $op:ident) => {
+        #[pyfunction]
+        pub fn $name<'py>(
+            py: Python<'py>,
+            lhs: CoerceBV,
+            rhs: CoerceBV,
+        ) -> Result<Bound<'py, Bool>, ClaripyError> {
+            let (lhs, rhs) = CoerceBV::unpack_pair(&lhs, &rhs)?;
+            Comparison::$op.apply(py, &lhs, &rhs, true)
+        }
+    };
+}
+
+comparison!(ULT, Ult);
+comparison!(ULE, Ule);
+comparison!(UGT, Ugt);
+comparison!(UGE, Uge);
+comparison!(SLT, Slt);
+comparison!(SLE, Sle);
+comparison!(SGT, Sgt);
+comparison!(SGE, Sge);
+comparison!(Eq_, Eq);
+comparison!(Neq, Ne);
 
 // VSA Stuff
 

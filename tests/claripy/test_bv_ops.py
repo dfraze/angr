@@ -135,6 +135,53 @@ class TestBVOperations(unittest.TestCase):
             claripy.Concat(n)
         assert events == expected
 
+    def test_literal_comparisons(self):
+        for bits in (1, 8, 63, 64, 65, 129, 521):
+            modulus = 1 << bits
+            sign = modulus >> 1
+            for x in (0, 1, sign - 1, sign, modulus - 1):
+                lhs = claripy.BVV(x, bits)
+                for n in (0, 1, sign, -1, modulus, -(1 << 2048) + 3):
+                    y = n % modulus
+                    sx = x if x < sign else x - modulus
+                    sy = y if y < sign else y - modulus
+                    for rhs in (n, claripy.BVV(y, bits)):
+                        with self.subTest(bits=bits, x=x, y=y, rhs_type=type(rhs)):
+                            assert (lhs == rhs) is claripy.BoolV(x == y)
+                            assert (lhs != rhs) is claripy.BoolV(x != y)
+                            assert (lhs < rhs) is lhs.ULT(rhs) is claripy.ULT(lhs, rhs) is claripy.BoolV(x < y)
+                            assert (lhs <= rhs) is lhs.ULE(rhs) is claripy.ULE(lhs, rhs) is claripy.BoolV(x <= y)
+                            assert (lhs > rhs) is lhs.UGT(rhs) is claripy.UGT(lhs, rhs) is claripy.BoolV(x > y)
+                            assert (lhs >= rhs) is lhs.UGE(rhs) is claripy.UGE(lhs, rhs) is claripy.BoolV(x >= y)
+                            assert lhs.SLT(rhs) is claripy.SLT(lhs, rhs) is claripy.BoolV(sx < sy)
+                            assert lhs.SLE(rhs) is claripy.SLE(lhs, rhs) is claripy.BoolV(sx <= sy)
+                            assert lhs.SGT(rhs) is claripy.SGT(lhs, rhs) is claripy.BoolV(sx > sy)
+                            assert lhs.SGE(rhs) is claripy.SGE(lhs, rhs) is claripy.BoolV(sx >= sy)
+                            assert claripy.Eq_(lhs, rhs) is claripy.BoolV(x == y)
+                            assert claripy.Neq(lhs, rhs) is claripy.BoolV(x != y)
+
+    def test_comparison_fallbacks(self):
+        x = claripy.BVV(3, 8)
+        y = claripy.BVV(4, 8)
+        marked = x.annotate(SimplificationAvoidanceAnnotation())
+        movable = UninitializedAnnotation()
+        assert (marked < y).args[0] is marked
+        assert claripy.SGE(y, marked).args[1] is marked
+        assert movable in (x == y.annotate(movable)).annotations
+        assert movable in claripy.ULT(x.annotate(movable), y).annotations
+        with self.assertRaises(claripy.ClaripyError):
+            _ = x < claripy.BVV(3, 16)
+        with self.assertRaises(claripy.ClaripyTypeError):
+            claripy.ULT(x, claripy.BVV(3, 16))
+
+        # Build an unsimplified zero divisor. The operator and module function
+        # use different error policies when simplifying a nested expression.
+        divisor = claripy.BVS("divisor", 8)
+        quotient = (x / divisor).replace(divisor, claripy.BVV(0, 8))
+        assert (quotient < y).op == "ULT"
+        with self.assertRaises(ZeroDivisionError):
+            claripy.ULT(quotient, y)
+
     def test_literal_unsigned_division_and_remainder(self):
         for bits in (1, 7, 8, 32, 63, 64, 65, 129, 521):
             modulus = 1 << bits
