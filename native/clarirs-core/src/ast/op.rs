@@ -160,6 +160,24 @@ macro_rules! ast_op_arity {
         ternary: [$($ter:ident $(($($terp:ident),*))?),* $(,)?] $(,)?
     ) => {
         impl<'c> AstOp<'c> {
+            /// Visit children in operand order without incrementing their reference counts.
+            pub(crate) fn for_each_child<'a>(&'a self, mut visit: impl FnMut(&'a AstRef<'c>)) {
+                match self {
+                    $(AstOp::$leaf(..))|* => {}
+                    $(AstOp::$nary(v))|* => v.iter().for_each(visit),
+                    $(AstOp::$un(a, ..))|* => visit(a),
+                    $(AstOp::$bin(a, b, ..))|* => {
+                        visit(a);
+                        visit(b);
+                    }
+                    $(AstOp::$ter(a, b, c, ..))|* => {
+                        visit(a);
+                        visit(b);
+                        visit(c);
+                    }
+                }
+            }
+
             /// Returns the child AST at the given index, or `None` if out of range.
             pub fn get_child(&self, index: usize) -> Option<AstRef<'c>> {
                 match self {
@@ -257,27 +275,27 @@ impl<'c> AstOp<'c> {
                 Some(Arc::new(BTreeSet::from([s.clone()])))
             }
             _ => {
-                let mut widest: Option<Arc<BTreeSet<InternedString>>> = None;
-                for child in self.child_iter() {
+                let mut widest: Option<&Arc<BTreeSet<InternedString>>> = None;
+                self.for_each_child(|child| {
                     if let Some(vars) = &child.variables
-                        && widest.as_ref().is_none_or(|w| vars.len() > w.len())
+                        && widest.is_none_or(|w| vars.len() > w.len())
                     {
-                        widest = Some(vars.clone());
+                        widest = Some(vars);
                     }
-                }
+                });
                 let widest = widest?;
                 let mut union: Option<BTreeSet<InternedString>> = None;
-                for child in self.child_iter() {
+                self.for_each_child(|child| {
                     if let Some(vars) = &child.variables
-                        && !Arc::ptr_eq(vars, &widest)
-                        && !vars.is_subset(&widest)
+                        && !Arc::ptr_eq(vars, widest)
+                        && !vars.is_subset(widest)
                     {
                         union
-                            .get_or_insert_with(|| (*widest).clone())
+                            .get_or_insert_with(|| (**widest).clone())
                             .extend(vars.iter().cloned());
                     }
-                }
-                Some(union.map_or(widest, Arc::new))
+                });
+                Some(union.map_or_else(|| widest.clone(), Arc::new))
             }
         }
     }

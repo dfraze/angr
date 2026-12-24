@@ -63,29 +63,28 @@ impl<'c> HasContext<'c> for AstNode<'c> {
 }
 
 impl<'c> AstNode<'c> {
-    /// Build a node, deriving its cached metadata including the structural hash.
-    /// The node's [`AstType`] is inferred from the operation.
-    pub(crate) fn new(
+    /// Build a node on a cache miss, reusing the type and hash computed for lookup.
+    pub(super) fn new(
         ctx: &'c Context<'c>,
         op: AstOp<'c>,
         annotations: BTreeSet<Arc<Annotation>>,
+        ast_type: AstType,
+        hash: u64,
     ) -> Self {
-        let ast_type = op.infer_type();
         let variables = op.variables();
-        let depth = 1 + op.child_iter().map(|c| c.depth()).max().unwrap_or(0);
-        // Symbolic propagates from: having variables, the op itself being inherently
-        // symbolic (e.g. VSA Union/Intersection/Widen), or any child being symbolic.
-        let symbolic = variables.is_some()
-            || op.is_inherently_symbolic()
-            || op.child_iter().any(|c| c.symbolic());
-
         let blocking_here = annotations.iter().any(|a| a.blocks_simplification());
-        let simplifiable =
-            (symbolic || !blocking_here) && op.child_iter().all(|c| c.simplifiable());
-        let has_blocking_annotations =
-            blocking_here || op.child_iter().any(|c| c.has_blocking_annotations);
-
-        let hash = structural_hash(ast_type, &op, &annotations);
+        let mut max_depth = 0;
+        let mut symbolic = variables.is_some() || op.is_inherently_symbolic();
+        let mut children_simplifiable = true;
+        let mut has_blocking_annotations = blocking_here;
+        op.for_each_child(|child| {
+            max_depth = max_depth.max(child.depth());
+            symbolic |= child.symbolic();
+            children_simplifiable &= child.simplifiable();
+            has_blocking_annotations |= child.has_blocking_annotations;
+        });
+        let depth = 1 + max_depth;
+        let simplifiable = (symbolic || !blocking_here) && children_simplifiable;
 
         Self {
             op,
@@ -304,7 +303,49 @@ impl<T: Clone> IntoOwned<T> for &T {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::prelude::*;
+
+    #[test]
+    fn test_borrowed_children_and_cached_metadata() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let one = ctx.bvv(BitVec::from((1u64, 8)))?;
+        let two = ctx.bvv(BitVec::from((2u64, 8)))?;
+        let blocked = ctx.annotate(
+            &one,
+            [Annotation::new(AnnotationType::Uninitialized, false, false)],
+        )?;
+        let choice = ctx.union2(&one, &two)?;
+        let expr = ctx.sub(&choice, &blocked)?;
+        assert!(expr.symbolic() && expr.variables().is_empty());
+        assert!(expr.has_blocking_annotations && !expr.simplifiable());
+        let branch = ctx.ite(ctx.bools("cond")?, &x, &expr)?;
+        let wide = ctx.concat([x.clone(), two, expr.clone(), branch.clone(), one])?;
+        assert_eq!(wide.variables().len(), 2);
+        assert!(wide.has_blocking_annotations);
+
+        for node in [x, ctx.not(&blocked)?, choice, expr, branch, wide] {
+            let op = node.op();
+            let mut index = 0;
+            op.for_each_child(|child| {
+                assert!(Arc::ptr_eq(child, &op.get_child(index).unwrap()));
+                index += 1;
+            });
+            assert_eq!(index, op.num_children());
+            assert_eq!(node.ast_type(), op.infer_type());
+            assert_eq!(
+                node.hash(),
+                crate::context::structural_hash(op.infer_type(), op, node.annotations())
+            );
+            assert_eq!(
+                node.depth(),
+                1 + op.child_iter().map(|c| c.depth()).max().unwrap_or(0)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_variables_shared_with_covering_child() -> Result<(), ClarirsError> {

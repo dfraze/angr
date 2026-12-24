@@ -34,9 +34,9 @@ pub trait AstFactory<'c>: Sized {
     ) -> Result<AstRef<'c>, ClarirsError> {
         op.validate()?;
         let ctx = self.context();
-        self.intern_ast(structural_hash(op.infer_type(), &op, &annotations), || {
-            AstNode::new(ctx, op, annotations)
-        })
+        let ast_type = op.infer_type();
+        let hash = structural_hash(ast_type, &op, &annotations);
+        self.intern_ast(hash, || AstNode::new(ctx, op, annotations, ast_type, hash))
     }
 
     /// Construct a node with `annotations` plus the relocatable annotations of
@@ -46,21 +46,21 @@ pub trait AstFactory<'c>: Sized {
         op: AstOp<'c>,
         mut annotations: BTreeSet<Arc<Annotation>>,
     ) -> Result<AstRef<'c>, ClarirsError> {
-        for child in op.child_iter() {
+        op.for_each_child(|child| {
             let child_annotations = child.annotations();
             if child_annotations.is_empty() {
-                continue;
+                return;
             }
             if annotations.is_empty() && child_annotations.iter().all(|a| a.relocatable()) {
                 annotations = child_annotations.clone();
-                continue;
+                return;
             }
             for annotation in child_annotations {
                 if annotation.relocatable() {
                     annotations.insert(annotation.clone());
                 }
             }
-        }
+        });
         self.make_ast_exact(op, annotations)
     }
 
