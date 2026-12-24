@@ -53,6 +53,14 @@ class MemoryDataStore:
         """The lowest address at or after `addr` that has a record."""
 
     def fields(self, addr: int) -> Fields: ...
+    def _seed_metadata(
+        self,
+        segments: SegmentList,
+        regions: list[tuple[int, int, str | None]],
+        hints: list[tuple[int, int]],
+        pointer_size: int,
+        entry: int | None = None,
+    ) -> tuple[list[int], list[tuple[int, int]]] | None: ...
     def set(
         self,
         addr: int,

@@ -89,27 +89,23 @@ def get_pointer_array_hints_pe(pe: PE) -> list[tuple[int, int]]:
     """
     Extract pointer array hints from a PE object and return tuples of (addr, byte count) for each pointer array.
     """
-    ptr_array_hints = []
     ptr_size = pe.arch.bytes
     mapped_base = pe.mapped_base
-
-    for reloc in pe.relocs:
-        if type(reloc) is IMAGE_REL_BASED_ABSOLUTE:
-            continue
-        ptr_array_hints.append((mapped_base + reloc.relative_addr, ptr_size))
-
-    # merge them
+    # Every relocation here has the same width. Sort just the addresses
+    # and emit one tuple per run. Keep repeated addresses as distinct runs.
+    addresses = [mapped_base + r.relative_addr for r in pe.relocs if type(r) is not IMAGE_REL_BASED_ABSOLUTE]
+    if not addresses:
+        return []
+    addresses.sort()
     merged_array_hints = []
-    for addr, size in sorted(ptr_array_hints):
-        if not merged_array_hints:
-            merged_array_hints.append((addr, size))
-        else:
-            last_addr, last_size = merged_array_hints[-1]
-            if last_addr + last_size == addr:
-                # merge with the previous one
-                merged_array_hints[-1] = (last_addr, last_size + size)
-            else:
-                merged_array_hints.append((addr, size))
+    start = addresses[0]
+    end = start
+    for addr in addresses:
+        if end != addr:
+            merged_array_hints.append((start, end - start))
+            start = addr
+        end = addr + ptr_size
+    merged_array_hints.append((start, end - start))
 
     # filter them
     if pe.arch.name == "X86":

@@ -780,7 +780,7 @@ impl JumpTableResolver {
             let Ok(rec) = st.rec(func) else {
                 return Ok(None);
             };
-            let g = rec.graph.bind(py).shared()?;
+            let g = rec.graph.try_borrow(py)?;
             g.local_addrs()
                 .into_iter()
                 .filter_map(|a| g.block_size(a).map(|s| (a, s)))
@@ -1739,7 +1739,7 @@ impl JumpTableResolver {
             let Ok(rec) = st.rec(j.func_addr) else {
                 return decline("no_function");
             };
-            let g = rec.graph.bind(py).shared()?;
+            let g = rec.graph.try_borrow(py)?;
             let Some(fnode) = g.block_node_at(j.addr) else {
                 return decline("no_fnode");
             };

@@ -83,6 +83,14 @@ fn targets_vec(t: &Bound<'_, PyAny>) -> Option<Vec<u64>> {
 }
 
 impl ResolverChain {
+    pub(crate) fn discard_completed(&mut self, func_addrs: &[u64]) {
+        for e in self.timeless.iter_mut().chain(self.deferred.iter_mut()) {
+            if let Entry::Rust { imp, .. } = e {
+                imp.functions_completed(func_addrs);
+            }
+        }
+    }
+
     fn build_entries(
         py: Python<'_>,
         items: Vec<(Option<String>, Py<PyAny>)>,
@@ -779,11 +787,11 @@ impl ResolverChain {
                 }
             };
             let mut job = JobRec::new(t, target_func_addr, jk_intern(&jumpkind));
-            job.last_addr = Some(source_addr);
-            job.src = Some(s);
-            job.src_ins_addr = ins_addr;
-            job.src_stmt_idx = stmt_idx;
-            job.func_edges = vec![edge];
+            job.set_last_addr(Some(source_addr));
+            job.set_src(Some(s));
+            job.set_src_ins_addr(ins_addr);
+            job.set_src_stmt_idx(stmt_idx);
+            job.func_edges = crate::cfg::jobs::DeferredEdges::Explicit(Box::new([edge]));
             let mut st = scan.borrow_mut();
             st.register_job(target_func_addr, &job);
             st.push_job(job);
@@ -810,12 +818,8 @@ impl ResolverChain {
     }
 
     /// `CFGFast._function_completed` for the resolvers: they drop what they cached for these functions.
-    fn functions_completed(&mut self, func_addrs: Vec<u64>) {
-        for e in self.timeless.iter_mut().chain(self.deferred.iter_mut()) {
-            if let Entry::Rust { imp, .. } = e {
-                imp.functions_completed(&func_addrs);
-            }
-        }
+    pub(crate) fn functions_completed(&mut self, func_addrs: Vec<u64>) {
+        self.discard_completed(&func_addrs);
     }
 
     /// The functions that a resolver holds a cached result for. For tests.

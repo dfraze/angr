@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from typing import Any
@@ -60,10 +61,11 @@ class CallGraph:
     The dicts that this class returns are copies. Changing them does not change the callgraph.
     """
 
-    __slots__ = ("_native", "_nx")
+    __slots__ = ("_native", "_nx", "_nx_lock")
 
     def __init__(self, graph: NativeCallGraph | networkx.MultiDiGraph[int] | None = None):
         # the Rust graph; None once the callgraph has become a MultiDiGraph
+        self._nx_lock = threading.RLock()
         self._native: NativeCallGraph | None
         # the cached MultiDiGraph, or the callgraph itself when _native is None
         self._nx: networkx.MultiDiGraph[int] | None = None
@@ -103,10 +105,14 @@ class CallGraph:
         """
         g = self._nx
         if g is None:
-            assert self._native is not None
-            g = networkx.MultiDiGraph()
-            self._native.fill_networkx(g)
-            self._nx = g
+            # Two first readers may overlap when networkx allocates the graph.
+            with self._nx_lock:
+                g = self._nx
+                if g is None:
+                    assert self._native is not None
+                    g = networkx.MultiDiGraph()
+                    self._native.fill_networkx(g)
+                    self._nx = g
         return g
 
     def _become_networkx(self) -> networkx.MultiDiGraph[int]:

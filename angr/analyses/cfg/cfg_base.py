@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import sys
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Literal, overload
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import archinfo
 import networkx
@@ -48,8 +50,9 @@ from angr.knowledge_plugins.functions.function import Function, FunctionRecord
 from angr.knowledge_plugins.functions.function_manager import FunctionManager
 from angr.knowledge_plugins.functions.recovery import RecoveryFunctionManager
 from angr.knowledge_plugins.functions.soot_function import SootFunction
+from angr.knowledge_plugins.labels import label_addresses
 from angr.procedures.procedure_dict import SIM_PROCEDURES
-from angr.rustylib.cfg.funcs import FunctionsBuilder
+from angr.rustylib.cfg.funcs import FunctionEntry, FunctionsBuilder, FunctionStarts, TraversalKeys
 from angr.rustylib.cfg.post import release_freed_heap  # pylint:disable=import-error,no-name-in-module
 from angr.rustylib.function_core import FunctionIndex  # pylint:disable=import-error,no-name-in-module
 from angr.rustylib.function_graph import (  # pylint:disable=import-error,no-name-in-module
@@ -69,6 +72,7 @@ if TYPE_CHECKING:
     from angr.codenode import CodeNode
     from angr.knowledge_plugins.cfg.spilling_cfg import SpillingCFG
     from angr.knowledge_plugins.cfg.types import K
+    from angr.rustylib.function_core import FunctionCore, FunctionRows
     from angr.rustylib.ijr import FcpService, ResolverChain
     from angr.rustylib.vexlift import LiftSummary
     from angr.sim_state import SimState
@@ -81,35 +85,8 @@ if TYPE_CHECKING:
 l = logging.getLogger(name=__name__)
 
 
-class _NodeIdentity:
-    """
-    The address, the size and the SimProcedure name of a CFGNode. It hashes and compares like the CFGNode, so a set of
-    node identities has the iteration order of the same set of CFGNodes.
-    """
-
-    __slots__ = ("_hash", "addr", "simprocedure_name", "size")
-
-    def __init__(self, addr: int, size: int, simprocedure_name: str | None):
-        self.addr = addr
-        self.size = size
-        self.simprocedure_name = simprocedure_name
-        self._hash = hash((addr, simprocedure_name))
-
-    @classmethod
-    def of(cls, node: CFGNode) -> _NodeIdentity:
-        return cls(node.addr, get_block_key(node)[1], node.simprocedure_name)
-
-    @property
-    def key(self) -> tuple[int, int]:
-        return self.addr, self.size
-
-    def __hash__(self):
-        return self._hash
-
-    def __eq__(self, other):
-        if type(other) is not _NodeIdentity:
-            return False
-        return self.addr == other.addr and self.size == other.size and self.simprocedure_name == other.simprocedure_name
+def _entry_of(node: CFGNode) -> FunctionEntry:
+    return FunctionEntry(node.addr, get_block_key(node)[1], node.simprocedure_name)
 
 
 class CFGBase(Analysis):
@@ -1063,7 +1040,7 @@ class CFGBase(Analysis):
         :rtype:  set
         """
 
-        return {sym.rebased_addr for sym in self._binary.symbols if sym.is_function}
+        return frozenset(sym.rebased_addr for sym in self._binary.symbols if sym.is_function)
 
     def _load_func_addrs_from_eh_frame(self):
         """
@@ -2056,7 +2033,11 @@ class CFGBase(Analysis):
             return
 
         fm = self.kb.functions
-        single_block_funcs = [func_addr for func_addr in fm if fm.get_func_block_count(func_addr) == 1]
+        get = fm._recovery_lookup() if type(fm) is FunctionManager else fm.get_by_addr
+        if type(fm) is FunctionManager and isinstance(fm._index, FunctionIndex):
+            single_block_funcs = fm._index.active_addrs_with_block_count(1)
+        else:
+            single_block_funcs = [func_addr for func_addr in fm if fm.get_func_block_count(func_addr) == 1]
         # We work in chunks that fit in the function cache, so that each function is loaded from the spill only once.
         cache_limit = fm.cache_limit
         chunk_size = max(1, len(single_block_funcs) if cache_limit is None else cache_limit // 4)
@@ -2065,7 +2046,7 @@ class CFGBase(Analysis):
             if not self._mark_function_alignments_from_graphs(chunk):
                 candidates = []
                 for func_addr in chunk:
-                    func = fm.get_by_addr(func_addr)
+                    func = get(func_addr)
                     if func.is_simprocedure or func.is_syscall or func.is_plt:
                         continue
                     candidates.append(func_addr)
@@ -2081,16 +2062,23 @@ class CFGBase(Analysis):
         if self._alignment_verdicts([]) is None:
             return False
         fm = self.kb.functions
-        candidates = []
-        graphs = []
-        for func_addr, (graph, special) in zip(func_addrs, fm.read_graphs(func_addrs), strict=True):
-            if not special:
-                candidates.append(func_addr)
-                graphs.append(graph)
-        verdicts = self._alignment_verdicts_from_graphs(graphs)
+        chunk = fm._resident_alignment_chunk(func_addrs) if type(fm) is FunctionManager else None
+        if chunk is not None:
+            candidates, records, rows = chunk
+            verdicts = self._alignment_verdicts_from_graphs(records, rows)
+        else:
+            candidates = []
+            graphs = []
+            for func_addr, (graph, special) in zip(func_addrs, fm.read_graphs(func_addrs), strict=True):
+                if not special:
+                    candidates.append(func_addr)
+                    graphs.append(graph)
+            verdicts = self._alignment_verdicts_from_graphs(graphs)
         if verdicts is None:
             return False
-        fm.mark_alignments([func_addr for func_addr, verdict in zip(candidates, verdicts, strict=True) if verdict])
+        marked = [func_addr for func_addr, verdict in zip(candidates, verdicts, strict=True) if verdict]
+        if chunk is None or not fm._mark_resident_alignments(marked, touch=False):
+            fm.mark_alignments(marked)
         undecided = [func_addr for func_addr, verdict in zip(candidates, verdicts, strict=True) if verdict is None]
         if undecided:
             self._mark_function_alignments_in(undecided)
@@ -2100,13 +2088,26 @@ class CFGBase(Analysis):
         """
         Mark the alignments among the given single-block functions.
         """
+        fm = self.kb.functions
+        get = fm._recovery_lookup() if type(fm) is FunctionManager else fm.get_by_addr
         verdicts = self._alignment_verdicts(candidates)
+        pending = []
+
+        def mark():
+            if pending:
+                if len(pending) < 32 or type(fm) is not FunctionManager or not fm._mark_resident_alignments(pending):
+                    for addr in pending:
+                        get(addr).is_alignment = True
+                pending.clear()
+
         for i, func_addr in enumerate(candidates):
             if verdicts is not None and verdicts[i] is not None:
                 if verdicts[i]:
-                    self.kb.functions[func_addr].is_alignment = True
+                    pending.append(func_addr)
                 continue
-            function = self.kb.functions.get_by_addr(func_addr)
+            # The block and disassembly fallbacks can observe earlier edits.
+            mark()
+            function = get(func_addr)
             block = next((b for b in function.blocks), None)
             if block is None:
                 continue
@@ -2115,7 +2116,7 @@ class CFGBase(Analysis):
             ):
                 # all nops. mark this function as a function alignment
                 l.debug("Function chunk %#x is probably used as a function alignment (all nops).", func_addr)
-                self.kb.functions[func_addr].is_alignment = True
+                get(func_addr).is_alignment = True
                 continue
             node = function.get_node(block.addr)
             assert node is not None
@@ -2123,8 +2124,9 @@ class CFGBase(Analysis):
             if len(successors) == 1 and successors[0].addr == node.addr:
                 # self loop. mark this function as a function alignment
                 l.debug("Function chunk %#x is probably used as a function alignment (self-loop).", func_addr)
-                self.kb.functions[func_addr].is_alignment = True
+                get(func_addr).is_alignment = True
                 continue
+        mark()
 
     def _alignment_verdicts(self, func_addrs: list[int]) -> list[bool | None] | None:  # pylint:disable=unused-argument
         """
@@ -2133,33 +2135,15 @@ class CFGBase(Analysis):
         """
         return None
 
-    def _alignment_verdicts_from_graphs(self, graphs: list[FunctionGraph]) -> list[bool | None] | None:  # pylint:disable=unused-argument
+    def _alignment_verdicts_from_graphs(
+        self, graphs: Sequence[FunctionGraph | FunctionCore | int], rows: FunctionRows | None = None
+    ) -> list[bool | None] | None:  # pylint:disable=unused-argument
         """
         _alignment_verdicts() for single-block functions with the given graphs.
         """
         return None
 
-    def make_functions(self):
-        """
-        Revisit the entire control flow graph, create Function instances accordingly, and correctly put blocks into
-        each function.
-
-        Although Function objects are created during the CFG recovery, they are neither sound nor accurate. With a
-        pre-constructed CFG, this method rebuilds all functions bearing the following rules:
-
-            - A block may only belong to one function.
-            - Small functions lying inside the startpoint and the endpoint of another function will be merged with the
-              other function
-            - Tail call optimizations are detected.
-            - PLT stubs are aligned by 16.
-
-        :return: None
-        """
-
-        # TODO: Is it required that PLT stubs are always aligned by 16? If so, on what architectures and platforms is it
-        # TODO:  enforced?
-
-        tmp_functions = self.kb.functions
+    def _prepare_nonreturning_calls(self, tmp_functions: FunctionManager) -> set[int]:
         non_return_func_callers: set[int] = set()
 
         for non_return_func_addr in tmp_functions.nonreturning_func_addrs():
@@ -2189,6 +2173,35 @@ class CFGBase(Analysis):
                     continue
                 non_return_func_callers.add(caller_addr)
 
+        return non_return_func_callers
+
+    def make_functions(self):
+        """
+        Revisit the entire control flow graph, create Function instances accordingly, and correctly put blocks into
+        each function.
+
+        Although Function objects are created during the CFG recovery, they are neither sound nor accurate. With a
+        pre-constructed CFG, this method rebuilds all functions bearing the following rules:
+
+            - A block may only belong to one function.
+            - Small functions lying inside the startpoint and the endpoint of another function will be merged with the
+              other function
+            - Tail call optimizations are detected.
+            - PLT stubs are aligned by 16.
+
+        :return: None
+        """
+
+        # TODO: Is it required that PLT stubs are always aligned by 16? If so, on what architectures and platforms is it
+        # TODO:  enforced?
+
+        tmp_functions = self.kb.functions
+        builder = self._functions_builder(tmp_functions)
+        non_return_func_callers: set[int] | list[int]
+        if builder is not None and isinstance(tmp_functions, RecoveryFunctionManager):
+            non_return_func_callers = builder.prepare_nonreturning_calls(tmp_functions._views)
+        else:
+            non_return_func_callers = self._prepare_nonreturning_calls(tmp_functions)
         for func_addr in non_return_func_callers:
             caller = tmp_functions.get_by_addr(func_addr)
             caller.mark_nonreturning_calls_endpoints()
@@ -2202,28 +2215,43 @@ class CFGBase(Analysis):
             tmp_functions.release_views()
 
         # the Rust builder, when available, holds blockaddr_to_funcaddr, the traversed nodes and the new functions
-        builder = self._functions_builder(tmp_functions)
         blockaddr_to_funcaddr: BlockAddrToFuncAddr = {} if builder is None else builder
         traversed_cfg_node_keys = set()
 
         # with a builder, the set holds node identities in place of the nodes
-        function_nodes: set = set()
+        function_nodes: set | FunctionStarts = set()
+        if (
+            builder is not None
+            and sys.implementation.name == "cpython"
+            and sys.hash_info.width == 64
+            and (3, 12) <= sys.version_info[:2] <= (3, 14)
+            and type(self)._is_likely_function_thunk is CFGBase._is_likely_function_thunk
+        ):
+            function_nodes = FunctionStarts()
 
         # Find nodes for beginnings of all functions
         if builder is None:
+            assert isinstance(function_nodes, set)
             for node in self.graph.call_destination_nodes():
                 function_nodes.add(node)
         else:
-            for addr, size, simprocedure_name in builder.call_destination_keys():
-                function_nodes.add(_NodeIdentity(addr, size, simprocedure_name))
+            builder.update_entries(function_nodes)
 
         entry_node = self.model.get_any_node(self._binary.entry, force_fastpath=True)
         if entry_node is not None:
-            function_nodes.add(entry_node if builder is None else _NodeIdentity.of(entry_node))
+            if builder is None:
+                assert isinstance(function_nodes, set)
+                function_nodes.add(entry_node)
+            else:
+                function_nodes.add(_entry_of(entry_node))
 
         # aggressively remove and merge functions
         # For any function, if there is a call to it, it won't be removed
-        called_function_addrs = {n.addr for n in function_nodes}
+        called_function_addrs = (
+            function_nodes.addresses()
+            if isinstance(function_nodes, FunctionStarts)
+            else {n.addr for n in function_nodes}
+        )
         # Any function addresses that appear as symbols won't be removed
         predetermined_function_addrs = called_function_addrs
         model = self.model
@@ -2250,10 +2278,15 @@ class CFGBase(Analysis):
 
         # Remove all nodes that are adjusted
         if builder is not None:
-            function_nodes.difference_update(_NodeIdentity.of(node) for node in adjusted_cfgnodes)
-            for node_addr, node_size, simprocedure_name in builder.function_node_keys(removed_functions):
-                function_nodes.add(_NodeIdentity(node_addr, node_size, simprocedure_name))
+            if adjusted_cfgnodes:
+                adjusted = {_entry_of(node) for node in adjusted_cfgnodes}
+                if isinstance(function_nodes, FunctionStarts) and not function_nodes.isdisjoint(adjusted):
+                    function_nodes = function_nodes.as_set()
+                if isinstance(function_nodes, set):
+                    function_nodes.difference_update(adjusted)
+            builder.update_entries(function_nodes, removed_functions)
         else:
+            assert isinstance(function_nodes, set)
             function_nodes.difference_update(adjusted_cfgnodes)
             for node_key in self.graph.node_keys:
                 node_addr = block_key_to_addr(node_key)
@@ -2262,7 +2295,7 @@ class CFGBase(Analysis):
 
         # ensure all function nodes are mapped to their function addresses
         if builder is not None:
-            builder.add_predetermined_all(list(predetermined_function_addrs))
+            builder.register_predetermined(predetermined_function_addrs)
         else:
             for func_addr in predetermined_function_addrs:
                 self.kb.functions.function(func_addr, create=True)
@@ -2285,19 +2318,31 @@ class CFGBase(Analysis):
         # another function during traversal.
         thunk_targets: set = set()
         if builder is not None and type(self)._is_likely_function_thunk is CFGBase._is_likely_function_thunk:
-            for addr, size, simprocedure_name in builder.map_thunk_targets([fn.key for fn in function_nodes]):
-                thunk_targets.add(_NodeIdentity(addr, size, simprocedure_name))
+            if not builder.register_thunk_targets(function_nodes, thunk_targets):
+                if isinstance(function_nodes, FunctionStarts):
+                    function_nodes = function_nodes.as_set()
+                keys = [(fn.addr, fn.size) for fn in function_nodes]
+                for addr, size, simprocedure_name in builder.map_thunk_targets(keys):
+                    thunk_targets.add(FunctionEntry(addr, size, simprocedure_name))
         else:
+            assert isinstance(function_nodes, set)
             for fn in function_nodes:
-                if isinstance(fn, _NodeIdentity):
-                    fn = self.graph.get_node_by_key(fn.key)
+                if isinstance(fn, FunctionEntry):
+                    fn = self.graph.get_node_by_key((fn.addr, fn.size))
                 if self._is_likely_function_thunk(fn, fn.addr, list(self.graph.out_edges(fn, data=True))):
                     for _, dst, data in self.graph.out_edges(fn, data=True):
                         if data.get("jumpkind", "") != "Ijk_FakeRet":
                             if dst.addr not in blockaddr_to_funcaddr and dst.addr in tmp_functions:
                                 self._addr_to_funcaddr(dst.addr, blockaddr_to_funcaddr, tmp_functions)
-                                thunk_targets.add(dst if builder is None else _NodeIdentity.of(dst))
+                                thunk_targets.add(dst if builder is None else _entry_of(dst))
                             break
+        if isinstance(function_nodes, FunctionStarts):
+            assert builder is not None
+            order = function_nodes.unique_order(thunk_targets)
+            if order is not None:
+                self._make_functions_in_rust(builder, tmp_functions, order)
+                return
+            function_nodes = function_nodes.as_set()
         function_nodes |= thunk_targets
 
         # traverse the graph starting from each node, not following call edges
@@ -2401,7 +2446,10 @@ class CFGBase(Analysis):
         return None
 
     def _make_functions_in_rust(
-        self, builder: FunctionsBuilder, tmp_functions: FunctionManager, function_nodes: set[_NodeIdentity]
+        self,
+        builder: FunctionsBuilder,
+        tmp_functions: FunctionManager,
+        function_nodes: set[FunctionEntry] | TraversalKeys,
     ) -> None:
         """
         The traversals of make_functions() and everything after them, with a FunctionsBuilder.
@@ -2427,11 +2475,11 @@ class CFGBase(Analysis):
         if isinstance(tmp_functions, RecoveryFunctionManager):
             tmp_functions.release_graphs()
 
-        has_return = self.model._block_addrs_with_return
-        start_keys = [fn.key for fn in sorted(function_nodes, key=lambda n: n.addr)]
-        function_nodes.clear()
-        builder.traverse(start_keys, has_return, _progress(50.0, 90.0, len(start_keys)))
-        del start_keys
+        has_return = cast(set[int], self.model._block_addrs_with_return)
+        builder.traverse(function_nodes, has_return, _progress(50.0, 90.0, len(function_nodes)))
+        start_count = len(function_nodes)
+        if isinstance(function_nodes, set):
+            function_nodes.clear()
 
         keys, ambiguous = builder.secondary_starts()
         if ambiguous:
@@ -2458,11 +2506,38 @@ class CFGBase(Analysis):
 
         # create the Function objects and the callgraph
         fm = self.kb.functions
-        if len(fm.callgraph) > 0:
-            raise ValueError("the callgraph is not empty")
-        fm.callgraph = builder.take_callgraph()
+        fm._set_recovered_callgraph(builder)
+        # Finish analyses that need the graphs while the builder still owns
+        # them. This path uses the existing bulk-construction scope, and
+        # always applies the manager's cache limit before leaving that scope.
+        if (
+            type(fm) is FunctionManager
+            and not self._normalize
+            and (batch := fm._function_batch(start_count, {}, None)) is not None
+        ):
+            batch.default_info, batch.info = builder._final_metadata(
+                cast(FunctionIndex, fm._index), "ftop" in self.project.arch.registers, Function._X86_INFO
+            )
+            self._function_owners_updated()
+            funcs, count = builder._defer_functions(Function, fm, label_addresses(fm.kb.labels))
+            plt_addrs = set()
+            for func in funcs:
+                if fm.contains_addr(func.addr):
+                    raise ValueError(f"Function {func.addr:#x} already exists")
+                func._init_py_slots(fm)
+                if not func.is_default_name:
+                    func._init_derived(None, func.is_syscall, func.is_simprocedure, None, func.is_plt, func.returning)
+                    func._init_prototype_and_calling_convention()
+                if func.is_plt:
+                    plt_addrs.add(func.addr)
+                if info := batch.metadata(func.addr):
+                    func._info = info
+            empty = fm._add_recovered_functions(funcs, batch, staged=builder)
+            self._remove_stub_and_empty_functions(empty, plt_addrs if len(fm) == count else None)
+            return
+
         # Update CFGNode.function_address. The functions are not stored yet, so their x87 flags go into their records.
-        x87_funcs = dict(builder.update_node_functions("ftop" in self.project.arch.registers))
+        x87_funcs = builder.update_node_function_map("ftop" in self.project.arch.registers)
         empty_functions = builder.empty_functions()
         # _post_analysis normalizes each function; one without blocks sharing an end address only gets the flag
         prenormalize = self._normalize and self.normalized
@@ -2474,6 +2549,9 @@ class CFGBase(Analysis):
 
         # the PLT addresses are complete only if every function comes from the builder
         self._remove_stub_and_empty_functions(empty_functions, plt_addrs if len(fm) == func_count else None)
+
+    def _function_owners_updated(self) -> None:
+        """Hook after the builder's final CFG edit and before publishing functions."""
 
     def _function_records_of_builder(
         self, funcs: list[tuple], x87_funcs: dict[int, bool], prenormalize: bool, plt_addrs: set[int]
@@ -2666,7 +2744,15 @@ class CFGBase(Analysis):
 
         met_plts = False
         non_plt_funcs = 0
-        sorted_func_addrs = sorted(functions.keys())
+        if type(functions) is FunctionManager and isinstance(functions._index, FunctionIndex):
+            # Preserve an ordered snapshot. A candidate must share a
+            # 16-byte slot with a PLT entry at or below its address.
+            if plt_addrs:
+                sorted_func_addrs = functions._index.irange(min(plt_addrs), max(plt_addrs) | 15)
+            else:
+                sorted_func_addrs = functions._index.addrs()
+        else:
+            sorted_func_addrs = sorted(functions.keys())
         arch = self.project.arch
 
         # we assume all PLT entries are all located at the same region. the moment we come across the end of it, we
@@ -2730,14 +2816,32 @@ class CFGBase(Analysis):
 
         functions_to_remove = {}
 
-        all_func_addrs = sorted(set(functions.keys()))
         ij_by_funcaddr = defaultdict(list)  # unresolved indirect jumps indexed by function address
         for ij in self.indirect_jumps.values():
             if ij.jumpkind == "Ijk_Boring" and not ij.resolved_targets:
                 ij_by_funcaddr[ij.func_addr].append(ij)
 
-        for func_pos, func_addr in enumerate(all_func_addrs):
-            if func_addr in functions_to_remove or func_addr not in ij_by_funcaddr:
+        if not ij_by_funcaddr:
+            return set()
+
+        # The native store already has a sorted, unique address index.
+        # Snapshot it once and look up only unresolved jump owners. Keep
+        # the position in the full list for the range of possible merges.
+        candidates: Iterable[tuple[int, int]]
+        if type(functions) is RecoveryFunctionManager and all(type(a) is int or a is None for a in ij_by_funcaddr):
+            all_func_addrs = functions.store.addrs()
+            candidates = (
+                (bisect_left(all_func_addrs, a), a) for a in sorted(k for k in ij_by_funcaddr if k is not None)
+            )
+        else:
+            all_func_addrs = sorted(set(functions.keys()))
+            candidates = ((i, a) for i, a in enumerate(all_func_addrs) if a in ij_by_funcaddr)
+        for func_pos, func_addr in candidates:
+            if (
+                func_addr in functions_to_remove
+                or func_pos == len(all_func_addrs)
+                or all_func_addrs[func_pos] != func_addr
+            ):
                 continue
 
             function = functions.get_by_addr(func_addr)
@@ -2866,6 +2970,31 @@ class CFGBase(Analysis):
         """
         return end
 
+    def _jumpout_plans(
+        self, builder: FunctionsBuilder, pairs: list[tuple[int, int]]
+    ) -> dict[int, tuple[int, int, bool] | None]:
+        """Precheck jumpout sites whose properties are independent of previous merges."""
+        return {}
+
+    def _mergeable_jumpout_block(self, func_0, block_node, *, jumps_over_loop_body=False) -> bool:
+        block = func_0.get_block(block_node.addr, block_node.size)
+        # Skip alignment blocks
+        if self._is_noop_block(self.project.arch, block):
+            return False
+        if (
+            self.project.arch.capstone_support
+            and block.capstone.insns
+            and all(self._is_noop_insn(insn) for insn in block.capstone.insns)
+        ):
+            return False
+        if block.vex_nostmt.jumpkind not in ("Ijk_Boring", "Ijk_InvalICache"):
+            return False
+        irsb = self._lift(block_node.addr, size=block_node.size).vex
+        if self._is_mips_jump_through_t9(irsb):
+            # The first function ends with a tail call to the second function
+            return False
+        return jumps_over_loop_body or not all(isinstance(stmt, pyvex.stmt.IMark) for stmt in irsb.statements)
+
     def _is_mips_jump_through_t9(self, irsb: pyvex.IRSB) -> bool:
         """
         Test if a block ends with a MIPS jump through t9. Such a jump is a tail call, because PIC code computes gp from
@@ -2908,46 +3037,52 @@ class CFGBase(Analysis):
         :rtype:                             set
         """
 
+        functions_to_remove = set()
+        adjusted_cfgnodes = set()
+        pairs: Iterable[tuple[int, int]]
+        plans = {}
         if isinstance(blockaddr_to_funcaddr, FunctionsBuilder):
-            addr_pairs = self._irrational_start_candidates(blockaddr_to_funcaddr, predetermined_function_addrs)
+            pairs = blockaddr_to_funcaddr.adjacent_candidates(predetermined_function_addrs)
+            plans = self._jumpout_plans(blockaddr_to_funcaddr, pairs)
         else:
             addrs = sorted(
                 k for k in functions if not self.project.is_hooked(k) and not self.project.simos.is_syscall_addr(k)
             )
-            addr_pairs = zip(addrs[:-1], addrs[1:])
-        functions_to_remove = set()
-        adjusted_cfgnodes = set()
-
-        for addr_0, addr_1 in addr_pairs:
-            if addr_1 in predetermined_function_addrs:
-                continue
-            if addr_0 in functions_to_remove:
+            pairs = ((a, b) for a, b in zip(addrs, addrs[1:]) if b not in predetermined_function_addrs)
+        for addr_0, addr_1 in pairs:
+            # A rejected immutable jumpout cannot become eligible after a
+            # graph edit. Avoid looking up either live function in that case.
+            if addr_0 in functions_to_remove or (addr_0 in plans and plans[addr_0] is None):
                 continue
 
-            # first check: if there are no incoming edges to addr_1 or any non-boring edges to addr_1, skip
+            # Earlier pairs may have merged nodes. Read the current predecessors at this point.
+            preds = None
+            pred_count = None
+            if isinstance(blockaddr_to_funcaddr, FunctionsBuilder):
+                pred_count = blockaddr_to_funcaddr.merge_predecessors(addr_0, addr_1)
+                if not pred_count:
+                    continue
             cfgnode_1 = self.model.get_any_node(addr_1, force_fastpath=True)
             if cfgnode_1 is None:
                 continue
-            cfgnode_1_preds = self.model.get_predecessors_and_jumpkinds(cfgnode_1, excluding_fakeret=True)
-            if not cfgnode_1_preds:
-                continue
-            abort = False
-            for _, jumpkind in cfgnode_1_preds:
-                if jumpkind != "Ijk_Boring":
-                    abort = True
-                    break
-            if abort:
-                continue
-
-            if isinstance(functions, RecoveryFunctionManager):
-                # the checks on the blocks and the jumpout sites of the function below, without a function view
-                graph_0 = functions.store.graph(addr_0)
-                if graph_0.local_count() == 0 or len(graph_0.sites(SiteKind.JUMPOUT)) != 1:
+            if pred_count is None:
+                preds = self.model.get_predecessors_and_jumpkinds(cfgnode_1, excluding_fakeret=True)
+                if not preds or any(jumpkind != "Ijk_Boring" for _, jumpkind in preds):
                     continue
+                pred_count = len(preds)
 
-            func_0 = functions.get_by_addr(addr_0)
-
-            if len(func_0.block_addrs_set) >= 1:
+            if addr_0 in plans:
+                plan = plans[addr_0]
+                assert plan is not None
+                site, size, join = plan
+                cfgnode_0 = self.model.get_any_node(site, force_fastpath=True)
+                if cfgnode_0 is None:
+                    continue
+                cfgnode_1_merged = join and pred_count <= 1 and cfgnode_0.size == size and site + size == cfgnode_1.addr
+            else:
+                func_0 = functions.get_by_addr(addr_0)
+                if not func_0.block_addrs_set:
+                    continue
                 if len(func_0.jumpout_sites) != 1:
                     continue
                 block_node = func_0.jumpout_sites[0]
@@ -2955,22 +3090,6 @@ class CFGBase(Analysis):
                     continue
                 if block_node.size == 0:
                     # skip empty blocks (that are usually caused by lifting failures)
-                    continue
-                block = func_0.get_block(block_node.addr, block_node.size)
-                # Skip alignment blocks
-                if self._is_noop_block(self.project.arch, block):
-                    continue
-                if (
-                    self.project.arch.capstone_support
-                    and block.capstone.insns
-                    and all(self._is_noop_insn(insn) for insn in block.capstone.insns)
-                ):
-                    continue
-                if block.vex_nostmt.jumpkind not in ("Ijk_Boring", "Ijk_InvalICache"):
-                    continue
-                irsb = self._lift(block_node.addr, size=block_node.size).vex
-                if self._is_mips_jump_through_t9(irsb):
-                    # The first function ends with a tail call to the second function
                     continue
                 # When the code right after the first function belongs to the second function, the first function is
                 # the entry of a loop and jumps over the loop body to the loop condition. For example, skip_whitespace
@@ -2982,8 +3101,7 @@ class CFGBase(Analysis):
                     and block_end < addr_1
                     and block_end in functions.get_by_addr(addr_1).block_addrs_set
                 )
-                if not jumps_over_loop_body and all(isinstance(stmt, pyvex.stmt.IMark) for stmt in irsb.statements):
-                    # the first block is empty
+                if not self._mergeable_jumpout_block(func_0, block_node, jumps_over_loop_body=jumps_over_loop_body):
                     continue
 
                 # does the first block transition to the next function?
@@ -3005,29 +3123,19 @@ class CFGBase(Analysis):
                 if cfgnode_0 is None:
                     continue
 
-                # who's jumping to or calling cfgnode_1?
-                func_1 = functions[addr_1]
-                abort = False
-                for pred, jumpkind in cfgnode_1_preds:
-                    if pred.addr in func_0.block_addrs_set and jumpkind == "Ijk_Boring":
-                        # this is the transition from function 0
+                # The Rust builder already checked ownership of all incoming edges.
+                if preds is not None:
+                    func_1 = functions[addr_1]
+                    if any(
+                        pred.addr not in func_0.block_addrs_set and pred.addr not in func_1.block_addrs_set
+                        for pred, _ in preds
+                    ):
                         continue
-                    if pred.addr in func_1.block_addrs_set:
-                        # this is a transition from function 1 itself
-                        continue
-                    # found an unexpected edge. give up
-                    abort = True
-                    break
-                if abort:
-                    continue
-
-                # Merge functions addr_0 and addr_1
-                l.debug("Merging function %#x into %#x.", addr_1, addr_0)
 
                 cfgnode_1_merged = False
                 # we only merge two CFG nodes if the first one does not end with a branch instruction and there are no
                 # other predecessors to CFG node addr_1
-                if len(func_0.block_addrs_set) == 1 and len(out_edges) == 1 and len(cfgnode_1_preds) <= 1:
+                if len(func_0.block_addrs_set) == 1 and len(out_edges) == 1 and pred_count <= 1:
                     outedge_src, outedge_dst, outedge_data = out_edges[0]
                     if (
                         outedge_src.addr == cfgnode_0.addr
@@ -3038,11 +3146,15 @@ class CFGBase(Analysis):
                         and outedge_data.get("stmt_idx", None) == DEFAULT_STATEMENT
                     ):
                         cfgnode_1_merged = True
-                        self._merge_cfgnodes(cfgnode_0, cfgnode_1)
-                        adjusted_cfgnodes.add(cfgnode_0)
-                        adjusted_cfgnodes.add(cfgnode_1)
+            l.debug("Merging function %#x into %#x.", addr_1, addr_0)
+            if cfgnode_1_merged:
+                self._merge_cfgnodes(cfgnode_0, cfgnode_1)
+                adjusted_cfgnodes.add(cfgnode_0)
+                adjusted_cfgnodes.add(cfgnode_1)
 
-                # Merge the two functions
+            if isinstance(blockaddr_to_funcaddr, FunctionsBuilder):
+                blockaddr_to_funcaddr.merge_blocks(addr_0, addr_1, cfgnode_1_merged)
+            else:
                 func_1 = functions[addr_1]
                 for block_addr in func_1.block_addrs:
                     if block_addr == addr_1 and cfgnode_1_merged:
@@ -3051,28 +3163,12 @@ class CFGBase(Analysis):
                     func_merge_with_addr = self._addr_to_funcaddr(addr_0, blockaddr_to_funcaddr, functions)
                     blockaddr_to_funcaddr[block_addr] = func_merge_with_addr
 
-                functions_to_remove.add(addr_1)
+            functions_to_remove.add(addr_1)
 
         for to_remove in functions_to_remove:
             del functions[to_remove]
 
         return functions_to_remove, adjusted_cfgnodes
-
-    @staticmethod
-    def _irrational_start_candidates(
-        builder: FunctionsBuilder, predetermined_function_addrs: set[int]
-    ) -> Iterator[tuple[int, int]]:
-        """
-        The pairs of adjacent functions that _process_irrational_function_starts() must look at. The FunctionsBuilder
-        runs the checks on the CFG nodes and on the graph of the first function for each pair when the pair is
-        reached, because merging two CFG nodes updates the CFG.
-        """
-        builder.begin_irrational_starts(predetermined_function_addrs)
-        pos = 0
-        while (candidate := builder.next_irrational_start(pos)) is not None:
-            idx, addr_0, addr_1 = candidate
-            yield addr_0, addr_1
-            pos = idx + 1
 
     def _process_jump_table_targeted_functions(
         self, functions, predetermined_function_addrs, blockaddr_to_funcaddr
@@ -3110,7 +3206,17 @@ class CFGBase(Analysis):
 
         functions_to_remove = set()
 
-        for func_addr in functions:
+        # RecoveryFunctionManager iterates in ascending address order.
+        # A sparse jump table should only need to probe its own targets.
+        candidates = functions
+        if (
+            type(functions) is RecoveryFunctionManager
+            and len(jumptable_entries) < len(functions)
+            and all(type(a) is int and 0 <= a < 1 << 64 for a in jumptable_entries)
+        ):
+            candidates = sorted(addr for addr in jumptable_entries if functions.contains_addr(addr))
+
+        for func_addr in candidates:
             if func_addr in predetermined_function_addrs:
                 continue
             if func_addr in jumptable_entries:

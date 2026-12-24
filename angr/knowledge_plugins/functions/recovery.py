@@ -20,6 +20,7 @@ import networkx
 
 from angr.codenode import CodeNode
 from angr.errors import SimEngineError
+from angr.knowledge_plugins.labels import label_addresses
 from angr.knowledge_plugins.native_addr import MAX_ADDR, addr_overflow, clamp_irange
 from angr.knowledge_plugins.plugin import KnowledgeBasePlugin
 from angr.rustylib.function_graph import NodeKind
@@ -759,7 +760,7 @@ class RecoveryFunctionManager(FunctionManager[int]):
         project = self._kb._project
         if self._lazy_views and isinstance(self._index, FunctionIndex):
             self._store.set_plain_factory(
-                self._kb.labels, project._sim_procedures, project.simos.is_syscall_addr, self._index
+                label_addresses(self._kb.labels), project._sim_procedures, project.simos.is_syscall_addr, self._index
             )
 
     def _view(self, addr) -> RecoveryFunction | None:
@@ -806,6 +807,42 @@ class RecoveryFunctionManager(FunctionManager[int]):
         """
         Called by the store's recovery API for a missing function, the way FunctionManager creates one on access.
         """
+        if (
+            not syscall
+            and type(self) is RecoveryFunctionManager
+            and self._lazy_views
+            and isinstance(self._index, FunctionIndex)
+        ):
+            project = self._kb._project
+            if project.is_hooked(addr):
+                from angr.procedures.stubs.ReturnUnconstrained import ReturnUnconstrained
+
+                stub = project.hooked_by(addr)
+                # A guessed prototype installs neither a convention nor a
+                # signature. Everything else needed by _attach is in the
+                # store. Retain the usual factory for nonstandard hooks.
+                if (
+                    type(stub) is ReturnUnconstrained
+                    and stub.guessed_prototype is True
+                    and stub.DYNAMIC_RET is False
+                    and stub.returns is True
+                    and type(stub.library_name) is str
+                    and not project.simos.is_syscall_addr(addr)
+                    and not addr_overflow(addr)
+                ):
+                    labels = label_addresses(self._kb.labels)
+                    name = labels.get(addr, stub.display_name) if type(labels) is dict else None
+                    if type(name) is str:
+                        store = self._store
+                        store.create(addr)
+                        store.set_is_simprocedure(addr, True)
+                        store.set_is_plt(addr, self.is_plt_cached(addr))
+                        store.set_name(addr, name)
+                        store.set_binary_name(addr, stub.library_name)
+                        store.set_returning(addr, True)
+                        self._index.set_from_signature(addr, None)
+                        self.function_name_changed(addr, None, name)
+                        return
         func = self._create(addr)
         if syscall:
             func.is_syscall = True

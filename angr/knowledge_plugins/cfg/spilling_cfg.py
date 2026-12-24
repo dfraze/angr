@@ -12,7 +12,7 @@ import logging
 import uuid
 import weakref
 from collections import defaultdict
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Sequence
 from typing import TYPE_CHECKING, Literal, TypeGuard, overload
 
 import lmdb
@@ -354,14 +354,15 @@ class CFGSegmentStore:
     def put(self, window: int, data: bytes) -> None:
         self.put_many([(window, data)])
 
-    def put_many(self, items: list[tuple[int, bytes]]) -> None:
+    def put_many(self, items: Sequence[tuple[int, bytes | memoryview]]) -> None:
         """Write several segments in one transaction: all of them, or none if it fails."""
         db = self._open()
         while True:
             try:
-                with self.rtdb.begin_txn(db, write=True) as txn:
-                    for window, data in items:
-                        txn.put(self._key(window), data)
+                # Recreate the input on retries. putmulti can consume a prefix
+                # of it before the transaction runs out of mapped space.
+                with self.rtdb.begin_txn(db, write=True) as txn, txn.cursor() as cursor:
+                    cursor.putmulti((self._key(window), data) for window, data in items)
                 return
             except lmdb.MapFullError:
                 if not self.rtdb.increase_lmdb_map_size():
@@ -788,7 +789,10 @@ class SpillingCFG:
         g = self._graph
         if self._segment_budget is None or self._rtdb is None or g.paged:
             return
-        g.attach_backend(CFGSegmentStore(self._rtdb), self._segment_budget)
+        # Function spill and graph flush share this map. Retrying either
+        # transaction after a MapFullError can copy tens of MiB twice.
+        self._rtdb.hint_initial_map_size(self._segment_budget)
+        g.attach_backend(CFGSegmentStore(self._rtdb), self._segment_budget, use_buffers=True, packed=True)
 
     @property
     def paged(self) -> bool:
@@ -1109,7 +1113,7 @@ class SpillingCFG:
                 extra["stmt_idx"] = stmt_idx
                 stmt_idx = None
 
-        self._graph.add_edge(src_id, dst_id, present, jumpkind, ins_addr, stmt_idx)
+        self._graph._record_edge(src_id, dst_id, present, jumpkind, ins_addr, stmt_idx)
 
         if len(attr) != n_std or extra:
             extra = extra or {}
