@@ -65,6 +65,57 @@ class TestBVOperations(unittest.TestCase):
                     assert op(lhs, n) is op(lhs, word)
                     assert op(n, lhs) is op(word, lhs)
 
+    def test_python_integer_width_inference(self):
+        # Two Python integers determine a width jointly before arithmetic.
+        for a, b, expected in (
+            (0, 0, 1),
+            (15, 1, 4),
+            (-15, 1, 8),
+            (1 << 63, 3, 64),
+            (-(1 << 63), 3, 128),
+            (1 << 64, -(1 << 63) - 1, 128),
+            (-1, 1 << 257, 512),
+        ):
+            result = claripy.Add(a, b)
+            assert len(result) == expected
+            assert result.concrete_value == (a + b) % (1 << expected)
+
+    def test_python_integer_coercion_boundaries(self):
+        class DerivedInt(int):
+            pass
+
+        limit = 1 << 63
+        for bits in (7, 32, 64, 65, 129):
+            symbol = claripy.BVS("operand", bits)
+            for value in (-limit - 1, -limit, -1, 0, limit - 1, limit, 1 << 4096, DerivedInt(13), True):
+                expected = claripy.BVV(int(value) % (1 << bits), bits)
+                assert (symbol + value) is (symbol + expected)
+                assert (symbol == value) is (symbol == expected)
+                assert (value - symbol) is (expected - symbol)
+                assert claripy.Add(symbol, value, 1) is claripy.Add(symbol, expected, claripy.BVV(1, bits))
+
+    def test_python_int_subclass_conversion_order(self):
+        events = []
+
+        class Operand(int):
+            def bit_length(self):
+                events.append(int(self))
+                return super().bit_length()
+
+        # An int subclass may run conversion hooks. Extract the operand
+        # before checking the other argument or inferring a result width.
+        n = Operand(7)
+        assert claripy.Add(n, claripy.BVV(1, 8)).concrete_value == 8
+        expected = events.copy()
+        events.clear()
+        with self.assertRaises(claripy.ClaripyError):
+            claripy.Add(n, object())
+        assert events == expected
+        events.clear()
+        with self.assertRaises(claripy.ClaripyError):
+            claripy.Concat(n)
+        assert events == expected
+
     def test_literal_unsigned_division_and_remainder(self):
         for bits in (1, 7, 8, 32, 63, 64, 65, 129, 521):
             modulus = 1 << bits

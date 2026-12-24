@@ -77,7 +77,7 @@ impl BV {
             && self.inner.annotations().is_empty()
             && let CoerceBV::Int(n) = other
         {
-            let rhs = BitVec::from((n, x.len()));
+            let rhs = n.to_bv(py, x.len())?;
             return Self::fold_binary(py, fold(x.clone(), rhs));
         }
         Self::binary_terms(
@@ -1087,21 +1087,11 @@ pub fn BVV<'py>(
     value: Bound<PyAny>,
     size: Option<u32>,
 ) -> Result<Bound<'py, BV>, PyErr> {
-    // A word-sized BV needs only the low 64 bits, even for negative or
-    // arbitrarily large integers. Keep custom conversions on the general path.
-    if let Some(bits @ 1..=64) = size
-        && value.is_exact_instance_of::<PyInt>()
+    if let Some(bits) = size
+        && let Ok(n) = value.cast_exact::<PyInt>()
     {
-        // SAFETY: value is a live, borrowed Python int. This stable ABI
-        // conversion reduces it modulo 2^64 without a signed overflow error.
-        let n = unsafe { pyo3::ffi::PyLong_AsUnsignedLongLongMask(value.as_ptr()) };
-        if n == u64::MAX
-            && let Some(err) = PyErr::take(py)
-        {
-            return Err(err);
-        }
         let a = GLOBAL_CONTEXT
-            .bvv(BitVec::from((n, bits)))
+            .bvv(super::coerce::int_to_bv(n, bits)?)
             .map_err(ClaripyError::from)?;
         return Ok(BV::new(py, &a)?);
     }

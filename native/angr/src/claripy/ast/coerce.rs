@@ -1,6 +1,6 @@
 use std::{cmp::max, str};
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use pyo3::buffer::PyBuffer;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyMemoryView};
 
@@ -11,7 +11,7 @@ use crate::claripy::prelude::*;
 /// width of the other operands by the `unpack*` methods.
 pub enum CoerceBV {
     BV(AstRef<'static>),
-    Int(BigInt),
+    Int(IntegerOperand),
     Bool(AstRef<'static>),
 }
 
@@ -28,7 +28,7 @@ impl CoerceBV {
                 }
             }
             CoerceBV::Int(int) => {
-                let bv = BitVec::from((int.clone(), size));
+                let bv = Python::attach(|py| int.to_bv(py, size))?;
                 Ok(GLOBAL_CONTEXT.bvv(bv)?)
             }
             CoerceBV::Bool(bool_val) => {
@@ -71,12 +71,19 @@ impl CoerceBV {
                 // Both are Int or Bool - guess size
                 match (lhs, rhs) {
                     (CoerceBV::Int(lhs_int), CoerceBV::Int(rhs_int)) => {
-                        let mut size = max(lhs_int.bits() as u32, rhs_int.bits() as u32);
-                        if *lhs_int < BigInt::ZERO || *rhs_int < BigInt::ZERO {
+                        // With no BV operand the full integers determine the width.
+                        let (left, right) = Python::attach(|py| -> PyResult<_> {
+                            Ok((lhs_int.to_bigint(py)?, rhs_int.to_bigint(py)?))
+                        })?;
+                        let mut size = max(left.bits() as u32, right.bits() as u32);
+                        if left < BigInt::ZERO || right < BigInt::ZERO {
                             size += 1;
                         }
                         let size = size.next_power_of_two();
-                        Ok((lhs.unpack(size, false)?, rhs.unpack(size, false)?))
+                        Ok((
+                            GLOBAL_CONTEXT.bvv(BitVec::from((left, size)))?,
+                            GLOBAL_CONTEXT.bvv(BitVec::from((right, size)))?,
+                        ))
                     }
                     _ => {
                         // Bool/Bool or Bool/Int combinations - default to 1-bit
@@ -133,6 +140,54 @@ impl CoerceBV {
     }
 }
 
+/// Only exact integers can wait for a width. Subclasses may run Python
+/// conversion hooks or raise during argument extraction.
+pub enum IntegerOperand {
+    Builtin(Py<PyInt>),
+    Converted(BigInt),
+}
+
+impl IntegerOperand {
+    fn to_bigint(&self, py: Python<'_>) -> PyResult<BigInt> {
+        match self {
+            Self::Builtin(n) => n.extract(py),
+            Self::Converted(n) => Ok(n.clone()),
+        }
+    }
+
+    pub(super) fn to_bv(&self, py: Python<'_>, bits: u32) -> PyResult<BitVec> {
+        match self {
+            Self::Builtin(n) => int_to_bv(n.bind(py), bits),
+            Self::Converted(n) => Ok(BitVec::from((n.clone(), bits))),
+        }
+    }
+}
+
+/// Convert an exact Python integer after the target width is known.
+pub(super) fn int_to_bv(value: &Bound<'_, PyInt>, bits: u32) -> PyResult<BitVec> {
+    if bits <= 64 {
+        // SAFETY: the live Python int is reduced modulo 2^64, including
+        // negative and arbitrarily large inputs.
+        let n = unsafe { pyo3::ffi::PyLong_AsUnsignedLongLongMask(value.as_ptr()) };
+        if n == u64::MAX
+            && let Some(err) = PyErr::take(value.py())
+        {
+            return Err(err);
+        }
+        return Ok(BitVec::from((n, bits)));
+    }
+    // SAFETY: value is an exact Python int. Overflow tells us which
+    // arbitrary-precision representation to request without raising.
+    let mut overflow = 0;
+    let n = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    Ok(match overflow {
+        0 if n >= 0 => BitVec::from((n as u64, bits)),
+        0 => BitVec::from((BigInt::from(n), bits)),
+        1 => BitVec::from((value.extract::<BigUint>()?, bits)),
+        _ => BitVec::from((value.extract::<BigInt>()?, bits)),
+    })
+}
+
 /// A one-dimensional byte view iterates over unsigned bytes. Copy its
 /// logical contents at once, preserving strides and negative steps. Other
 /// formats (e.g. a view of u16s) must still convert element by element.
@@ -160,7 +215,12 @@ impl<'py> FromPyObject<'_, 'py> for CoerceBV {
         if let Ok(bv_val) = val.cast::<BV>() {
             Ok(CoerceBV::BV(bv_val.get().inner.clone()))
         } else if let Ok(int_val) = val.cast::<PyInt>() {
-            Ok(CoerceBV::Int(int_val.extract::<BigInt>()?))
+            let operand = if int_val.is_exact_instance_of::<PyInt>() {
+                IntegerOperand::Builtin(int_val.to_owned().unbind())
+            } else {
+                IntegerOperand::Converted(int_val.extract::<BigInt>()?)
+            };
+            Ok(CoerceBV::Int(operand))
         } else if let Ok(bool_val) = val.cast::<Bool>() {
             Ok(CoerceBV::Bool(bool_val.get().inner.clone()))
         } else if let Ok(raw) = val.cast_exact::<PyBytes>() {
