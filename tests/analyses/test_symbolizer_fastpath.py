@@ -99,6 +99,31 @@ class TestSymbolizerFastpath(unittest.TestCase):
             self.engine.state = self.state
             assert not self.engine._can_run_fast()
 
+    def test_expression_dispatch_preserves_fallbacks(self):
+        self.engine.state = self.state
+        zero = claripy.BVV(0, 32)
+        self.state.scratch.temps = [zero, None]
+        assert self.engine._fast_expr(pyvex.expr.RdTmp(0)) is zero
+        assert self.engine._fast_expr(pyvex.expr.Const(pyvex.const.U32(0))) is zero
+
+        # Floating constants can contain integer bit patterns. They still
+        # belong to the floating-point handler, even on subsequent reads.
+        for expr in (
+            pyvex.expr.Const(pyvex.const.F32(0.0)),
+            pyvex.expr.Const(pyvex.const.F32i(0)),
+            pyvex.expr.Const(pyvex.const.F64i(0)),
+            pyvex.expr.Get(8, "Ity_F32"),
+            pyvex.expr.Get(-1, "Ity_I32"),
+            pyvex.expr.RdTmp(-1),
+            pyvex.expr.RdTmp(1),
+            pyvex.expr.RdTmp(2),
+        ):
+            handler = mock.Mock()
+            with self.subTest(expr=expr), mock.patch.object(self.engine, "_vex_expr_handlers", {expr.tag_int: handler}):
+                assert self.engine._fast_expr(expr) is handler.return_value
+                assert self.engine._fast_expr(expr) is handler.return_value
+                assert handler.call_args_list == [mock.call(expr), mock.call(expr)]
+
     def test_mapped_integer_operations(self):
         for op, (width, _) in _BINARY.items():
             expr = pyvex.expr.Binop(op, [pyvex.expr.RdTmp(0), pyvex.expr.RdTmp(1)])

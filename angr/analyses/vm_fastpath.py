@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import pyvex
+from pyvex.expr import Binop, Const, Get, RdTmp
+from pyvex.stmt import IMark, Put, WrTmp
 
 from angr import claripy
 from angr import sim_options as o
+from angr.claripy.ast import BV
 from angr.engines.vex.claripy import irop
 from angr.engines.vex.claripy.datalayer import _type_bits
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
@@ -36,15 +39,24 @@ _INSTRUMENTED = (
 # These scalar operations have identical input and output widths. For two
 # correctly sized BVs, SimIROp._op_mapped dispatches directly to this method.
 _BINARY = {
-    f"Iop_{op}{width}": (width, getattr(claripy.ast.BV, irop.operation_map[op]))
+    f"Iop_{op}{width}": (width, getattr(BV, irop.operation_map[op]))
     for op in ("Add", "Sub", "Mul", "And", "Or", "Xor")
     for width in (8, 16, 32, 64)
 }
+_FAST_STATEMENTS = (WrTmp, Put, IMark)
 
 
 @lru_cache(maxsize=4096)
-def _constant(ty, n):
+def _constant(ty: str, n: int) -> BV | None:
+    # F32i and F64i store integer bits but still require floating-point dispatch.
+    if ty.startswith("Ity_F"):
+        return None
     return claripy.BVV(n, _type_bits(ty))
+
+
+@cache
+def _register_bytes(ty: str) -> int | None:
+    return None if ty.startswith("Ity_F") else _type_bits(ty) // 8
 
 
 class VMInternalBreakpoint(BP):
@@ -112,23 +124,27 @@ class VMFastpath:
 
     def _fast_expr(self, expr):
         kind = type(expr)
-        if kind is pyvex.expr.RdTmp or kind is DataSensitiveRdTmp:
+        if kind is RdTmp or kind is DataSensitiveRdTmp:
             temps = self.state.scratch.temps
-            if 0 <= expr.tmp < len(temps) and (value := temps[expr.tmp]) is not None:
+            tmp = expr.tmp
+            if 0 <= tmp < len(temps) and (value := temps[tmp]) is not None:
                 return value
             # Let scratch report missing temporaries as usual.
-        elif kind is pyvex.expr.Const:
+        elif kind is Const:
             con = expr.con
-            if type(con.value) is int and not con.type.startswith("Ity_F"):
-                return _constant(con.type, con.value)
-        elif kind is pyvex.expr.Get and expr.offset >= 0 and not expr.ty.startswith("Ity_F"):
-            return PagedMemoryMixin._read_register(self.state.registers, expr.offset, _type_bits(expr.ty) // 8)
-        elif kind is pyvex.expr.Binop and len(expr.args) == 2 and (operation := _BINARY.get(expr.op)) is not None:
+            value = con.value
+            if type(value) is int and (literal := _constant(con.type, value)) is not None:
+                return literal
+        elif kind is Get and expr.offset >= 0:
+            size = _register_bytes(expr.ty)
+            if size is not None:
+                return PagedMemoryMixin._read_register(self.state.registers, expr.offset, size)
+        elif kind is Binop and len(expr.args) == 2 and (operation := _BINARY.get(expr.op)) is not None:
             width, method = operation
             # Keep the per-expression callbacks, including constant propagation.
             a = self._handle_vex_expr(expr.args[0])
             b = self._handle_vex_expr(expr.args[1])
-            if type(a) is claripy.ast.BV and type(b) is claripy.ast.BV and len(a) == len(b) == width:
+            if type(a) is BV and type(b) is BV and len(a) == len(b) == width:
                 try:
                     return method(a, b)
                 except (TypeError, ValueError, SimValueError, claripy.ClaripyError):
@@ -139,18 +155,19 @@ class VMFastpath:
     def _handle_vex_stmt(self, stmt):
         if not self._fast_block:
             return super()._handle_vex_stmt(stmt)
-        if type(stmt) not in (pyvex.stmt.WrTmp, pyvex.stmt.Put, pyvex.stmt.IMark):
+        kind = type(stmt)
+        if kind not in _FAST_STATEMENTS:
             return super()._handle_vex_stmt(stmt)
         scratch = self.state.scratch
         scratch.stmt_idx = self.stmt_idx
         try:
-            if type(stmt) is pyvex.stmt.IMark:
+            if kind is IMark:
                 return heavy.HeavyVEXMixin._handle_vex_stmt_IMark(self, stmt)
             data = self._handle_vex_expr(stmt.data)
-            if type(stmt) is pyvex.stmt.WrTmp:
+            if kind is WrTmp:
                 scratch.temps[stmt.tmp] = data
-            elif type(data) is claripy.ast.BV and stmt.offset >= 0 and len(data) and len(data) % 8 == 0:
-                PagedMemoryMixin._write_register(self.state.registers, stmt.offset, data, len(data) // 8)
+            elif type(data) is BV and stmt.offset >= 0 and (bits := len(data)) and bits % 8 == 0:
+                PagedMemoryMixin._write_register(self.state.registers, stmt.offset, data, bits // 8)
             else:
                 self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(stmt.offset)), data)
         except SimError:
