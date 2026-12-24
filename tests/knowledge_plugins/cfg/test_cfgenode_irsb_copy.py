@@ -146,6 +146,33 @@ class TestCFGENodeIRSBCopy(unittest.TestCase):
         with self.assertRaisesRegex(AttributeError, "failed to copy marker"):
             clone_irsb(irsb)
 
+    def test_clone_keeps_lazy_operator_and_operand_aliases(self):
+        block = _lift(STRAIGHT)
+        address = pyvex.expr.RdTmp(3)
+        load = pyvex.expr.Load("Iend_LE", "Ity_I32", address)
+        unary = pyvex.expr.Unop("Iop_Not32", [load])
+        binary = pyvex.expr.Binop(None, [unary, unary], op_int=pyvex.irop_enums_to_ints["Iop_Add32"])
+        block.statements.append(pyvex.stmt.Store(address, binary, "Iend_LE"))
+
+        store = clone_irsb(block).statements[-1]
+        assert store.data._op is None and binary._op is None
+        assert store.data.op == "Iop_Add32" and binary._op is None
+        assert store.data.args is not binary.args
+        assert store.data.args[0] is store.data.args[1] and store.data.args[0] is not unary
+        assert store.data.args[0].args is not unary.args
+        assert store.addr is not address
+        assert store.data.args[0].args[0].addr is store.addr
+
+    def test_clone_unusual_operator_arguments(self):
+        block = _lift(STRAIGHT)
+        first = pyvex.expr.RdTmp(1)
+        block.next = pyvex.expr.Binop("Iop_Add64", (first, first))
+        copied = clone_irsb(block).next
+        assert isinstance(copied.args, tuple)
+        assert copied.args[0] is copied.args[1] and copied.args[0] is not first
+        block.next = pyvex.expr.Unop("Iop_Not64", [])
+        assert clone_irsb(block).next.args == []
+
     def test_clone_matches_deepcopy(self):
         irsb = _lift(BRANCH)
         assert irsb.exit_statements  # populate the lazy cache so that the clone must remap the cache

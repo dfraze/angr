@@ -58,6 +58,10 @@ _PUT = _ir_layout(pyvex.stmt.Put, "data", "offset")
 _CONST = _ir_layout(pyvex.expr.Const, "_con")
 _GET = _ir_layout(pyvex.expr.Get, "offset", "ty_int")
 _IMARK = _ir_layout(pyvex.stmt.IMark, "addr", "len", "delta")
+_BINOP = _ir_layout(pyvex.expr.Binop, "_op", "op_int", "args")
+_UNOP = _ir_layout(pyvex.expr.Unop, "op", "args")
+_LOAD = _ir_layout(pyvex.expr.Load, "end", "ty", "addr")
+_STORE = _ir_layout(pyvex.stmt.Store, "addr", "data", "end")
 _INT_CONSTANTS = frozenset(
     _ir_layout(cls, "_value")
     for cls in (pyvex.const.U1, pyvex.const.U8, pyvex.const.U16, pyvex.const.U32, pyvex.const.U64)
@@ -101,6 +105,30 @@ def _clone_ir(obj, memo: dict):
                 return new
             if t is _IMARK and type(obj.addr) is int and type(obj.len) is int and type(obj.delta) is int:
                 new.addr, new.len, new.delta = obj.addr, obj.len, obj.delta
+                return new
+            if (
+                t is _BINOP
+                and (obj._op is None or type(obj._op) is str)
+                and (obj.op_int is None or type(obj.op_int) is int)
+                and type(obj.args) is list
+                and len(obj.args) == 2
+            ):
+                # Reading .op would populate a lazy field on the original block.
+                new._op, new.op_int = obj._op, obj.op_int
+                new.args = [_clone_ir(obj.args[0], memo), _clone_ir(obj.args[1], memo)]
+                return new
+            if t is _UNOP and type(obj.op) is str and type(obj.args) is list and len(obj.args) == 1:
+                new.op = obj.op
+                new.args = [_clone_ir(obj.args[0], memo)]
+                return new
+            if t is _LOAD and type(obj.end) is str and type(obj.ty) is str:
+                new.end, new.ty = obj.end, obj.ty
+                new.addr = _clone_ir(obj.addr, memo)
+                return new
+            if t is _STORE and type(obj.end) is str:
+                new.end = obj.end
+                new.addr = _clone_ir(obj.addr, memo)
+                new.data = _clone_ir(obj.data, memo)
                 return new
             if t in _INT_CONSTANTS and type(obj._value) is int:
                 new._value = obj._value
