@@ -68,20 +68,20 @@ _INT_CONSTANTS = frozenset(
 )
 
 
+# Bind the allocator once for all the nodes in a block.
+_new_ir = object.__new__
+
+
 def _clone_ir(obj, memo: dict):
     t = type(obj)
-    if t is int or t is str or obj is None or t is bool or t is float or t is bytes:
-        return obj
-    if t is list:
-        return [_clone_ir(x, memo) for x in obj]
-    if t is tuple:
-        return tuple(_clone_ir(x, memo) for x in obj)
+    # The specialized cases below copy scalar fields directly, so most
+    # recursive calls see another IR node.
     if isinstance(obj, VEXObject):
         key = id(obj)
         new = memo.get(key)
         if new is not None:
             return new
-        new = object.__new__(t)
+        new = _new_ir(t)
         memo[key] = new
         # These exact classes are common on a lifted block. Keep the
         # general copier for subclasses, dynamic fields and unusual values.
@@ -150,6 +150,12 @@ def _clone_ir(obj, memo: dict):
         if has_dict:
             new.__dict__.update({k: _clone_ir(v, memo) for k, v in vars(obj).items()})
         return new
+    if t is int or t is str or obj is None or t is bool or t is float or t is bytes:
+        return obj
+    if t is list:
+        return [_clone_ir(x, memo) for x in obj]
+    if t is tuple:
+        return tuple(_clone_ir(x, memo) for x in obj)
     if isinstance(obj, archinfo.Arch):
         return obj
     return copy.deepcopy(obj, memo)
