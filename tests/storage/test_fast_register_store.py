@@ -30,6 +30,50 @@ def _attrs(state, prefix):
 
 
 class TestFastRegisterStore(unittest.TestCase):
+    def test_split_reads_try_the_single_value_once(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            with self.subTest(memory=memory_type):
+                state = _state(memory_type)
+                assert fast_register_store(state, 32, claripy.BVS("word", 32), inspect=False)
+                assert fast_register_store(state, 34, claripy.BVV(0x1122, 16), inspect=False)
+                expected = state.registers.load(32, 4, inspect=False)
+                page = state.registers._pages[0]
+                with patch.object(page, "load_single", wraps=page.load_single) as single:
+                    result = fast_register_load(state, 32, 4, inspect=False, events=False)
+                    assert single.call_count == 1
+                assert result.identical(expected)
+
+    def test_partial_register_overwrites_and_page_boundaries(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            for endness in ("Iend_LE", "Iend_BE"):
+                with self.subTest(memory=memory_type, endness=endness):
+                    state = _state(memory_type)
+                    state.registers.endness = endness
+                    offset = state.registers.page_size
+                    value = claripy.BVS("whole", 64)
+                    middle = claripy.BVV(0x5678, 16)
+                    assert fast_register_store(state, offset - 8, value, inspect=False)
+                    assert fast_register_store(state, offset, value, inspect=False)
+                    child = state.copy()
+                    assert fast_register_store(child, offset - 5, middle, inspect=False)
+                    assert fast_register_store(child, offset - 1, middle, inspect=False)
+                    for start, size in ((-8, 8), (-5, 2), (-2, 4), (0, 8)):
+                        expected = child.registers.load(offset + start, size, inspect=False)
+                        assert fast_register_load(child, offset + start, size, inspect=False) is expected
+                    assert fast_register_load(state, offset - 8, 8, inspect=False) is value
+                    assert fast_register_load(state, offset, 8, inspect=False) is value
+
+    def test_custom_register_address_translation(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            state = _state(memory_type)
+            first, second = claripy.BVV(1, 32), claripy.BVV(2, 32)
+            state.registers.store(32, first)
+            with patch.object(state.registers, "_divide_addr", wraps=state.registers._divide_addr) as divide:
+                assert fast_register_load(state, 32, 4, inspect=False) is first
+                assert fast_register_store(state, 32, second, inspect=False)
+                assert [call.args for call in divide.call_args_list] == [(32,), (32,)]
+            assert fast_register_load(state, 32, 4, inspect=False) is second
+
     def test_same_as_store_stack(self):
         for memory_type in (DefaultListPagesMemory, DefaultMemory):
             with self.subTest(memory_type=memory_type):
@@ -118,6 +162,16 @@ class TestFastRegisterStore(unittest.TestCase):
             assert fast_register_load(state, 16, 4, inspect=False) is value
             assert fast_register_store(state, 16, value, inspect=False)
             assert [call.args for call in get_page.call_args_list] == [(0, False), (0, True)]
+
+    def test_custom_page_lookups_on_both_sides_of_boundary(self):
+        state = _state(DefaultListPagesMemory)
+        offset = state.registers.page_size - 2
+        word = claripy.BVS("word", 32)
+        assert fast_register_store(state, offset, word, inspect=False)
+        with patch.object(state.registers, "_get_page", wraps=state.registers._get_page) as get_page:
+            assert fast_register_store(state, offset, word, inspect=False)
+            assert fast_register_load(state, offset, 4, inspect=False).identical(word)
+            assert [call.args for call in get_page.call_args_list] == [(0, True), (1, True), (0, False), (1, False)]
 
     def test_tracking_falls_back(self):
         state = _state(DefaultMemory)

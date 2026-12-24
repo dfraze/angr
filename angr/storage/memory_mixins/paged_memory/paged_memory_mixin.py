@@ -22,6 +22,7 @@ l = logging.getLogger(__name__)
 
 _CONCRETIZE_UNSEEN = object()  # the AST is not decided yet in this pass
 _CONCRETIZE_SKIP = object()  # the AST must stay symbolic
+_DEFAULT_EVENTS = object()
 
 
 @cache
@@ -29,6 +30,16 @@ def _stock_register_files():
     from angr.storage.memory_mixins import DefaultListPagesMemory, DefaultMemory, TopListPagesMemory
 
     return frozenset((DefaultListPagesMemory, DefaultMemory, TopListPagesMemory))
+
+
+def _concrete_bv(page, pageoff, size, endness):
+    # An unannotated concrete run needs no intermediate SimMemoryObject.
+    data = page._concrete()[pageoff : pageoff + size]
+    if size <= 16:
+        # Decode short runs without a reversed buffer or sequence coercion.
+        value = int.from_bytes(data, "little" if endness == "Iend_LE" else "big")
+        return claripy.BVV(value, size * 8)
+    return claripy.BVV(data[::-1] if endness == "Iend_LE" else data, size * 8)
 
 
 class PagedMemoryMixin[PageType: PageBase](
@@ -112,6 +123,68 @@ class PagedMemoryMixin[PageType: PageBase](
             return page
         return self._get_page(pageno, writing, **kwargs)
 
+    def _resident_register_page(self, addr: int, size: int):
+        """Resolve a short register access on page zero, preserving customized address and page lookups."""
+        if (
+            type(addr) is int
+            and addr >= 0
+            and 0 < size <= 16
+            and addr + size <= self.page_size
+            and self.id == "reg"
+            and type(self) in _stock_register_files()
+            and "_divide_addr" not in self.__dict__
+            and "_get_page" not in self.__dict__
+        ):
+            return self._pages.get(0)
+        return None
+
+    def _read_register(self, addr: int, size: int, inspect=True, events=_DEFAULT_EVENTS):
+        """Read a register, building the full argument list only for a page lookup or a split value."""
+        page = self._resident_register_page(addr, size)
+        endness = self.endness
+        if type(page) is ListPage or type(page) is UltraPage:
+            if (
+                type(page) is UltraPage
+                and page.symbolic_bitmap.is_clear(addr, addr + size)
+                and self.state.arch.byte_width == 8
+            ):
+                out = _concrete_bv(page, addr, size, endness)
+            else:
+                out = page.load_single(addr, size, 0, endness)
+            if out is not None:
+                l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
+                return out
+        else:
+            page = None
+
+        kwargs = {"condition": None, "inspect": inspect, "action": None}
+        if events is not _DEFAULT_EVENTS:
+            kwargs["events"] = events
+        if page is None:
+            return PagedMemoryMixin.load(self, addr, size, **kwargs)
+        # We have already looked up the page and tried load_single.
+        return self._load_fragments(page, addr, 0, addr, size, endness, kwargs)
+
+    def _write_register(self, addr: int, data: claripy.ast.BV, size: int, inspect=True):
+        """Write an already size-checked register BV, keeping the page's ownership and history hooks."""
+        page = self._resident_register_page(addr, size)
+        if (
+            type(page) not in (ListPage, UltraPage)
+            or type(page) is not self.PAGE_TYPE
+            or size * 8 > self.page_size
+            or self.state.arch.byte_width != 8
+        ):
+            return PagedMemoryMixin.store(self, addr, data, size=size, inspect=inspect, action=None)
+        endness = self.endness
+        if type(page) is UltraPage and data.op == "BVV" and not data.annotations:
+            item = data.args[0]
+        else:
+            item = SimMemoryObject(data, addr, endness, length=size)
+        page = page.acquire_unique()
+        self._pages[0] = page
+        page.store(addr, item, size, endness, self, page_addr=0, cooperate=True)
+        return None
+
     def _initialize_default_page(self, pageno: int, permissions=None, **kwargs) -> PageType:
         # the difference between _initialize_default_page and _initialize_page with force_default=True
         # is that the latter may segfault. this strictly gives you a new page.
@@ -147,6 +220,20 @@ class PagedMemoryMixin[PageType: PageBase](
     def _divide_addr(self, addr: int) -> tuple[int, int]:
         return divmod(addr, self.page_size)
 
+    def _load_fragments(self, page, addr, pageno, pageoff, size, endness, kwargs):
+        value = page.load(
+            pageoff,
+            size=size,
+            endness=endness,
+            page_addr=pageno * self.page_size,
+            memory=self,
+            cooperate=True,
+            **kwargs,
+        )
+        out = self.PAGE_TYPE._compose_objects([value], size, endness, memory=self, **kwargs)
+        l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
+        return out
+
     def load(self, addr: int, size: int | None = None, *, endness=None, **kwargs):
         if endness is None:
             endness = self.endness
@@ -171,16 +258,7 @@ class PagedMemoryMixin[PageType: PageBase](
                 and page.symbolic_bitmap.is_clear(pageoff, pageoff + size)
                 and self.state.arch.byte_width == 8
             ):
-                # This is one unannotated concrete run. UltraPage.load would wrap it in
-                # a SimMemoryObject only for _compose_objects to extract the same BV.
-                data = page._concrete()[pageoff : pageoff + size]
-                if size <= 16:
-                    # Decode small runs in the requested order without making a
-                    # reversed buffer or sending a sequence through the BV coercions.
-                    value = int.from_bytes(data, "little" if endness == "Iend_LE" else "big")
-                    out = claripy.BVV(value, size * 8)
-                else:
-                    out = claripy.BVV(data[::-1] if endness == "Iend_LE" else data, size * 8)
+                out = _concrete_bv(page, pageoff, size, endness)
                 l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
                 return out
             if type(page) in (ListPage, UltraPage) and 0 < size <= 16 and kwargs.get("labels") is None:
@@ -188,40 +266,29 @@ class PagedMemoryMixin[PageType: PageBase](
                 if out is not None:
                     l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
                     return out
-            vals = [
+            return self._load_fragments(page, addr, pageno, pageoff, size, endness, kwargs)
+
+        vals = []
+        max_pageno = (1 << self.state.arch.bits) // self.page_size
+        bytes_done = 0
+        while bytes_done < size:
+            page = self._page_for_access(pageno, False, kwargs)
+            sub_size = min(self.page_size - pageoff, size - bytes_done)
+            vals.append(
                 page.load(
                     pageoff,
-                    size=size,
+                    size=sub_size,
                     endness=endness,
                     page_addr=pageno * self.page_size,
                     memory=self,
                     cooperate=True,
                     **kwargs,
                 )
-            ]
+            )
 
-        else:
-            vals = []
-            max_pageno = (1 << self.state.arch.bits) // self.page_size
-            bytes_done = 0
-            while bytes_done < size:
-                page = self._get_page(pageno, False, **kwargs)
-                sub_size = min(self.page_size - pageoff, size - bytes_done)
-                vals.append(
-                    page.load(
-                        pageoff,
-                        size=sub_size,
-                        endness=endness,
-                        page_addr=pageno * self.page_size,
-                        memory=self,
-                        cooperate=True,
-                        **kwargs,
-                    )
-                )
-
-                bytes_done += sub_size
-                pageno = (pageno + 1) % max_pageno
-                pageoff = 0
+            bytes_done += sub_size
+            pageno = (pageno + 1) % max_pageno
+            pageoff = 0
 
         out = self.PAGE_TYPE._compose_objects(vals, size, endness, memory=self, **kwargs)
         l.debug("%s.load(%#x, %d, %s) = %s", self.id, addr, size, endness, out)
@@ -305,7 +372,7 @@ class PagedMemoryMixin[PageType: PageBase](
         while bytes_done < size:
             # if we really want we could add an optimization where writing an entire page creates a new page object
             # instead of overwriting the old one. would have to be careful about maintaining the contract for _get_page
-            page = self._get_page(pageno, True, **kwargs)
+            page = self._page_for_access(pageno, True, kwargs)
             sub_size = min(self.page_size - pageoff, size - bytes_done)
             written_size = 0
 

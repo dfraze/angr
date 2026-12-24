@@ -139,7 +139,7 @@ def fast_register_store(state, offset, data, inspect=True, *, size=None) -> bool
         )
 
     # DirtyAddrsMixin passes these arguments to PagedMemoryMixin
-    PagedMemoryMixin.store(mem, concrete_offset, data, size=size, endness=None, inspect=inspect, action=None)
+    PagedMemoryMixin._write_register(mem, concrete_offset, data, size, inspect)
 
     if events:
         state._inspect(
@@ -202,9 +202,7 @@ def fast_register_load(state, offset, size, inspect=True, *, events=True):
         )
 
     # ConditionalMixin passes these arguments to PagedMemoryMixin
-    r = PagedMemoryMixin.load(
-        mem, concrete_offset, size, condition=None, endness=None, inspect=inspect, action=None, events=events
-    )
+    r = PagedMemoryMixin._read_register(mem, concrete_offset, size, inspect, events)
 
     if notify:
         state._inspect(

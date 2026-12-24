@@ -122,9 +122,7 @@ class VMFastpath:
             if type(con.value) is int and not con.type.startswith("Ity_F"):
                 return _constant(con.type, con.value)
         elif kind is pyvex.expr.Get and expr.offset >= 0 and not expr.ty.startswith("Ity_F"):
-            return PagedMemoryMixin.load(
-                self.state.registers, expr.offset, _type_bits(expr.ty) // 8, condition=None, inspect=True, action=None
-            )
+            return PagedMemoryMixin._read_register(self.state.registers, expr.offset, _type_bits(expr.ty) // 8)
         elif kind is pyvex.expr.Binop and len(expr.args) == 2 and (operation := _BINARY.get(expr.op)) is not None:
             width, method = operation
             # Keep the per-expression callbacks, including constant propagation.
@@ -152,9 +150,7 @@ class VMFastpath:
             if type(stmt) is pyvex.stmt.WrTmp:
                 scratch.temps[stmt.tmp] = data
             elif type(data) is claripy.ast.BV and stmt.offset >= 0 and len(data) and len(data) % 8 == 0:
-                PagedMemoryMixin.store(
-                    self.state.registers, stmt.offset, data, size=len(data) // 8, inspect=True, action=None
-                )
+                PagedMemoryMixin._write_register(self.state.registers, stmt.offset, data, len(data) // 8)
             else:
                 self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(stmt.offset)), data)
         except SimError:
