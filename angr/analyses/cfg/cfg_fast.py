@@ -712,6 +712,10 @@ class CFGFast(ForwardAnalysis[CFGNode, CFGNode, CFGJob, int, CFGJob], CFGBase): 
             self._uninstall_recovery_functions()
             raise
         finally:
+            # An interrupted scan can skip _post_analysis. Release any
+            # regions before this thread starts work on another image.
+            if self._ro_region_cdata_cache is not None:
+                self._lifter_deregister_readonly_regions()
             # the snapshot pins the loader's backer buffers; it is analysis-time only
             self._loader_snapshot = None  # type: ignore
             self._sweep_state = None  # type: ignore
