@@ -13,6 +13,78 @@ fn narrow_extract_is_free(ast: &AstRef<'_>) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    Add,
+    Mul,
+}
+
+/// Flatten one level, fold constants to the right, and remove identities.
+/// Most operands already have this form. In that case reuse their vector
+/// and avoid interning another copy of a trailing literal.
+fn fold_arithmetic<'c>(
+    ctx: &'c Context<'c>,
+    op: Arithmetic,
+    args: Vec<AstRef<'c>>,
+) -> Result<(Vec<AstRef<'c>>, bool), ClarirsError> {
+    let identity = |v: &BitVec| match op {
+        Arithmetic::Add => v.is_zero(),
+        Arithmetic::Mul => v.to_u64() == Some(1),
+    };
+    let absorbing = |v: &BitVec| matches!(op, Arithmetic::Mul) && v.is_zero();
+    let flat = args
+        .iter()
+        .enumerate()
+        .all(|(i, arg)| match (op, arg.op()) {
+            (Arithmetic::Add, AstOp::Add(_)) | (Arithmetic::Mul, AstOp::Mul(_)) => false,
+            (_, AstOp::BVV(v)) => {
+                i + 1 == args.len() && arg.annotations().is_empty() && !identity(v) && !absorbing(v)
+            }
+            _ => true,
+        });
+    if flat {
+        return Ok((args, false));
+    }
+
+    let mut folded = Vec::with_capacity(args.len());
+    let mut constant: Option<BitVec> = None;
+    for arg in &args {
+        let parts = match (op, arg.op()) {
+            (Arithmetic::Add, AstOp::Add(inner)) | (Arithmetic::Mul, AstOp::Mul(inner)) => {
+                inner.as_slice()
+            }
+            _ => std::slice::from_ref(arg),
+        };
+        for part in parts {
+            let AstOp::BVV(v) = part.op() else {
+                folded.push(part.clone());
+                continue;
+            };
+            if absorbing(v) {
+                return Ok((vec![ctx.bvv(BitVec::zeros(v.len()))?], true));
+            }
+            if !identity(v) {
+                constant = Some(match (constant, op) {
+                    (None, _) => v.clone(),
+                    (Some(c), Arithmetic::Add) => (c + v.clone())?,
+                    (Some(c), Arithmetic::Mul) => (c * v.clone())?,
+                });
+            }
+        }
+    }
+    if let Some(value) = constant {
+        if absorbing(&value) {
+            return Ok((vec![ctx.bvv(BitVec::zeros(value.len()))?], true));
+        }
+        if !identity(&value) {
+            folded.push(ctx.bvv(value)?);
+        }
+    }
+    let changed =
+        folded.len() != args.len() || folded.iter().zip(&args).any(|(a, b)| a.hash() != b.hash());
+    Ok((folded, changed))
+}
+
 pub(crate) fn simplify_bv<'c>(
     state: &mut super::SimplifyState<'c>,
     error_on_dbz: bool,
@@ -485,49 +557,7 @@ pub(crate) fn simplify_bv<'c>(
                 return Ok(result);
             }
 
-            // Flatten nested Adds, fold constants, remove identities
-            let mut bvv_acc: Option<BitVec> = None;
-            let mut sym_args: Vec<AstRef<'c>> = Vec::new();
-
-            for arg in &simplified {
-                match arg.op() {
-                    AstOp::Add(inner_args) => {
-                        for inner in inner_args {
-                            match inner.op() {
-                                AstOp::BVV(v) if v.is_zero() => {}
-                                AstOp::BVV(v) => {
-                                    bvv_acc = Some(match bvv_acc {
-                                        Some(acc) => (acc + v.clone())?,
-                                        None => v.clone(),
-                                    });
-                                }
-                                _ => sym_args.push(inner.clone()),
-                            }
-                        }
-                    }
-                    AstOp::BVV(v) if v.is_zero() => {}
-                    AstOp::BVV(v) => {
-                        bvv_acc = Some(match bvv_acc {
-                            Some(acc) => (acc + v.clone())?,
-                            None => v.clone(),
-                        });
-                    }
-                    _ => sym_args.push(arg.clone()),
-                }
-            }
-
-            // Check folded BVV
-            if let Some(ref bvv) = bvv_acc
-                && !bvv.is_zero()
-            {
-                sym_args.push(ctx.bvv(bvv.clone())?);
-            }
-
-            let changed = sym_args.len() != simplified.len()
-                || sym_args
-                    .iter()
-                    .zip(simplified.iter())
-                    .any(|(a, b)| a.hash() != b.hash());
+            let (mut sym_args, changed) = fold_arithmetic(ctx, Arithmetic::Add, simplified)?;
 
             if let [a, b] = sym_args.as_slice() {
                 match (a.op(), b.op()) {
@@ -649,58 +679,7 @@ pub(crate) fn simplify_bv<'c>(
 
             let size = simplified[0].size();
 
-            // Flatten nested Muls, fold constants, remove identities, detect absorber
-            let mut bvv_acc: Option<BitVec> = None;
-            let mut sym_args: Vec<AstRef<'c>> = Vec::new();
-
-            for arg in &simplified {
-                match arg.op() {
-                    AstOp::Mul(inner_args) => {
-                        for inner in inner_args {
-                            match inner.op() {
-                                AstOp::BVV(v) if v.is_zero() => {
-                                    return Ok(ctx.bvv(BitVec::zeros(size))?);
-                                }
-                                AstOp::BVV(v) if v.to_u64() == Some(1) => {}
-                                AstOp::BVV(v) => {
-                                    bvv_acc = Some(match bvv_acc {
-                                        Some(acc) => (acc * v.clone())?,
-                                        None => v.clone(),
-                                    });
-                                }
-                                _ => sym_args.push(inner.clone()),
-                            }
-                        }
-                    }
-                    AstOp::BVV(v) if v.is_zero() => {
-                        return Ok(ctx.bvv(BitVec::zeros(size))?);
-                    }
-                    AstOp::BVV(v) if v.to_u64() == Some(1) => {}
-                    AstOp::BVV(v) => {
-                        bvv_acc = Some(match bvv_acc {
-                            Some(acc) => (acc * v.clone())?,
-                            None => v.clone(),
-                        });
-                    }
-                    _ => sym_args.push(arg.clone()),
-                }
-            }
-
-            // Check folded BVV
-            if let Some(ref bvv) = bvv_acc {
-                if bvv.is_zero() {
-                    return Ok(ctx.bvv(BitVec::zeros(size))?);
-                }
-                if bvv.to_u64() != Some(1) {
-                    sym_args.push(ctx.bvv(bvv.clone())?);
-                }
-            }
-
-            let changed = sym_args.len() != simplified.len()
-                || sym_args
-                    .iter()
-                    .zip(simplified.iter())
-                    .any(|(a, b)| a.hash() != b.hash());
+            let (sym_args, changed) = fold_arithmetic(ctx, Arithmetic::Mul, simplified)?;
 
             match sym_args.len() {
                 0 => Ok(ctx.bvv(BitVec::from((1, size)))?),

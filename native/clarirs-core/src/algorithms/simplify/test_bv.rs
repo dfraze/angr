@@ -45,6 +45,33 @@ fn test_rebuild_simplified_children() -> Result<(), ClarirsError> {
 }
 
 #[test]
+fn test_flat_and_nested_arithmetic() -> Result<(), ClarirsError> {
+    let ctx = Context::new();
+    for width in [8, 64, 129] {
+        let x = ctx.bvs("x", width)?;
+        let y = ctx.bvs("y", width)?;
+        let n = |value: u64| ctx.bvv(BitVec::from((value, width)));
+        let sum = ctx.add_many([x.clone(), y.clone(), n(3)?])?;
+        let product = ctx.mul_many([x.clone(), y.clone(), n(3)?])?;
+        assert_eq!(sum.simplify()?, sum);
+        assert_eq!(product.simplify()?, product);
+        assert_eq!(
+            ctx.add_many([n(1)?, sum, n(2)?])?.simplify()?,
+            ctx.add_many([x.clone(), y.clone(), n(6)?])?
+        );
+        assert_eq!(
+            ctx.mul(n(2)?, &product)?.simplify()?,
+            ctx.mul_many([x.clone(), y.clone(), n(6)?])?
+        );
+        assert_eq!(ctx.mul(product, n(0)?)?.simplify()?, n(0)?);
+        assert_eq!(ctx.add(&x, n(0)?)?.simplify()?, x);
+        let minus_one = ctx.bvv(BitVec::ones(width))?;
+        assert_eq!(ctx.add(&x, minus_one)?.simplify()?, ctx.sub(&x, n(1)?)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_neg() -> Result<(), ClarirsError> {
     let ctx = Context::new();
 
