@@ -70,6 +70,16 @@ impl BV {
         fold: impl FnOnce(BitVec, BitVec) -> Result<BitVec, BitVecError>,
         build: impl FnOnce(&AstRef<'static>, &AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
+        // A Python integer is already available here. Apply the same
+        // width conversion as unpack_like without interning a temporary BVV.
+        if let AstOp::BVV(x) = self.inner.op()
+            && x.len() > 0
+            && self.inner.annotations().is_empty()
+            && let CoerceBV::Int(n) = other
+        {
+            let rhs = BitVec::from((n, x.len()));
+            return Self::fold_binary(py, fold(x.clone(), rhs));
+        }
         Self::binary_terms(
             py,
             &self.inner,
@@ -87,16 +97,21 @@ impl BV {
         fold: impl FnOnce(BitVec, BitVec) -> Result<BitVec, BitVecError>,
         build: impl FnOnce(&AstRef<'static>, &AstRef<'static>) -> Result<AstRef<'static>, ClarirsError>,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        let result = if let (AstOp::BVV(x), AstOp::BVV(y)) = (lhs.op(), rhs.op())
+        if let (AstOp::BVV(x), AstOp::BVV(y)) = (lhs.op(), rhs.op())
             && x.len() > 0
             && lhs.annotations().is_empty()
             && rhs.annotations().is_empty()
         {
-            GLOBAL_CONTEXT.bvv(fold(x.clone(), y.clone())?)?
-        } else {
-            build(lhs, rhs)?.simplify_ext(true, true)?
-        };
-        BV::new(py, &result)
+            return Self::fold_binary(py, fold(x.clone(), y.clone()));
+        }
+        BV::new(py, &build(lhs, rhs)?.simplify_ext(true, true)?)
+    }
+
+    fn fold_binary<'py>(
+        py: Python<'py>,
+        value: Result<BitVec, BitVecError>,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
+        BV::new(py, &GLOBAL_CONTEXT.bvv(value?)?)
     }
 
     #[inline]

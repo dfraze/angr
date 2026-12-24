@@ -27,6 +27,22 @@ class TestBVOperations(unittest.TestCase):
             assert len(value) == 8 * len(raw)
             assert value.concrete_value == int.from_bytes(raw, "big")
 
+    def test_literal_python_int_operands(self):
+        for bits in (1, 7, 32, 63, 64, 65, 127, 129, 521):
+            modulus = 1 << bits
+            value = (modulus - 3) % modulus
+            lhs = claripy.BVV(value, bits)
+            for n in (0, 1, -1, -(1 << 4096) + 3, (1 << 257) - 1):
+                for op in (operator.add, operator.sub, operator.mul, operator.or_, operator.xor, operator.and_):
+                    with self.subTest(bits=bits, op=op.__name__, n=n):
+                        assert op(lhs, n).concrete_value == op(value, n) % modulus
+                        assert op(n, lhs).concrete_value == op(n, value) % modulus
+                # Shift counts use the operand's width, including negative and oversized integers.
+                word = claripy.BVV(n, bits)
+                for op in (operator.lshift, operator.rshift):
+                    assert op(lhs, n) is op(lhs, word)
+                    assert op(n, lhs) is op(word, lhs)
+
     def test_bvv_word_boundaries(self):
         values = (
             -(1 << 4096) + 9,
