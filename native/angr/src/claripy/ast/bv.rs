@@ -906,8 +906,7 @@ impl BV {
         BV::new(py, &result)
     }
 
-    /// Population count. Keep the original left-to-right sum for symbolic
-    /// and annotated operands.
+    /// Population count. Preserve operand order and annotation propagation.
     fn _count_ones<'py>(&self, py: Python<'py>) -> Result<Bound<'py, BV>, ClaripyError> {
         let ctx = &*GLOBAL_CONTEXT;
         let width = self.inner.size();
@@ -916,6 +915,19 @@ impl BV {
         {
             let count = value.count_ones() as u64;
             return BV::new(py, &ctx.bvv(BitVec::from((count, width)))?);
+        }
+        if matches!(self.inner.op(), AstOp::BVS(..))
+            && width > 1
+            && self.inner.annotations().is_empty()
+        {
+            // Distinct bits of a plain symbol cannot fold or cancel. Form the
+            // same flat sum once instead of simplifying every growing prefix.
+            let mut terms = Vec::with_capacity(width as usize);
+            for index in 0..width {
+                let bit = self.extract_bits(index, index)?;
+                terms.push(ctx.zero_ext(bit, width - 1)?.simplify_ext(true, true)?);
+            }
+            return BV::new(py, &ctx.add_many(terms)?.simplify_ext(true, true)?);
         }
         let mut result = ctx.bvv(BitVec::from((0, width)))?;
         for index in 0..width {
