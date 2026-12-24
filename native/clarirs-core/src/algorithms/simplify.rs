@@ -22,6 +22,8 @@ mod test_linear;
 use std::collections::BTreeSet;
 use std::sync::{Arc, atomic::Ordering};
 
+use smallvec::SmallVec;
+
 use crate::{cache::Cache, prelude::*};
 
 impl<'c> AstNode<'c> {
@@ -59,9 +61,20 @@ where
     }
 }
 
+/// Only reuse a node as its own normal form when it is independent of both
+/// simplification options. A cached division by zero must still be able to raise.
+fn already_simplified(expr: &AstRef<'_>) -> bool {
+    let cached = expr.simplified.load(Ordering::Acquire);
+    cached != 0
+        && cached == expr.hash()
+        && !expr.has_blocking_annotations
+        && !expr.simplified_dbz.load(Ordering::Relaxed)
+}
+
 struct SimplifyState<'c> {
     expr: AstRef<'c>,
-    children: Vec<Option<AstRef<'c>>>,
+    // Keep unary, binary and conditional operands inline.
+    children: SmallVec<[Option<AstRef<'c>>; 3]>,
     /// Children scheduled on the work stack, collected when this state pops again.
     missed: Vec<usize>,
     /// Whether simplifying this node met a division by a zero constant. See [`dbz_node`].
@@ -70,17 +83,10 @@ struct SimplifyState<'c> {
 
 impl<'c> SimplifyState<'c> {
     fn new(expr: AstRef<'c>) -> Self {
-        // We fill in a child that is already its own simplified form. We skip a child whose
-        // simplified form met a division by zero, because the parent must see the division again.
-        let children = expr
-            .child_iter()
-            .map(|child| {
-                (!child.has_blocking_annotations
-                    && child.simplified.load(Ordering::Acquire) == child.hash()
-                    && !child.simplified_dbz.load(Ordering::Relaxed))
-                .then_some(child)
-            })
-            .collect();
+        let mut children = SmallVec::with_capacity(expr.op().num_children());
+        expr.op().for_each_child(|child| {
+            children.push(already_simplified(child).then(|| child.clone()));
+        });
         Self {
             expr,
             children,
@@ -143,9 +149,14 @@ fn simplify<'c>(
     respect_annotations: bool,
     error_on_dbz: bool,
 ) -> Result<AstRef<'c>, ClarirsError> {
+    // A repeated query need not visit the children or allocate a work stack.
+    if already_simplified(ast) {
+        return Ok(ast.clone());
+    }
+
     // Keeps simplified nodes and their results interned for the whole call.
     let mut keep_alive: Vec<AstRef<'c>> = Vec::new();
-    let mut work_stack: Vec<SimplifyState<'c>> = Vec::new();
+    let mut work_stack: SmallVec<[SimplifyState<'c>; 1]> = SmallVec::new();
     // Each state pushed onto the work stack pushes exactly one result here.
     let mut results: Vec<AstRef<'c>> = Vec::new();
     // for each entry of `results`, whether computing the result met a division by zero
@@ -263,6 +274,11 @@ fn simplify<'c>(
                         );
                     }
 
+                    // The final result has no parent to collect it. In the common
+                    // one-node case all three auxiliary vectors stay empty.
+                    if work_stack.is_empty() {
+                        return Ok(annotated);
+                    }
                     keep_alive.push(annotated.clone());
                     keep_alive.push(state.expr);
                     results.push(annotated);

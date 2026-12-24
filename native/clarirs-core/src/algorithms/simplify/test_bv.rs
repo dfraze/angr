@@ -1524,3 +1524,45 @@ fn test_error_on_dbz_independent_of_cached_forms() -> Result<(), ClarirsError> {
     assert_eq!(f.simplify()?, f.simplify_ext(true, true)?);
     Ok(())
 }
+
+#[test]
+fn test_cached_self_can_still_raise_on_division_by_zero() -> Result<(), ClarirsError> {
+    let ctx = Context::new();
+    let x = ctx.bvs("x", 32)?;
+    let zero = ctx.bvv(BitVec::from((0u64, 32)))?;
+    for div in [ctx.udiv(&x, &zero)?, ctx.sdiv(&x, &zero)?] {
+        // The non-raising simplification leaves this node unchanged.
+        assert_eq!(div.simplify()?, div);
+        assert_eq!(div.simplify()?, div);
+        for respect_annotations in [true, false] {
+            assert!(matches!(
+                div.simplify_ext(respect_annotations, true),
+                Err(ClarirsError::DivisionByZero)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_wide_simplification_collects_cached_and_pending_operands_in_order() -> Result<(), ClarirsError> {
+    let ctx = Context::new();
+    let zero = ctx.bvv(BitVec::from((0u64, 8)))?;
+    let mut inputs = vec![];
+    let mut expected = vec![];
+    for i in 0..17 {
+        let x = ctx.bvs(format!("x{i}"), 8)?;
+        if i % 2 == 0 {
+            inputs.push(x.simplify()?);
+        } else {
+            inputs.push(ctx.add(&x, &zero)?);
+        }
+        expected.push(x);
+    }
+    let wide = ctx.concat(inputs)?;
+    let result = ctx.concat(expected)?;
+    assert_eq!(wide.simplify()?, result);
+    assert_eq!(result.simplify()?, result);
+    assert_eq!(wide.simplify_ext(false, true)?, result);
+    Ok(())
+}
