@@ -85,6 +85,46 @@ fn test_not() -> Result<(), ClarirsError> {
 }
 
 #[test]
+fn test_wide_and_or_keep_order_and_detect_complements() -> Result<(), ClarirsError> {
+    let ctx = Context::new();
+    let flags = (0..96)
+        .map(|i| ctx.bools(format!("f{i}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut with_repeats = flags.clone();
+    with_repeats.extend(flags.iter().rev().cloned());
+    assert_eq!(
+        ctx.and(with_repeats.clone())?.simplify()?,
+        ctx.and(flags.clone())?
+    );
+    assert_eq!(ctx.or(with_repeats)?.simplify()?, ctx.or(flags.clone())?);
+    let x = ctx.bvs("x", 32)?;
+    let y = ctx.bvs("y", 32)?;
+    for (a, b) in [
+        (flags[0].clone(), ctx.not(&flags[0])?),
+        (ctx.eq_(&x, &y)?, ctx.neq(&x, &y)?),
+        (ctx.ult(&x, &y)?, ctx.uge(&x, &y)?),
+        (ctx.ule(&x, &y)?, ctx.ugt(&x, &y)?),
+        (ctx.slt(&x, &y)?, ctx.sge(&x, &y)?),
+        (ctx.sle(&x, &y)?, ctx.sgt(&x, &y)?),
+    ] {
+        let mut terms = flags[1..].to_vec();
+        terms.insert(0, a);
+        terms.push(b);
+        assert_eq!(ctx.and(terms.clone())?.simplify()?, ctx.false_()?);
+        terms.reverse();
+        assert_eq!(ctx.or(terms)?.simplify()?, ctx.true_()?);
+    }
+    for other in [ctx.uge(&y, &x)?, ctx.sge(&x, &y)?, ctx.ugt(&x, &y)?] {
+        let cmp = ctx.ult(&x, &y)?;
+        let a = ctx.and2(&cmp, &other)?;
+        let b = ctx.or2(&cmp, &other)?;
+        assert_eq!(a.simplify()?, a);
+        assert_eq!(b.simplify()?, b);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_or() -> Result<(), ClarirsError> {
     let ctx = Context::new();
 

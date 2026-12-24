@@ -1,10 +1,103 @@
 use std::collections::{HashMap, HashSet};
 
+use ahash::{AHashMap, AHashSet};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
+use smallvec::SmallVec;
 
 use super::SimplifyError;
 use crate::prelude::*;
+
+/// Complementary comparisons share the same ordered operands. Keep signed
+/// and unsigned relations separate and compare the operands structurally.
+#[derive(PartialEq, Eq, Hash)]
+enum Comparison<'a, 'c> {
+    Equality(&'a AstRef<'c>, &'a AstRef<'c>),
+    UnsignedLt(&'a AstRef<'c>, &'a AstRef<'c>),
+    UnsignedLe(&'a AstRef<'c>, &'a AstRef<'c>),
+    SignedLt(&'a AstRef<'c>, &'a AstRef<'c>),
+    SignedLe(&'a AstRef<'c>, &'a AstRef<'c>),
+}
+
+/// Flatten one level and keep the first occurrence of each operand. Check
+/// complements before scheduling children, preserving short-circuit behavior.
+fn simplify_and_or<'c>(
+    state: &super::SimplifyState<'c>,
+    args: &[AstRef<'c>],
+    is_and: bool,
+) -> Result<AstRef<'c>, SimplifyError<'c>> {
+    let ctx = state.expr.context();
+    let mut terms = SmallVec::<[&AstRef<'c>; 4]>::with_capacity(args.len());
+    let mut seen = AHashSet::with_capacity(args.len());
+    let mut comparisons = AHashMap::new();
+    let mut negated = SmallVec::<[&AstRef<'c>; 2]>::new();
+    let mut changed = false;
+    let mut absorbing = false;
+    for (original, simplified) in args.iter().zip(&state.children) {
+        let arg = simplified.as_ref().unwrap_or(original);
+        let parts = match (is_and, arg.op()) {
+            (true, AstOp::And(inner)) | (false, AstOp::Or(inner)) => {
+                changed = true;
+                inner.as_slice()
+            }
+            _ => std::slice::from_ref(arg),
+        };
+        for term in parts {
+            if matches!(term.op(), AstOp::BoolV(v) if *v == is_and) || !seen.insert(term) {
+                changed = true;
+                continue;
+            }
+            terms.push(term);
+            let (key, sense) = match term.op() {
+                AstOp::Eq(a, b) => (Comparison::Equality(a, b), true),
+                AstOp::Neq(a, b) => (Comparison::Equality(a, b), false),
+                AstOp::ULT(a, b) => (Comparison::UnsignedLt(a, b), true),
+                AstOp::UGE(a, b) => (Comparison::UnsignedLt(a, b), false),
+                AstOp::ULE(a, b) => (Comparison::UnsignedLe(a, b), true),
+                AstOp::UGT(a, b) => (Comparison::UnsignedLe(a, b), false),
+                AstOp::SLT(a, b) => (Comparison::SignedLt(a, b), true),
+                AstOp::SGE(a, b) => (Comparison::SignedLt(a, b), false),
+                AstOp::SLE(a, b) => (Comparison::SignedLe(a, b), true),
+                AstOp::SGT(a, b) => (Comparison::SignedLe(a, b), false),
+                AstOp::Not(inner) => {
+                    negated.push(inner);
+                    continue;
+                }
+                AstOp::BoolV(_) => {
+                    absorbing = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if comparisons
+                .insert(key, sense)
+                .is_some_and(|previous| previous != sense)
+            {
+                return Ok(ctx.boolv(!is_and)?);
+            }
+        }
+    }
+    if terms.is_empty() {
+        return Ok(ctx.boolv(is_and)?);
+    }
+    // A singleton And keeps the original false node and its annotations.
+    // Or absorbs true before reducing a singleton.
+    if terms.len() == 1 && (is_and || !absorbing) {
+        return state.rerun(terms[0].clone());
+    }
+    if absorbing || negated.iter().any(|inner| seen.contains(inner)) {
+        return Ok(ctx.boolv(!is_and)?);
+    }
+    if changed {
+        let children = terms.into_iter().cloned();
+        return state.rerun(if is_and {
+            ctx.and(children)?
+        } else {
+            ctx.or(children)?
+        });
+    }
+    state.rebuild(&state.get_all_simplified()?)
+}
 
 pub(crate) fn simplify_bool<'c>(
     state: &mut super::SimplifyState<'c>,
@@ -44,188 +137,8 @@ pub(crate) fn simplify_bool<'c>(
                 _ => state.rebuild(&[inner]),
             }
         }
-        AstOp::And(args) => {
-            let available_args = (0..args.len())
-                .map(|i| state.get_child_available(i))
-                .collect::<Vec<_>>();
-
-            // Absorption simplification
-            let absorbed_args = available_args
-                .iter()
-                .cloned()
-                .flat_map(|arg| {
-                    if let AstOp::And(nested_args) = arg.op() {
-                        nested_args.clone()
-                    } else {
-                        vec![arg]
-                    }
-                })
-                .filter(|arg| !matches!(arg.op(), AstOp::BoolV(true)))
-                .collect::<Vec<_>>();
-            // Deduplicate using == comparison
-            let mut deduped = Vec::with_capacity(absorbed_args.len());
-            for arg in absorbed_args {
-                if !deduped.iter().any(|existing| existing == &arg) {
-                    deduped.push(arg);
-                }
-            }
-            let absorbed_args = deduped;
-
-            if absorbed_args.is_empty() {
-                return Ok(ctx.true_()?);
-            }
-            if absorbed_args.len() == 1 {
-                return state.rerun(absorbed_args[0].clone());
-            }
-
-            // Identity simplification
-            if absorbed_args
-                .iter()
-                .any(|arg| matches!(arg.op(), AstOp::BoolV(false)))
-            {
-                return Ok(ctx.false_()?);
-            }
-
-            // x & !x == false
-            for i in 0..absorbed_args.len() {
-                for j in (i + 1)..absorbed_args.len() {
-                    if let AstOp::Not(neg) = absorbed_args[i].op()
-                        && neg == &absorbed_args[j]
-                    {
-                        return Ok(ctx.false_()?);
-                    }
-                    if let AstOp::Not(neg) = absorbed_args[j].op()
-                        && neg == &absorbed_args[i]
-                    {
-                        return Ok(ctx.false_()?);
-                    }
-                }
-            }
-
-            // All of the comparisons
-            // ex x == K & x != K  ==>  false
-            for i in 0..absorbed_args.len() {
-                for j in (i + 1)..absorbed_args.len() {
-                    match (absorbed_args[i].op(), absorbed_args[j].op()) {
-                        (AstOp::Eq(var1, val1), AstOp::Neq(var2, val2))
-                        | (AstOp::Neq(var2, val2), AstOp::Eq(var1, val1))
-                        | (AstOp::ULT(var1, val1), AstOp::UGE(var2, val2))
-                        | (AstOp::UGE(var2, val2), AstOp::ULT(var1, val1))
-                        | (AstOp::ULE(var1, val1), AstOp::UGT(var2, val2))
-                        | (AstOp::UGT(var2, val2), AstOp::ULE(var1, val1))
-                        | (AstOp::SLT(var1, val1), AstOp::SGE(var2, val2))
-                        | (AstOp::SGE(var2, val2), AstOp::SLT(var1, val1))
-                        | (AstOp::SLE(var1, val1), AstOp::SGT(var2, val2))
-                        | (AstOp::SGT(var2, val2), AstOp::SLE(var1, val1))
-                            if var1 == var2 && val1 == val2 =>
-                        {
-                            return Ok(ctx.false_()?);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            if absorbed_args != available_args {
-                return state.rerun(ctx.and(absorbed_args)?);
-            }
-
-            // Simplify all children in one batch to avoid quadratic re-runs
-            // for wide And.
-            let simplified_args = state.get_all_simplified()?;
-            state.rebuild(&simplified_args)
-        }
-        AstOp::Or(args) => {
-            let available_args = (0..args.len())
-                .map(|i| state.get_child_available(i))
-                .collect::<Vec<_>>();
-
-            // Absorption simplification
-            let absorbed_args = available_args
-                .iter()
-                .cloned()
-                .flat_map(|arg| {
-                    if let AstOp::Or(nested_args) = arg.op() {
-                        nested_args.clone()
-                    } else {
-                        vec![arg]
-                    }
-                })
-                .filter(|arg| !matches!(arg.op(), AstOp::BoolV(false)))
-                .collect::<Vec<_>>();
-            // Deduplicate using == comparison
-            let mut deduped = Vec::with_capacity(absorbed_args.len());
-            for arg in absorbed_args {
-                if !deduped.iter().any(|existing| existing == &arg) {
-                    deduped.push(arg);
-                }
-            }
-            let absorbed_args = deduped;
-
-            // Identity simplification
-            if absorbed_args
-                .iter()
-                .any(|arg| matches!(arg.op(), AstOp::BoolV(true)))
-            {
-                return Ok(ctx.true_()?);
-            }
-
-            if absorbed_args.is_empty() {
-                return Ok(ctx.false_()?);
-            }
-            if absorbed_args.len() == 1 {
-                return state.rerun(absorbed_args[0].clone());
-            }
-
-            // x | !x == true
-            for i in 0..absorbed_args.len() {
-                for j in (i + 1)..absorbed_args.len() {
-                    if let AstOp::Not(neg) = absorbed_args[i].op()
-                        && neg == &absorbed_args[j]
-                    {
-                        return Ok(ctx.true_()?);
-                    }
-                    if let AstOp::Not(neg) = absorbed_args[j].op()
-                        && neg == &absorbed_args[i]
-                    {
-                        return Ok(ctx.true_()?);
-                    }
-                }
-            }
-
-            // All of the comparisons
-            // ex x == K | x != K  ==>  true
-            for i in 0..absorbed_args.len() {
-                for j in (i + 1)..absorbed_args.len() {
-                    match (absorbed_args[i].op(), absorbed_args[j].op()) {
-                        (AstOp::Eq(var1, val1), AstOp::Neq(var2, val2))
-                        | (AstOp::Neq(var2, val2), AstOp::Eq(var1, val1))
-                        | (AstOp::ULT(var1, val1), AstOp::UGE(var2, val2))
-                        | (AstOp::UGE(var2, val2), AstOp::ULT(var1, val1))
-                        | (AstOp::ULE(var1, val1), AstOp::UGT(var2, val2))
-                        | (AstOp::UGT(var2, val2), AstOp::ULE(var1, val1))
-                        | (AstOp::SLT(var1, val1), AstOp::SGE(var2, val2))
-                        | (AstOp::SGE(var2, val2), AstOp::SLT(var1, val1))
-                        | (AstOp::SLE(var1, val1), AstOp::SGT(var2, val2))
-                        | (AstOp::SGT(var2, val2), AstOp::SLE(var1, val1))
-                            if var1 == var2 && val1 == val2 =>
-                        {
-                            return Ok(ctx.true_()?);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            if absorbed_args != available_args {
-                return state.rerun(ctx.or(absorbed_args)?);
-            }
-
-            // Simplify all children in one batch to avoid quadratic re-runs
-            // for wide Or.
-            let simplified_args = state.get_all_simplified()?;
-            state.rebuild(&simplified_args)
-        }
+        AstOp::And(args) => simplify_and_or(state, args, true),
+        AstOp::Or(args) => simplify_and_or(state, args, false),
         AstOp::Xor(..) => {
             // n-ary boolean xor: fold constants into a parity bit, strip
             // negations (Not(x) = x ^ true), and cancel repeated operands in
