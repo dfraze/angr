@@ -17,6 +17,27 @@ def _deep_sp_expr(sp, depth):
 
 
 class TestImpliedValues(unittest.TestCase):
+    def test_fresh_equality_in_a_branch(self):
+        x, y = claripy.BVS("fork_x", 8), claripy.BVS("fork_y", 8)
+        for parent in (claripy.Solver(), claripy.SolverReplacement(auto_replace=False, ignore_annotations=True)):
+            parent.add(x == 3)
+            assert parent.eval_unique(x + 1) == [4]
+
+            left, right = parent.branch(), parent.branch()
+            left.add(y == 7)
+            assert left.eval_unique(x + y) == [10]
+            assert not left.satisfiable(extra_constraints=[y == 8])
+            assert left.satisfiable()
+            assert left.eval_unique(y) == [7]
+
+            right.add(y > x)
+            right.add(y == 2)
+            assert not right.satisfiable()
+            assert right.eval_unique(y) == []
+            assert parent.satisfiable(extra_constraints=[y == 2])
+            assert len(parent.eval_unique(y)) == 2
+            assert left.eval_unique(x + y) == [10]
+
     def test_bounded_value_sets(self):
         x = claripy.BVS("count_x", 8)
         y = claripy.BVS("count_y", 8)

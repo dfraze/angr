@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::algorithms::replace::{ReplaceMemo, Replacements};
 use crate::prelude::*;
+use crate::solver::push_constraint;
 
 /// The number of entries after which we clear the replacement memo.
 const REPLACE_MEMO_MAX: usize = 1 << 20;
@@ -26,7 +27,7 @@ pub struct ReplacementSolver<'c, S: Solver<'c>> {
     /// solver sees the replaced forms. Callers rely on this: e.g. rebuilding a
     /// solver from `constraints()` must not pick up values substituted by the
     /// replacements.
-    original_constraints: Vec<AstRef<'c>>,
+    original_constraints: Arc<Vec<AstRef<'c>>>,
     /// Solver branches share the indexes until a mapping changes.
     table: Arc<ReplacementTable<'c>>,
     /// Whether a replacement also applies to the expressions that only differ from its key in annotations.
@@ -90,7 +91,7 @@ impl<'c, S: Solver<'c>> ReplacementSolver<'c, S> {
     pub fn new_with_options(inner: S, auto_replace: bool) -> Self {
         Self {
             inner,
-            original_constraints: Vec::new(),
+            original_constraints: Arc::default(),
             table: Arc::default(),
             ignore_annotations: false,
             auto_replace,
@@ -316,19 +317,23 @@ impl<'c, S: Solver<'c>> Solver<'c> for ReplacementSolver<'c, S> {
             self.try_extract_replacement(constraint);
         }
 
-        self.original_constraints.push(constraint.clone());
+        push_constraint(&mut self.original_constraints, constraint);
         self.constraints_hash = mix(self.constraints_hash.rotate_left(5) ^ constraint.hash());
         let replaced = self.apply_replacements(constraint)?;
         self.inner.add(&replaced)
     }
 
     fn clear(&mut self) -> Result<(), ClarirsError> {
-        self.original_constraints.clear();
+        self.original_constraints = Arc::default();
         self.constraints_hash = 0;
         self.inner.clear()
     }
 
     fn constraints(&self) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        Ok(self.original_constraints.as_ref().clone())
+    }
+
+    fn constraint_snapshot(&self) -> Result<Arc<Vec<AstRef<'c>>>, ClarirsError> {
         Ok(self.original_constraints.clone())
     }
 
@@ -682,6 +687,27 @@ mod tests {
         solver.add_replacement(x.clone(), five.clone());
         assert_eq!(solver.eval(&x)?, five);
 
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_branch_preserves_original_constraint_snapshot() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut source = ReplacementSolver::new(ConcreteSolver::new(&ctx));
+        let x = ctx.bvs("x", 8)?;
+        let one = ctx.bvv(BitVec::from((1, 8)))?;
+        let assignment = ctx.eq_(&x, &one)?;
+        source.add(&assignment)?;
+        let saved = source.constraint_snapshot()?;
+        let mut branch = source.clone();
+        assert!(Arc::ptr_eq(&saved, &branch.constraint_snapshot()?));
+        branch.add(&ctx.true_()?)?;
+        assert_eq!(branch.constraints()?.len(), 2);
+        assert_eq!(source.constraints()?, vec![assignment.clone()]);
+        source.clear()?;
+        assert!(source.constraints()?.is_empty());
+        assert_eq!(saved.as_slice(), &[assignment]);
+        assert_eq!(branch.constraints()?.len(), 2);
         Ok(())
     }
 

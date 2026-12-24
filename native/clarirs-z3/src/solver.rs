@@ -1,8 +1,10 @@
 use crate::astext::AstExtZ3;
 use crate::rc::{RcAst, RcModel, RcOptimize, RcParamSet, RcSolver};
 use clarirs_core::prelude::*;
+use clarirs_core::solver::push_constraint;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use z3_sys::{Z3_L_FALSE, Z3_L_TRUE, Z3_L_UNDEF, Z3_lbool};
 
@@ -43,7 +45,9 @@ const INCREMENTAL_RLIMIT: u32 = 5_000_000;
 #[derive(Debug)]
 pub struct Z3Solver<'c> {
     ctx: &'c Context<'c>,
-    assertions: Vec<AstRef<'c>>,
+    // Branches share the assertion list only. Each incremental backend has
+    // its own cache id and assertion cursor.
+    assertions: Arc<Vec<AstRef<'c>>>,
     timeout: Option<u32>,
     unsat_core: bool,
     // Maps constraint index to tracking variable
@@ -79,7 +83,7 @@ impl<'c> Z3Solver<'c> {
     pub fn new(ctx: &'c Context<'c>) -> Self {
         Self {
             ctx,
-            assertions: vec![],
+            assertions: Arc::default(),
             timeout: None,
             unsat_core: false,
             tracking_vars: HashMap::new(),
@@ -90,7 +94,7 @@ impl<'c> Z3Solver<'c> {
     pub fn new_with_timeout(ctx: &'c Context<'c>, timeout: Option<u32>) -> Self {
         Self {
             ctx,
-            assertions: vec![],
+            assertions: Arc::default(),
             timeout,
             unsat_core: false,
             tracking_vars: HashMap::new(),
@@ -101,7 +105,7 @@ impl<'c> Z3Solver<'c> {
     pub fn new_with_options(ctx: &'c Context<'c>, timeout: Option<u32>, unsat_core: bool) -> Self {
         Self {
             ctx,
-            assertions: vec![],
+            assertions: Arc::default(),
             timeout,
             unsat_core,
             tracking_vars: HashMap::new(),
@@ -323,7 +327,7 @@ impl<'c> Z3Solver<'c> {
     fn mk_filled_optimize(&self) -> Result<RcOptimize, ClarirsError> {
         let mut z3_optimize = RcOptimize::new()?;
 
-        for assertion in &self.assertions {
+        for assertion in self.assertions.iter() {
             let converted = assertion.to_z3()?;
             z3_optimize.assert(&converted)?;
         }
@@ -346,7 +350,7 @@ impl<'c> Z3Solver<'c> {
 impl<'c> Solver<'c> for Z3Solver<'c> {
     fn add(&mut self, constraint: &AstRef<'c>) -> Result<(), ClarirsError> {
         let idx = self.assertions.len();
-        self.assertions.push(constraint.clone());
+        push_constraint(&mut self.assertions, constraint);
 
         // Create a tracking variable if unsat_core is enabled
         if self.unsat_core {
@@ -359,13 +363,17 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
     }
 
     fn clear(&mut self) -> Result<(), ClarirsError> {
-        self.assertions.clear();
+        self.assertions = Arc::default();
         self.tracking_vars.clear();
         self.invalidate_cache();
         Ok(())
     }
 
     fn constraints(&self) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        Ok(self.assertions.as_ref().clone())
+    }
+
+    fn constraint_snapshot(&self) -> Result<Arc<Vec<AstRef<'c>>>, ClarirsError> {
         Ok(self.assertions.clone())
     }
 
@@ -381,8 +389,9 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
                     Some(Ok(simplified))
                 }
             })
-            .collect::<Result<Vec<_>, ClarirsError>>()?;
-        // The assertion set changed in place; the cached solver is now stale.
+            .collect::<Result<Vec<_>, ClarirsError>>()?
+            .into();
+        // The assertion set changed; the cached solver is now stale.
         self.invalidate_cache();
         Ok(())
     }
@@ -505,7 +514,7 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
         // Create and fill a Z3 solver once, applying this solver's params
         // (timeout in particular) so evaluation cannot run unbounded.
         let mut z3_solver = self.new_z3_solver()?;
-        for assertion in &self.assertions {
+        for assertion in self.assertions.iter() {
             z3_solver.assert(&assertion.to_z3()?)?;
         }
 
@@ -694,7 +703,7 @@ impl<'c> Z3Solver<'c> {
         // budget on a fresh solver.
         let fresh_solver = |exclusions: &[RcAst]| -> Result<RcSolver, ClarirsError> {
             let mut z3_solver = self.new_z3_solver()?;
-            for assertion in &self.assertions {
+            for assertion in self.assertions.iter() {
                 z3_solver.assert(&assertion.to_z3()?)?;
             }
             for exclusion in exclusions {
@@ -818,6 +827,71 @@ mod tests {
 
         assert_ne!(x_val, y_val);
 
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_bindings_and_extra_constraints_remain_branch_local() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut cached = ModelCacheMixin::new(Z3Solver::new(&ctx));
+        let mut plain = Z3Solver::new(&ctx);
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let three = ctx.bvv(BitVec::from((3, 8)))?;
+        let four = ctx.bvv(BitVec::from((4, 8)))?;
+        let pinned = ctx.eq_(&x, &three)?;
+        cached.add(&pinned)?;
+        plain.add(&pinned)?;
+        assert_eq!(cached.eval_unique(&x)?, vec![three.clone()]);
+
+        for value in [&three, &four] {
+            let mut branch = cached.clone();
+            let mut control = plain.clone();
+            let bound = ctx.eq_(&y, value)?;
+            let excluded = ctx.neq(&y, value)?;
+            branch.add(&bound)?;
+            control.add(&bound)?;
+            assert!(branch.satisfiable_with_extra(std::slice::from_ref(&pinned))?);
+            assert!(!branch.satisfiable_with_extra(std::slice::from_ref(&excluded))?);
+            assert!(branch.satisfiable()?);
+            let sum = ctx.add(&x, &y)?;
+            assert_eq!(branch.eval_unique(&sum)?, control.eval_unique(&sum)?);
+            branch.add(&excluded)?;
+            control.add(&excluded)?;
+            assert_eq!(branch.satisfiable()?, control.satisfiable()?);
+            assert!(!branch.satisfiable()?);
+            assert!(cached.satisfiable_with_extra(&[excluded])?);
+        }
+        assert_eq!(cached.eval_unique(&y)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_snapshots_survive_append_simplify_and_clear() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut left = Z3Solver::new(&ctx);
+        let x = ctx.bvs("x", 8)?;
+        let five = ctx.bvv(BitVec::from((5, 8)))?;
+        let assignment = ctx.eq_(&x, &five)?;
+        left.add(&assignment)?;
+        left.add(&ctx.true_()?)?;
+        let original = left.constraint_snapshot()?;
+        let mut right = left.clone();
+        assert!(Arc::ptr_eq(&original, &right.constraint_snapshot()?));
+        assert!(right.satisfiable()?);
+
+        right.add(&ctx.neq(&x, &five)?)?;
+        assert!(!Arc::ptr_eq(&original, &right.constraint_snapshot()?));
+        assert!(!right.satisfiable()?);
+        assert!(left.satisfiable()?);
+        left.simplify()?;
+        assert_eq!(left.constraints()?.len(), 1);
+        assert_eq!(left.eval(&x)?, five);
+        right.clear()?;
+        assert!(right.constraints()?.is_empty());
+        assert!(right.satisfiable()?);
+        assert_eq!(original.as_slice(), &[assignment, ctx.true_()?]);
+        assert_eq!(left.eval(&x)?, five);
         Ok(())
     }
 

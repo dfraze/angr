@@ -7,8 +7,23 @@ pub use concrete::ConcreteSolver;
 pub use hybrid::HybridSolver;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::prelude::*;
+
+/// Append to a branch's assertion list. Cloning a shared Vec would leave
+/// exactly enough capacity for its old contents, so the following push
+/// would have to grow it again. Reserve space for a short batch up front.
+pub fn push_constraint<'c>(constraints: &mut Arc<Vec<AstRef<'c>>>, constraint: &AstRef<'c>) {
+    if let Some(owned) = Arc::get_mut(constraints) {
+        owned.push(constraint.clone());
+    } else {
+        let mut next = Vec::with_capacity(constraints.len() + 4);
+        next.extend_from_slice(constraints);
+        next.push(constraint.clone());
+        *constraints = Arc::new(next);
+    }
+}
 
 pub trait Solver<'c>: Clone + HasContext<'c> {
     // Constraint management
@@ -17,6 +32,13 @@ pub trait Solver<'c>: Clone + HasContext<'c> {
     fn clear(&mut self) -> Result<(), ClarirsError>;
 
     fn constraints(&self) -> Result<Vec<AstRef<'c>>, ClarirsError>;
+
+    /// A stable view of the current constraints, also valid after the solver
+    /// is changed. Backends with shared storage can avoid cloning every AST
+    /// reference each time the model cache checks its assignments.
+    fn constraint_snapshot(&self) -> Result<Arc<Vec<AstRef<'c>>>, ClarirsError> {
+        self.constraints().map(Arc::new)
+    }
 
     /// Simplify the constraints held internally by the solver
     fn simplify(&mut self) -> Result<(), ClarirsError>;
