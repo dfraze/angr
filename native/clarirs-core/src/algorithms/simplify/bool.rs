@@ -138,7 +138,14 @@ pub(crate) fn simplify_bool<'c>(
             }
         }
         AstOp::And(args) => simplify_and_or(state, args, true),
-        AstOp::Or(args) => simplify_and_or(state, args, false),
+        AstOp::Or(args) => {
+            if state.expr.annotations().is_empty()
+                && crate::algorithms::finite_values::exhaustive(args) == Some(true)
+            {
+                return Ok(ctx.true_()?);
+            }
+            simplify_and_or(state, args, false)
+        }
         AstOp::Xor(..) => {
             // n-ary boolean xor: fold constants into a parity bit, strip
             // negations (Not(x) = x ^ true), and cancel repeated operands in

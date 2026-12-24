@@ -40,12 +40,15 @@ class SimInspectMixin(VEXMixin):
         return self.state._inspect_getattr("dirty_result", retval)
 
     def _handle_vex_stmt_IMark(self, stmt):
-        if self.stmt_idx != 0:
+        if self.state.supports_inspect and self.stmt_idx != 0:
             self.state._inspect("instruction", BP_AFTER)
         super()._handle_vex_stmt_IMark(stmt)
-        self.state._inspect("instruction", BP_BEFORE, instruction=stmt.addr + stmt.delta)
+        if self.state.supports_inspect:
+            self.state._inspect("instruction", BP_BEFORE, instruction=stmt.addr + stmt.delta)
 
     def _handle_vex_expr(self, expr):
+        if not self.state.supports_inspect:
+            return super()._handle_vex_expr(expr)
         inspector = _idle_inspector(self.state, "expr")
         if inspector is not None:
             # we do what `_inspect` and `_inspect_getattr` do when no expr breakpoint exists
@@ -63,6 +66,8 @@ class SimInspectMixin(VEXMixin):
 
     def _instrument_vex_expr(self, result):
         result = super()._instrument_vex_expr(result)
+        if not self.state.supports_inspect:
+            return result
         inspector = _idle_inspector(self.state, "expr")
         if inspector is not None:
             inspector.attrs.expr_result = result
@@ -78,10 +83,11 @@ class SimInspectMixin(VEXMixin):
             inspector.attrs.statement = self.stmt_idx
             if inspector.action_attrs_set:
                 object.__setattr__(inspector, "action_attrs_set", False)
-        else:
+        elif self.state.supports_inspect:
             self.state._inspect("statement", BP_BEFORE, statement=self.stmt_idx)
         super()._handle_vex_stmt(stmt)
-        self.state._inspect("statement", BP_AFTER)
+        if self.state.supports_inspect:
+            self.state._inspect("statement", BP_AFTER)
 
     def handle_vex_block(self, irsb):
         self.state._inspect("irsb", BP_BEFORE, address=irsb.addr)

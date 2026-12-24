@@ -64,6 +64,7 @@ class PagedMemoryMixin[PageType: PageBase](
 
     SUPPORTS_CONCRETE_LOAD = True
     PAGE_TYPE: type[PageType]  # must be provided in subclass
+    _page_owner: object | None = None
 
     def __init__(self, page_size=0x1000, default_permissions=3, permissions_map=None, page_kwargs=None, **kwargs):
         super().__init__(**kwargs)
@@ -73,6 +74,11 @@ class PagedMemoryMixin[PageType: PageBase](
         self._permissions_map = permissions_map if permissions_map is not None else {}
         self._default_permissions = default_permissions
         self._page_table: dict[int, PageType | None] | _SharedPageTable[PageType] = {}
+        # Register files have no shared loader mapping. Revoke write access to
+        # all register pages at once on a fork. Ordinary memory keeps counted
+        # ownership for the private overlay and custom page hooks.
+        if self.id == "reg" and self.PAGE_TYPE is UltraPage:
+            self._page_owner = object()
 
     @property
     def _pages(self) -> dict[int, PageType | None]:
@@ -115,6 +121,11 @@ class PagedMemoryMixin[PageType: PageBase](
         else:
             o._page_table = pages.copy() if type(pages) is dict else dict(pages)
 
+        if self._page_owner is not None:
+            self._page_owner = object()
+            o._page_owner = object()
+            return o
+
         # A loader-backed UltraPage never becomes writable in place.
         # Keep the ownership hooks of subclasses and other page types.
         pages = o._page_table
@@ -125,6 +136,8 @@ class PagedMemoryMixin[PageType: PageBase](
         return o
 
     def __del__(self):
+        if self._page_owner is not None:
+            return
         try:
             pages = self._page_table
         except AttributeError:  # partially initialized or unpickled
@@ -132,6 +145,11 @@ class PagedMemoryMixin[PageType: PageBase](
         for page in pages.private_values() if type(pages) is _SharedPageTable else pages.values():
             if page is not None and (type(page) is not UltraPage or page._owners is not None):
                 page.release_shared()
+
+    def _acquire_page(self, page: PageType) -> PageType:
+        if self._page_owner is not None:
+            return page.acquire_unique(owner=self._page_owner)
+        return page.acquire_unique()
 
     def _get_page(self, pageno: int, writing: bool, **kwargs) -> PageType:
         force_default = True
@@ -148,7 +166,7 @@ class PagedMemoryMixin[PageType: PageBase](
             self._page_table[pageno] = page
 
         if writing:
-            page = page.acquire_unique()
+            page = self._acquire_page(page)
             self._page_table[pageno] = page
         return page
 
@@ -163,7 +181,7 @@ class PagedMemoryMixin[PageType: PageBase](
             and (page := self._page_table.get(pageno)) is not None
         ):
             if writing:
-                page = page.acquire_unique()
+                page = self._acquire_page(page)
                 self._page_table[pageno] = page
             return page
         return self._get_page(pageno, writing, **kwargs)
@@ -225,7 +243,7 @@ class PagedMemoryMixin[PageType: PageBase](
             item = value
         else:
             item = SimMemoryObject(data, addr, endness, length=size)
-        page = page.acquire_unique()
+        page = self._acquire_page(page)
         self._page_table[0] = page
         page.store(addr, item, size, endness, self, page_addr=0, cooperate=True)
         return None
@@ -360,7 +378,7 @@ class PagedMemoryMixin[PageType: PageBase](
             and 0 < size <= self.page_size - pageoff
             and type(data) is claripy.ast.BV
             and len(data) == size * 8
-            and len(data) <= self.page_size
+            and (len(data) <= self.page_size or (self.PAGE_TYPE is UltraPage and data._unannotated_bvv is not None))
             and kwargs.get("label") is None
             and self.state.arch.byte_width == 8
         ):
@@ -678,7 +696,8 @@ class PagedMemoryMixin[PageType: PageBase](
     def _unmap_page(self, pageno, **kwargs):  # pylint:disable=unused-argument
         try:
             if self._page_table[pageno] is not None:
-                self._page_table[pageno].release_shared()
+                if self._page_owner is None:
+                    self._page_table[pageno].release_shared()
                 self._page_table[pageno] = None
         except KeyError:
             pass
@@ -841,6 +860,10 @@ class PagedMemoryMixin[PageType: PageBase](
                         ffi.BVoidP, ffi.from_buffer(obj)
                     )
                     data = memoryview(obj)[data_offset : data_offset + len(data) + i]
+                elif writing:
+                    # A copy would silently detach writes from the underlying pages.
+                    # Return the writable prefix so the caller can request the rest.
+                    break
                 else:
                     if copied is None:
                         copied = bytearray(data)
@@ -907,14 +930,15 @@ class PagedMemoryMixin[PageType: PageBase](
         return changes
 
     def _replace_all(self, addrs: Iterable[int], old: claripy.ast.BV, new: claripy.ast.BV):
-        page_offsets: dict[set[int]] = defaultdict(set)
+        page_offsets: dict[int, set[int]] = defaultdict(set)
         for addr in addrs:
             page_no, page_offset = self._divide_addr(addr)
             page_offsets[page_no].add(page_offset)
 
         for page_no, offsets in page_offsets.items():
             page = self._pages[page_no]
-            page = page.acquire_unique()
+            assert page is not None  # The reverse mapping just located the old expression on this page.
+            page = self._acquire_page(page)
             self._pages[page_no] = page
             page.replace_all_with_offsets(offsets, old, new, memory=self)
 

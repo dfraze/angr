@@ -40,6 +40,14 @@ pub trait Solver<'c>: Clone + HasContext<'c> {
         self.constraints().map(Arc::new)
     }
 
+    /// Return the complete assertions when they alone determine the models.
+    /// This opts into solving scalar comparisons, constructing witnesses and
+    /// renaming bitvector symbols.
+    /// Backends with additional state (e.g. explicit replacements) must opt out.
+    fn plain_constraints(&self) -> Option<&[AstRef<'c>]> {
+        None
+    }
+
     /// Simplify the constraints held internally by the solver
     fn simplify(&mut self) -> Result<(), ClarirsError>;
 
@@ -299,7 +307,12 @@ mod tests {
 
     impl<'c> Brute<'c> {
         fn new(ctx: &'c Context<'c>, vars: &[AstRef<'c>]) -> Self {
-            Self { ctx, vars: vars.to_vec(), constraints: Vec::new(), cursor: Rc::new(Cell::new(0)) }
+            Self {
+                ctx,
+                vars: vars.to_vec(),
+                constraints: Vec::new(),
+                cursor: Rc::new(Cell::new(0)),
+            }
         }
 
         fn models(&self) -> Result<Vec<HashMap<u64, AstRef<'c>>>, ClarirsError> {
@@ -366,7 +379,10 @@ mod tests {
         }
         fn batch_eval(&mut self, exprs: &[AstRef<'c>]) -> Result<Vec<AstRef<'c>>, ClarirsError> {
             let m = self.rotated_models()?.swap_remove(0);
-            exprs.iter().map(|e| e.replace_by_hash(&m)?.simplify()).collect()
+            exprs
+                .iter()
+                .map(|e| e.replace_by_hash(&m)?.simplify())
+                .collect()
         }
         fn is_true(&mut self, _: &AstRef<'c>) -> Result<bool, ClarirsError> {
             unimplemented!()
@@ -424,12 +440,16 @@ mod tests {
         let rows = solver.batch_eval_n(exprs, n)?;
         let mut expected = BTreeSet::new();
         for m in reference.models()? {
-            let row: Vec<AstRef<'c>> =
-                exprs.iter().map(|e| e.replace_by_hash(&m)?.simplify()).collect::<Result<_, _>>()?;
+            let row: Vec<AstRef<'c>> = exprs
+                .iter()
+                .map(|e| e.replace_by_hash(&m)?.simplify())
+                .collect::<Result<_, _>>()?;
             expected.insert(row.iter().map(|v| v.hash()).collect::<Vec<_>>());
         }
-        let got: BTreeSet<Vec<u64>> =
-            rows.iter().map(|r| r.iter().map(|v| v.hash()).collect()).collect();
+        let got: BTreeSet<Vec<u64>> = rows
+            .iter()
+            .map(|r| r.iter().map(|v| v.hash()).collect())
+            .collect();
         assert_eq!(got.len(), rows.len(), "duplicate rows");
         assert_eq!(rows.len(), expected.len().min(n as usize));
         assert!(got.is_subset(&expected), "a row matches no single model");
@@ -474,7 +494,12 @@ mod tests {
         let y_is_x1 = ctx.eq_(&y, &ctx.add(&x, &bv(&ctx, 1, 3))?)?;
         solver.add_replacement(y.clone(), ctx.add(&x, &bv(&ctx, 1, 3))?);
         reference.add(&y_is_x1)?;
-        check_rows(&mut solver, &reference, &[x.clone(), y.clone(), lt1.clone()], 100)?;
+        check_rows(
+            &mut solver,
+            &reference,
+            &[x.clone(), y.clone(), lt1.clone()],
+            100,
+        )?;
 
         // The blocking-clause fallback agrees.
         let mut expected = BTreeSet::new();
@@ -505,7 +530,12 @@ mod tests {
             reference.add(&c)?;
         }
         let xor = ctx.xor([x.clone(), y.clone()])?;
-        check_rows(&mut solver, &reference, &[x.clone(), y.clone(), xor.clone()], 100)?;
+        check_rows(
+            &mut solver,
+            &reference,
+            &[x.clone(), y.clone(), xor.clone()],
+            100,
+        )?;
         check_rows(&mut solver, &reference, &[y.clone(), xor], 1)?;
         Ok(())
     }
@@ -514,7 +544,13 @@ mod tests {
     fn test_batch_eval_n_unpacks_mixed_sorts() -> Result<(), ClarirsError> {
         let ctx = Context::new();
         let mut solver = ConcreteSolver::new(&ctx);
-        let exprs = [bv(&ctx, 0xabc, 12), ctx.true_()?, ctx.fpv(1.5f64)?, ctx.fpv(-2.0f32)?, ctx.false_()?];
+        let exprs = [
+            bv(&ctx, 0xabc, 12),
+            ctx.true_()?,
+            ctx.fpv(1.5f64)?,
+            ctx.fpv(-2.0f32)?,
+            ctx.false_()?,
+        ];
         let rows = solver.batch_eval_n(&exprs, 3)?;
         assert_eq!(rows, vec![exprs.to_vec()]);
         Ok(())

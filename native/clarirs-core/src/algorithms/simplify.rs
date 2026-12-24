@@ -15,9 +15,9 @@ mod test_float;
 #[cfg(test)]
 mod test_known_bits;
 #[cfg(test)]
-mod test_string;
-#[cfg(test)]
 mod test_linear;
+#[cfg(test)]
+mod test_string;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, atomic::Ordering};

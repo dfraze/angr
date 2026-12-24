@@ -15,16 +15,40 @@ use crate::{
     prelude::*,
 };
 
+/// Rarely used metadata lives out of line so indexing wide Concats does not
+/// increase the size of every AST node. Plain nodes allocate neither field.
+struct NodeExtras {
+    annotations: BTreeSet<Arc<Annotation>>,
+    /// Exclusive upper bit of each operand, in descending order.
+    concat_ends: Option<Arc<[u32]>>,
+}
+
+impl NodeExtras {
+    fn new(
+        annotations: BTreeSet<Arc<Annotation>>,
+        concat_ends: Option<Arc<[u32]>>,
+    ) -> Option<Box<Self>> {
+        (!annotations.is_empty() || concat_ends.is_some()).then(|| {
+            Box::new(Self {
+                annotations,
+                concat_ends,
+            })
+        })
+    }
+}
+
 /// A node in an AST. A single node type serves every sort; the node caches its
 /// [`AstType`] so its sort can be queried in O(1) without inspecting the operation.
 pub struct AstNode<'c> {
     op: AstOp<'c>,
-    annotations: BTreeSet<Arc<Annotation>>,
+    extras: Option<Box<NodeExtras>>,
     ast_type: AstType,
     ctx: &'c Context<'c>,
     hash: u64,
     pub(crate) variables: Option<Arc<BTreeSet<InternedString>>>,
     depth: u32,
+    /// Common operand width for a uniform Concat, or zero for other nodes.
+    concat_stride: u32,
     symbolic: bool,
     simplifiable: bool,
     pub(crate) has_blocking_annotations: bool,
@@ -50,7 +74,7 @@ impl Hash for AstNode<'_> {
 
 impl PartialEq for AstNode<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.op == other.op && self.annotations == other.annotations
+        self.op == other.op && self.annotations() == other.annotations()
     }
 }
 
@@ -71,6 +95,25 @@ impl<'c> AstNode<'c> {
         ast_type: AstType,
         hash: u64,
     ) -> Self {
+        let mut concat_stride = 0;
+        let mut concat_ends = None;
+        if let AstOp::Concat(args) = &op
+            && let Some(first) = args.first()
+        {
+            if args.iter().all(|a| a.size() == first.size()) {
+                concat_stride = first.size();
+            } else if args.len() > 8 {
+                // Small Concats cost less to scan than to allocate an index for.
+                let mut end = 0;
+                let mut ends = Vec::with_capacity(args.len());
+                for arg in args.iter().rev() {
+                    end += arg.size();
+                    ends.push(end);
+                }
+                ends.reverse();
+                concat_ends = Some(Arc::from(ends));
+            }
+        }
         let variables = op.variables();
         let blocking_here = annotations.iter().any(|a| a.blocks_simplification());
         let mut max_depth = 0;
@@ -113,7 +156,8 @@ impl<'c> AstNode<'c> {
             ast_type,
             variables,
             depth,
-            annotations,
+            concat_stride,
+            extras: NodeExtras::new(annotations, concat_ends),
             symbolic,
             simplifiable,
             has_blocking_annotations,
@@ -136,7 +180,9 @@ impl<'c> AstNode<'c> {
     }
 
     pub fn annotations(&self) -> &BTreeSet<Arc<Annotation>> {
-        &self.annotations
+        self.extras
+            .as_ref()
+            .map_or(const { &BTreeSet::new() }, |extra| &extra.annotations)
     }
 
     pub fn annotate(
@@ -162,7 +208,8 @@ impl<'c> AstNode<'c> {
             ast_type: self.ast_type,
             variables: self.variables.clone(),
             depth: self.depth,
-            annotations: combined,
+            concat_stride: self.concat_stride,
+            extras: NodeExtras::new(combined, self.concat_ends().cloned()),
             symbolic: self.symbolic,
             simplifiable,
             has_blocking_annotations,
@@ -181,7 +228,7 @@ impl<'c> AstNode<'c> {
     /// `x` carrying an annotation; callers that want annotation-insensitive lookup key on
     /// this instead.
     pub fn hash_without_annotations(&self) -> u64 {
-        if self.annotations.is_empty() {
+        if self.annotations().is_empty() {
             self.hash
         } else {
             structural_hash(self.ast_type, &self.op, &BTreeSet::new())
@@ -237,6 +284,23 @@ impl<'c> AstNode<'c> {
         }
         res.reverse();
         Ok(res)
+    }
+
+    fn concat_ends(&self) -> Option<&Arc<[u32]>> {
+        self.extras.as_ref()?.concat_ends.as_ref()
+    }
+
+    /// First Concat operand to examine for an Extract ending at `high`, and
+    /// its exclusive upper bit. Concat operands are stored most significant first.
+    pub(crate) fn concat_start(&self, high: u32) -> (usize, u32) {
+        if let Some(i) = (self.size() - 1 - high).checked_div(self.concat_stride) {
+            (i as usize, self.size() - i * self.concat_stride)
+        } else if let Some(ends) = self.concat_ends() {
+            let i = ends.partition_point(|&end| end > high) - 1;
+            (i, ends[i])
+        } else {
+            (0, self.size())
+        }
     }
 
     pub fn depth(&self) -> u32 {
@@ -425,6 +489,25 @@ mod tests {
                 1 + op.child_iter().map(|c| c.depth()).max().unwrap_or(0)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_metadata_from_distinct_children() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let zero = ctx.bvv(BitVec::from((0, 8)))?;
+        let one = ctx.bvv(BitVec::from((1, 8)))?;
+        // The union contributes symbolic status without a variable. Only the
+        // other branch blocks simplification and determines the maximum depth.
+        let union = ctx.union2(&zero, &one)?;
+        let marker = Annotation::new(AnnotationType::SimplificationAvoidance, false, false);
+        let blocked = ctx.annotate(&zero, [marker])?;
+        let expr = ctx.ite(ctx.true_()?, union, ctx.not(ctx.not(blocked)?)?)?;
+        assert!(expr.variables().is_empty());
+        assert!(expr.symbolic());
+        assert!(expr.has_blocking_annotations);
+        assert!(!expr.simplifiable());
+        assert_eq!(expr.depth(), 4);
         Ok(())
     }
 

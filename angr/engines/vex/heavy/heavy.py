@@ -4,6 +4,7 @@ import logging
 
 import pyvex
 
+import angr.storage
 from angr import claripy, errors
 from angr import sim_options as o
 from angr.claripy.errors import ClaripySolverInterruptError
@@ -30,9 +31,34 @@ class VEXEarlyExit(Exception):
 
 class SimStateStorageMixin(VEXMixin):
     # pylint:disable=arguments-differ,missing-class-docstring
+    def _plain_register_offset(self, offset, action, inspect):
+        """VEX supplies immediate offsets as bitvectors, even on direct Get/Put."""
+        if (
+            type(offset) is claripy.ast.BV
+            and offset.op == "BVV"
+            and not offset.annotations
+            and type(self.state.registers) is angr.storage.DefaultMemory
+            and self.state.registers.id == "reg"
+            and "_get_page" not in self.state.registers.__dict__
+            and "_divide_addr" not in self.state.registers.__dict__
+            and self.state.arch.byte_width == 8
+            and action is None
+            and not (inspect and self.state.supports_inspect)
+            and o.AUTO_REFS not in self.state.options
+            and o.AST_DEPS not in self.state.options
+        ):
+            return offset.args[0]
+        return None
+
     def _perform_vex_expr_Get(self, offset, ty, action=None, inspect=True):
         size = self._ty_to_bytes(ty)
         if action is None and _FAST_REGISTER_STORE:
+            if not inspect or not self.state.supports_inspect:
+                index = self._plain_register_offset(offset, action, inspect)
+                if index is not None:
+                    value = self.state.registers._concrete_register(index, size)
+                    if value is not None:
+                        return value
             r = fast_register_load(self.state, offset, size, inspect)
             if r is not NO_FAST_LOAD:
                 return r
@@ -54,6 +80,17 @@ class SimStateStorageMixin(VEXMixin):
         )
 
     def _perform_vex_stmt_Put(self, offset, data, action=None, inspect=True):
+        if (
+            _FAST_REGISTER_STORE
+            and (not inspect or not self.state.supports_inspect)
+            and type(data) is claripy.ast.BV
+            and data._unannotated_bvv is not None
+            and len(data) % 8 == 0
+        ):
+            index = self._plain_register_offset(offset, action, inspect)
+            if index is not None and len(data) > 0:
+                self.state.registers._store_concrete_register(index, data)
+                return
         if action is None and _FAST_REGISTER_STORE and fast_register_store(self.state, offset, data, inspect):
             return
         self.state.registers.store(offset, data, action=action, inspect=inspect)
@@ -437,7 +474,7 @@ class HeavyVEXMixin(SuccessorsEngine, ClaripyDataMixin, SimStateStorageMixin, VE
         if o.SIMPLIFY_EXPRS in self.state.options:
             result = self.state.solver.simplify(result)
 
-        if self.state.solver.symbolic(result) and o.CONCRETIZE in self.state.options:
+        if o.CONCRETIZE in self.state.options and self.state.solver.symbolic(result):
             concrete_value = claripy.BVV(self.state.solver.eval(result), len(result))
             self.state.add_constraints(result == concrete_value)
             result = concrete_value

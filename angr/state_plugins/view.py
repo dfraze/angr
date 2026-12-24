@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, ClassVar
 from archinfo.arch_arm import is_arm_arch
 from archinfo.arch_soot import ArchSoot, SootAddressDescriptor
 
+import angr.storage
 from angr import claripy
 from angr.sim_state import SimState
 from angr.sim_type import ALL_TYPES, SimTypeFixedSizeArray, SimTypePointer
@@ -43,6 +44,10 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
                 k, inspect = pointer
                 if (reg := state.arch.registers.get(k)) is not None:
                     offset, size = reg
+                    if not inspect and k == "ip" and type(state.registers) is angr.storage.DefaultMemory:
+                        ip = state.registers._concrete_register(offset, size)
+                        if ip is not None:
+                            return ip
                     value = fast_register_load(state, offset, size, inspect, events=inspect)
                     if value is not NO_FAST_LOAD:
                         return value

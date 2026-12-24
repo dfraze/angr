@@ -2,8 +2,10 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use super::scalar_bounds::{self, Extremum};
+use super::{linear, product};
 use crate::algorithms::collect_vars::collect_vars;
-use crate::algorithms::replace::ReplaceMemo;
+use crate::algorithms::replace::{ReplaceMemo, Replacements};
 use crate::prelude::*;
 
 mod completions;
@@ -119,6 +121,145 @@ impl<'c> Model<'c> {
         }
     }
 
+    /// Guess one input satisfying byte equalities and disequalities. This
+    /// covers both extracted bytes of a packet and separate byte symbols.
+    /// Later guesses can overwrite earlier ones, so verify the entire model
+    /// and leave any conflicts to the solver.
+    #[expect(clippy::mutable_key_type)]
+    fn from_bytes(
+        ctx: &'c Context<'c>,
+        constraints: &[AstRef<'c>],
+        exprs: &[AstRef<'c>],
+    ) -> Option<Self> {
+        use AstOp::*;
+        use smallvec::SmallVec;
+        use std::collections::HashMap;
+
+        if constraints.len() < 2 {
+            return None;
+        }
+        // Bound the allocation even for sparse slices of a huge variable.
+        let mut remaining_words = constraints.len();
+        let mut inputs: HashMap<_, SmallVec<[u64; 1]>> = HashMap::new();
+        for c in constraints {
+            let (var, low, byte) = Self::byte_candidate(c)?;
+            let words = inputs.entry(var).or_default();
+            if words.is_empty() {
+                let n = var.size().div_ceil(64) as usize;
+                remaining_words = remaining_words.checked_sub(n)?;
+                words.resize(n, 0);
+            }
+            // A byte-aligned slice fits in a single little-endian word.
+            let word = &mut words[low as usize / 64];
+            let shift = low % 64;
+            *word = (*word & !(0xff << shift)) | (u64::from(byte) << shift);
+        }
+
+        let mut assignments = Replacements::new();
+        for (input, words) in inputs {
+            let value = ctx.bvv(BitVec::new(words, input.size()).ok()?).ok()?;
+            assignments.insert(input.clone(), value);
+        }
+        // The requested packet can include unconstrained bytes, such as
+        // the last byte of a full read. Complete those with zero.
+        for expr in exprs {
+            let bytes = match expr.op() {
+                Concat(args) => args.as_slice(),
+                _ => std::slice::from_ref(expr),
+            };
+            for byte in bytes {
+                if matches!(byte.op(), BVS(_, 8))
+                    && byte.annotations().is_empty()
+                    && assignments.get(byte).is_none()
+                {
+                    assignments.insert(byte.clone(), ctx.bvv(BitVec::zeros(8)).ok()?);
+                }
+            }
+        }
+        let mut model = Self::new(
+            assignments
+                .iter()
+                .map(|(k, v)| (k.hash(), v.clone()))
+                .collect(),
+        );
+        model.satisfies(constraints).ok()?.then_some(model)
+    }
+
+    /// Return the variable, bit offset and a byte satisfying this comparison.
+    fn byte_candidate<'a>(c: &'a AstRef<'c>) -> Option<(&'a AstRef<'c>, u32, u8)> {
+        use AstOp::*;
+        let (a, b, equal) = match c.op() {
+            Eq(a, b) => (a, b, true),
+            Neq(a, b) => (a, b, false),
+            _ => return None,
+        };
+        let (byte, value) = match (a.op(), b.op()) {
+            (_, BVV(value)) => (a, value),
+            (BVV(value), _) => (b, value),
+            _ => return None,
+        };
+        let (var, low) = match byte.op() {
+            BVS(_, 8) => (byte, 0),
+            Extract(var, high, low)
+                if matches!(var.op(), BVS(..))
+                    && high.checked_sub(*low) == Some(7)
+                    && *high < var.size()
+                    && low.is_multiple_of(8) =>
+            {
+                (var, *low)
+            }
+            _ => return None,
+        };
+        if value.len() != 8 || [c, a, b, var].iter().any(|v| !v.annotations().is_empty()) {
+            return None;
+        }
+        let value = value.to_u64()? as u8;
+        Some((var, low, if equal { value } else { !value }))
+    }
+
+    /// A ground term can still need the backend to produce a value, for
+    /// example a division whose denominator was assigned zero.
+    fn eval_value(&self, expr: &AstRef<'c>) -> Option<AstRef<'c>> {
+        let value = self.eval(expr).ok()?;
+        match value.op() {
+            AstOp::BVV(_) | AstOp::BoolV(_) | AstOp::FPV(_) | AstOp::StringV(_) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn from_arithmetic(ctx: &'c Context<'c>, constraints: &[AstRef<'c>]) -> Option<Self> {
+        if let Some(assignments) = linear::candidate(ctx, constraints) {
+            let mut model = Self::new(
+                assignments
+                    .iter()
+                    .map(|(k, v)| (k.hash(), v.clone()))
+                    .collect(),
+            );
+            return model.satisfies(constraints).ok()?.then_some(model);
+        }
+        let candidates = product::candidates(constraints)?;
+        let input = candidates.input;
+        // An unselective set of filters should not cause thousands of
+        // evaluations of the entire path. Limit both kinds of work.
+        let mut filter_checks = 8192usize;
+        let mut full_checks = 32usize;
+        'search: for word in candidates.values {
+            let k = ctx.bvv(BitVec::from((word, input.size()))).ok()?;
+            let mut model = Self::new([(input.hash(), k)].into_iter().collect());
+            for c in &candidates.filters {
+                filter_checks = filter_checks.checked_sub(1)?;
+                if !model.eval(c).ok()?.is_true() {
+                    continue 'search;
+                }
+            }
+            full_checks = full_checks.checked_sub(1)?;
+            if model.satisfies(constraints).ok()? {
+                return Some(model);
+            }
+        }
+        None
+    }
+
     /// Evaluate `expr` under this assignment. The result is concrete when the
     /// assignment covers every variable in `expr`; otherwise it stays
     /// (partially) symbolic and callers must treat it as a cache miss.
@@ -126,7 +267,8 @@ impl<'c> Model<'c> {
     /// The replacement rebuilds every node without the annotations of the node, so an annotation that
     /// prevents rewriting, like `SimplificationAvoidanceAnnotation`, does not prevent the evaluation.
     fn eval(&self, expr: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
-        expr.replace_by_hash(&self.assignments)?.simplify()
+        expr.replace_by_hash(&self.assignments)?
+            .simplify_ext(false, false)
     }
 
     /// Whether this model satisfies every persistent constraint. Constraints
@@ -232,6 +374,8 @@ pub struct ModelCacheMixin<'c, S: Solver<'c>> {
     sat: Option<bool>,
     /// Known satisfying assignments for the current constraints.
     models: Vec<Model<'c>>,
+    /// Additions since the last validation of the cached witnesses.
+    pending: Vec<AstRef<'c>>,
     /// Expressions, by hash, for which `eval_n` returned fewer values than requested. The values are all
     /// solutions. This map mirrors claripy's `_eval_exhausted`, and is valid until the constraints change.
     /// Share entries on branches. A new fact separates the index without
@@ -264,6 +408,7 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             inner,
             sat: None,
             models: Vec::new(),
+            pending: Vec::new(),
             eval_exhausted: Arc::default(),
             implied: Arc::default(),
             implied_vars: Arc::default(),
@@ -409,8 +554,11 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                     common = Some(match common {
                         None => f.as_ref().clone(),
                         Some(prev) => {
-                            let keys: HashSet<(u64, u64)> = f.iter().map(|(t, v)| (t.hash(), v.hash())).collect();
-                            prev.into_iter().filter(|(t, v)| keys.contains(&(t.hash(), v.hash()))).collect()
+                            let keys: HashSet<(u64, u64)> =
+                                f.iter().map(|(t, v)| (t.hash(), v.hash())).collect();
+                            prev.into_iter()
+                                .filter(|(t, v)| keys.contains(&(t.hash(), v.hash())))
+                                .collect()
                         }
                     });
                     if common.as_ref().is_some_and(|v| v.is_empty()) {
@@ -474,15 +622,22 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             let mut stack = vec![expr.clone()];
             let mut seen: HashSet<u64> = HashSet::new();
             while let Some(node) = stack.pop() {
-                if node.concrete() || !seen.insert(node.hash()) || self.implied.contains_key(&node.hash()) {
+                if node.concrete()
+                    || !seen.insert(node.hash())
+                    || self.implied.contains_key(&node.hash())
+                {
                     continue;
                 }
                 if let AstOp::Extract(v, h2, l2) = node.op()
                     && let Some(ranges) = self.implied_bits.get(&v.hash())
                     && !self.implied.contains_key(&node.hash())
-                    && let Some((_, lo, value)) = ranges.iter().find(|(hi, lo, _)| lo <= l2 && h2 <= hi)
+                    && let Some((_, lo, value)) =
+                        ranges.iter().find(|(hi, lo, _)| lo <= l2 && h2 <= hi)
                 {
-                    let slice = self.context().extract(value, h2 - lo, l2 - lo)?.simplify()?;
+                    let slice = self
+                        .context()
+                        .extract(value, h2 - lo, l2 - lo)?
+                        .simplify()?;
                     extra.push((node.hash(), slice));
                     continue;
                 }
@@ -502,7 +657,10 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 memo.clear();
             }
             let had_entry = memo.contains_key(&expr.hash());
-            (expr.replace_many_memo(&self.implied, &mut memo, false)?, had_entry)
+            (
+                expr.replace_many_memo(&self.implied, &mut memo, false)?,
+                had_entry,
+            )
         };
         if replaced.hash() == expr.hash() {
             return Ok(None);
@@ -533,23 +691,62 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
     }
 
     pub fn inner_mut(&mut self) -> &mut S {
+        // The caller can replace the assertion set without passing through add.
+        self.sat = None;
+        self.clear_models();
+        self.clear_exhausted();
+        self.reset_implied();
         &mut self.inner
+    }
+
+    fn clear_models(&mut self) {
+        self.models.clear();
+        self.pending.clear();
+    }
+
+    fn valid_models(&mut self) -> &[Model<'c>] {
+        if !self.pending.is_empty() {
+            // Recheck only the pending suffix. A new binding may extend a
+            // witness, but that proof also needs the complete prefix.
+            let mut snapshot = None;
+            self.models.retain_mut(|model| {
+                if matches!(model.satisfies(&self.pending), Ok(true)) {
+                    return true;
+                }
+                snapshot
+                    .get_or_insert_with(|| self.inner.constraint_snapshot().ok())
+                    .as_ref()
+                    .is_some_and(|all| matches!(model.satisfies_or_extend(all), Ok(true)))
+            });
+            self.pending.clear();
+        }
+        &self.models
+    }
+
+    fn try_direct_model(&mut self, exprs: &[AstRef<'c>]) {
+        if self.sat.is_none()
+            && self.valid_models().is_empty()
+            && let Some(constraints) = self.inner.plain_constraints()
+            && let Some(model) = Model::from_bytes(self.context(), constraints, exprs)
+                .or_else(|| Model::from_arithmetic(self.context(), constraints))
+        {
+            self.sat = Some(true);
+            self.models.push(model);
+        }
     }
 
     /// Extract a model from the inner solver for the current constraints and
     /// cache it for future reuse. Best-effort: any failure (including an
     /// unverifiable assignment) is silently ignored, since the cache is only
     /// an optimization.
-    fn cache_model(&mut self) {
+    fn cache_model(&mut self, constraints: &[AstRef<'c>]) {
         if self.models.len() >= MAX_CACHED_MODELS {
             return;
         }
-        let _ = self.try_cache_model();
+        let _ = self.try_cache_model(constraints);
     }
 
-    fn try_cache_model(&mut self) -> Result<(), ClarirsError> {
-        let constraints = self.inner.constraint_snapshot()?;
-
+    fn try_cache_model(&mut self, constraints: &[AstRef<'c>]) -> Result<(), ClarirsError> {
         // Collect every distinct variable leaf across all constraints.
         let mut leaves: Vec<AstRef<'c>> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
@@ -578,7 +775,7 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
 
         // Only trust the model if it actually satisfies the constraints. This
         // guards against backends that don't return a consistent model.
-        if !model.satisfies(&constraints).unwrap_or(false) {
+        if !model.satisfies(constraints).unwrap_or(false) {
             return Ok(());
         }
         if self.models.iter().any(|m| m.signature == model.signature) {
@@ -588,46 +785,6 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         Ok(())
     }
 
-    /// Return true if a cached model satisfies all `constraints`. Models found
-    /// to be stale (failing a constraint) are dropped along the way.
-    fn has_witness(&mut self, constraints: &[AstRef<'c>]) -> bool {
-        while let Some(model) = self.models.first_mut() {
-            match model.satisfies_or_extend(constraints) {
-                Ok(true) => return true,
-                _ => {
-                    self.models.swap_remove(0);
-                }
-            }
-        }
-        false
-    }
-
-    /// Return true if a cached model satisfies all `constraints` *and* all
-    /// `extra`. A model that satisfies the persistent constraints but not the
-    /// transient `extra` is kept (it remains a valid witness for the persistent
-    /// set); only genuinely stale models are dropped.
-    fn has_witness_with_extra(&mut self, constraints: &[AstRef<'c>], extra: &[AstRef<'c>]) -> bool {
-        let mut i = 0;
-        while i < self.models.len() {
-            match self.models[i].satisfies_or_extend(constraints) {
-                Ok(true) => {
-                    if matches!(self.models[i].satisfies_extra(extra), Ok(true)) {
-                        return true;
-                    }
-                    i += 1;
-                }
-                _ => {
-                    self.models.swap_remove(i);
-                }
-            }
-        }
-        false
-    }
-}
-
-impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
-    /// Answer ordinary value queries and bounded cardinality queries. Only the
-    /// latter may use arbitrary witnesses when the requested limit is met.
     fn eval_n_impl(
         &mut self,
         expr: &AstRef<'c>,
@@ -648,10 +805,25 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         // Try to answer entirely from cached models. Each value comes from a
         // model verified to satisfy the constraints, so it is a genuine,
         // distinct solution.
+        if n == 1 {
+            self.try_direct_model(std::slice::from_ref(expr));
+            if let Some(value) = self
+                .valid_models()
+                .iter()
+                .find_map(|model| model.eval_value(expr))
+            {
+                return Ok(vec![value]);
+            }
+        }
+
         let constraints = self.inner.constraint_snapshot()?;
         // With `n >= 2`, all models give the same value for a pinned expression, so we look up the pinned
         // value first and only prune the models.
-        let pinned = if n >= 2 { Some(self.implied_form(expr, &constraints)?) } else { None };
+        let pinned = if n >= 2 {
+            Some(self.implied_form(expr, &constraints)?)
+        } else {
+            None
+        };
         // A satisfying assignment to the constraints can be extended with
         // *any* assignment to variables absent from those constraints. Test
         // common machine-word expressions without rebuilding a DAG per sample.
@@ -670,26 +842,18 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             }
         }
         let skip_evals = matches!(&pinned, Some(Some(form)) if matches!(form.op(), AstOp::BoolV(..) | AstOp::BVV(..)));
-        let mut solutions: Vec<AstRef<'c>> = Vec::new();
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut i = 0;
-        while i < self.models.len() {
-            match self.models[i].satisfies_or_extend(&constraints) {
-                Ok(true) => {
-                    if !skip_evals
-                        && let Ok(value) = self.models[i].eval(expr)
-                        && value.concrete()
-                        && seen.insert(value.hash())
-                    {
-                        solutions.push(value);
-                        if solutions.len() == n as usize {
-                            return Ok(solutions);
-                        }
+        let models = self.valid_models();
+        if n > 1 && !skip_evals {
+            let mut solutions = Vec::new();
+            let mut seen = HashSet::new();
+            for model in models {
+                if let Some(value) = model.eval_value(expr)
+                    && seen.insert(value.hash())
+                {
+                    solutions.push(value);
+                    if solutions.len() == n as usize {
+                        return Ok(solutions);
                     }
-                    i += 1;
-                }
-                _ => {
-                    self.models.swap_remove(i);
                 }
             }
         }
@@ -700,19 +864,36 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             Some(form) => form,
             None => self.implied_form(expr, &constraints)?,
         };
-        let results = if let Some(value) = implied.as_ref().filter(|v| matches!(v.op(), AstOp::BoolV(..) | AstOp::BVV(..))) {
-            if self.satisfiable()? { vec![value.clone()] } else { Vec::new() }
+        let results = if let Some(value) = implied
+            .as_ref()
+            .filter(|v| matches!(v.op(), AstOp::BoolV(..) | AstOp::BVV(..)))
+        {
+            if self.satisfiable()? {
+                vec![value.clone()]
+            } else {
+                Vec::new()
+            }
         } else {
             // The cache could not fully answer the query; the inner solver is
             // authoritative. Warm the cache with a fresh model for next time.
-            let completed = if unique { self.two_completions(expr, &constraints).unwrap_or(None) } else { None };
+            let completed = if unique {
+                self.two_completions(expr, &constraints).unwrap_or(None)
+            } else {
+                None
+            };
             match completed {
                 Some(two) => two,
                 None if unique => {
                     // we give the implied form to the backend when the implied form shares no variable with
                     // the constraints
                     let target = match &implied {
-                        Some(form) if constraints.iter().all(|c| c.variables().is_disjoint(form.variables())) => form,
+                        Some(form)
+                            if constraints
+                                .iter()
+                                .all(|c| c.variables().is_disjoint(form.variables())) =>
+                        {
+                            form
+                        }
                         _ => expr,
                     };
                     self.inner.eval_unique(target)?
@@ -742,7 +923,7 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             // constraints. Asking for another one can initialize a fresh
             // backend on a branch just to rediscover the same assignment.
             if !skip_evals || self.models.is_empty() {
-                self.cache_model();
+                self.cache_model(&constraints);
             }
         }
         Ok(results)
@@ -822,7 +1003,9 @@ fn completion_value<'c>(
             ctx.bvv(BitVec::new(words, *size)?)
         }
         AstOp::BoolS(_) => ctx.boolv(word(0) & 1 == 1),
-        _ => Err(ClarirsError::UnsupportedOperation("completion of a non-variable".to_string())),
+        _ => Err(ClarirsError::UnsupportedOperation(
+            "completion of a non-variable".to_string(),
+        )),
     }
 }
 
@@ -842,12 +1025,20 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
             self.sat = None;
         }
         self.clear_exhausted();
-        self.inner.add(constraint)
+        if let Err(err) = self.inner.add(constraint) {
+            self.clear_models();
+            self.reset_implied();
+            return Err(err);
+        }
+        if !self.models.is_empty() {
+            self.pending.push(constraint.clone());
+        }
+        Ok(())
     }
 
     fn clear(&mut self) -> Result<(), ClarirsError> {
         self.sat = None;
-        self.models.clear();
+        self.clear_models();
         self.clear_exhausted();
         self.reset_implied();
         self.inner.clear()
@@ -857,11 +1048,15 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         self.inner.constraints()
     }
 
+    fn plain_constraints(&self) -> Option<&[AstRef<'c>]> {
+        self.inner.plain_constraints()
+    }
+
     fn simplify(&mut self) -> Result<(), ClarirsError> {
         // Simplification rewrites the constraints; drop cached models rather
         // than reason about whether each still applies. Equivalence-preserving
         // simplification cannot change satisfiability, so keep `sat`.
-        self.models.clear();
+        self.clear_models();
         self.clear_exhausted();
         self.reset_implied();
         self.inner.simplify()
@@ -871,9 +1066,11 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         if let Some(sat) = self.sat {
             return Ok(sat);
         }
-        let constraints = self.inner.constraint_snapshot()?;
-        let sat = if self.has_witness(&constraints) {
+        self.try_direct_model(&[]);
+        let sat = if !self.models.is_empty() {
             true
+        } else if let Some(result) = scalar_bounds::feasible(&self.inner, &[]) {
+            result
         } else {
             self.inner.satisfiable()?
         };
@@ -889,13 +1086,63 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         if self.sat == Some(false) {
             return Ok(false);
         }
-        let constraints = self.inner.constraint_snapshot()?;
-        if self.has_witness_with_extra(&constraints, extra) {
+        // Temporary constraints must never discard a persistent witness.
+        if self
+            .valid_models()
+            .iter()
+            .any(|model| matches!(model.satisfies_extra(extra), Ok(true)))
+        {
             return Ok(true);
+        }
+        if let Some(result) = scalar_bounds::feasible(&self.inner, extra) {
+            return Ok(result);
         }
         // Cache miss: defer to the inner solver, which can check the extra
         // constraints incrementally (e.g. via Z3 assumptions).
         self.inner.satisfiable_with_extra(extra)
+    }
+
+    fn batch_eval_n(
+        &mut self,
+        exprs: &[AstRef<'c>],
+        n: u32,
+    ) -> Result<Vec<Vec<AstRef<'c>>>, ClarirsError> {
+        if n == 0 || self.sat == Some(false) {
+            return Ok(Vec::new());
+        }
+
+        if n == 1 {
+            self.try_direct_model(exprs);
+        }
+        // Try to answer entirely from cached models. Each row comes from a
+        // model verified to satisfy the constraints, so it is a genuine,
+        // mutually consistent assignment; rows are deduplicated as tuples.
+        let mut rows: Vec<Vec<AstRef<'c>>> = Vec::new();
+        let mut seen: HashSet<Vec<u64>> = HashSet::new();
+        for model in self.valid_models() {
+            let row: Option<Vec<AstRef<'c>>> =
+                exprs.iter().map(|expr| model.eval_value(expr)).collect();
+            if let Some(row) = row
+                && seen.insert(row.iter().map(|v| v.hash()).collect())
+            {
+                rows.push(row);
+                if rows.len() == n as usize {
+                    return Ok(rows);
+                }
+            }
+        }
+
+        // The cache could not fully answer the query; the inner solver is
+        // authoritative. Warm the cache with a fresh model for next time.
+        let results = self.inner.batch_eval_n(exprs, n)?;
+        if !results.is_empty() {
+            // A solution exists, so the constraints are satisfiable.
+            self.sat = Some(true);
+            if let Ok(constraints) = self.inner.constraint_snapshot() {
+                self.cache_model(&constraints);
+            }
+        }
+        Ok(results)
     }
 
     fn eval_n(&mut self, expr: &AstRef<'c>, n: u32) -> Result<Vec<AstRef<'c>>, ClarirsError> {
@@ -933,7 +1180,6 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
         }
     }
 
-
     fn is_true(&mut self, expr: &AstRef<'c>) -> Result<bool, ClarirsError> {
         self.inner.is_true(expr)
     }
@@ -943,6 +1189,9 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
     }
 
     fn has_true(&mut self, expr: &AstRef<'c>) -> Result<bool, ClarirsError> {
+        if let Some(result) = scalar_bounds::feasible(&self.inner, std::slice::from_ref(expr)) {
+            return Ok(result);
+        }
         self.inner.has_true(expr)
     }
 
@@ -951,19 +1200,23 @@ impl<'c, S: Solver<'c>> Solver<'c> for ModelCacheMixin<'c, S> {
     }
 
     fn min_unsigned(&mut self, expr: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
-        self.inner.min_unsigned(expr)
+        scalar_bounds::extreme(&self.inner, expr, Extremum::MinUnsigned)
+            .unwrap_or_else(|| self.inner.min_unsigned(expr))
     }
 
     fn max_unsigned(&mut self, expr: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
-        self.inner.max_unsigned(expr)
+        scalar_bounds::extreme(&self.inner, expr, Extremum::MaxUnsigned)
+            .unwrap_or_else(|| self.inner.max_unsigned(expr))
     }
 
     fn min_signed(&mut self, expr: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
-        self.inner.min_signed(expr)
+        scalar_bounds::extreme(&self.inner, expr, Extremum::MinSigned)
+            .unwrap_or_else(|| self.inner.min_signed(expr))
     }
 
     fn max_signed(&mut self, expr: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
-        self.inner.max_signed(expr)
+        scalar_bounds::extreme(&self.inner, expr, Extremum::MaxSigned)
+            .unwrap_or_else(|| self.inner.max_signed(expr))
     }
 }
 
@@ -980,6 +1233,7 @@ mod tests {
         inner: S,
         satisfiable_calls: Rc<Cell<usize>>,
         eval_calls: Rc<Cell<usize>>,
+        constraint_reads: Rc<Cell<usize>>,
         _marker: std::marker::PhantomData<&'c ()>,
     }
 
@@ -989,6 +1243,7 @@ mod tests {
                 inner,
                 satisfiable_calls: Rc::new(Cell::new(0)),
                 eval_calls: Rc::new(Cell::new(0)),
+                constraint_reads: Rc::new(Cell::new(0)),
                 _marker: std::marker::PhantomData,
             }
         }
@@ -1008,6 +1263,7 @@ mod tests {
             self.inner.clear()
         }
         fn constraints(&self) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+            self.constraint_reads.set(self.constraint_reads.get() + 1);
             self.inner.constraints()
         }
         fn simplify(&mut self) -> Result<(), ClarirsError> {
@@ -1157,6 +1413,7 @@ mod tests {
         let ctx = Context::new();
         let inner = CountingSolver::new(ConcreteSolver::new(&ctx));
         let eval_calls = inner.eval_calls.clone();
+        let constraint_reads = inner.constraint_reads.clone();
         let mut solver = ModelCacheMixin::new(inner);
 
         let expr = ctx.add(
@@ -1176,6 +1433,12 @@ mod tests {
         // evaluate the concrete expression and the second eval avoids the
         // inner solver entirely.
         assert_eq!(eval_calls.get(), calls_after_first);
+        solver.add(&ctx.true_()?)?;
+        assert!(solver.satisfiable_with_extra(&[ctx.true_()?])?);
+        assert!(solver.satisfiable()?);
+        assert_eq!(solver.eval(&expr)?, first);
+        // Only the initial model extraction requires a constraint snapshot.
+        assert_eq!(constraint_reads.get(), 1);
         Ok(())
     }
 
@@ -1192,6 +1455,10 @@ mod tests {
         // The cache was reset by clear(), so the inner solver is consulted
         // again.
         assert_eq!(calls.get(), 2);
+        // Mutable access can replace the entire constraint set behind the cache.
+        solver.inner_mut().clear()?;
+        assert!(solver.satisfiable()?);
+        assert_eq!(calls.get(), 3);
         Ok(())
     }
 
@@ -1304,7 +1571,10 @@ mod tests {
         let (mut solver, calls) = storing_cache(&ctx);
         let x = ctx.bvs("x", 8)?;
         // all zeros and all ones both give 0, and 0x55.. gives a different value
-        let e = ctx.xor2(&ctx.and2(&x, &ctx.bvv(BitVec::from((1, 8)))?)?, &ctx.lshr(&x, &ctx.bvv(BitVec::from((7, 8)))?)?)?;
+        let e = ctx.xor2(
+            &ctx.and2(&x, &ctx.bvv(BitVec::from((1, 8)))?)?,
+            &ctx.lshr(&x, &ctx.bvv(BitVec::from((7, 8)))?)?,
+        )?;
         let r = solver.eval_unique(&e)?;
         assert_eq!(r.len(), 2);
         assert_ne!(r[0], r[1]);
@@ -1431,7 +1701,10 @@ mod tests {
         }
     }
 
-    fn stub<'c>(ctx: &'c Context<'c>, sat: bool) -> (ModelCacheMixin<'c, StubSolver<'c>>, Rc<Cell<usize>>) {
+    fn stub<'c>(
+        ctx: &'c Context<'c>,
+        sat: bool,
+    ) -> (ModelCacheMixin<'c, StubSolver<'c>>, Rc<Cell<usize>>) {
         let calls = Rc::new(Cell::new(0));
         let inner = StubSolver {
             ctx,
@@ -1733,7 +2006,11 @@ mod tests {
         let lo = ctx.extract(&x, 31, 0)?;
         solver.add(&ctx.eq_(&lo, &bv(&ctx, 0x7fff0000, 32)?)?)?;
         // the high half of `x` never matters in `((x[31:0] ^ 0x1234) + 7)[15:0]`
-        let expr = ctx.extract(&ctx.add(&ctx.xor2(&lo, &bv(&ctx, 0x1234, 32)?)?, &bv(&ctx, 7, 32)?)?, 15, 0)?;
+        let expr = ctx.extract(
+            &ctx.add(&ctx.xor2(&lo, &bv(&ctx, 0x1234, 32)?)?, &bv(&ctx, 7, 32)?)?,
+            15,
+            0,
+        )?;
         assert_eq!(solver.eval_n(&expr, 3)?, vec![bv(&ctx, 0x123b, 16)?]);
         assert_eq!(calls.get(), 0);
         // the high half is free, so the backend decides
@@ -1777,7 +2054,11 @@ mod tests {
         let mut memo = solver.implied_memo.lock().unwrap().clone();
         for q in queried {
             let fresh = q.replace_by_hash(&solver.implied)?;
-            assert_eq!(q.replace_many_memo(&solver.implied, &mut memo, false)?.hash(), fresh.hash());
+            assert_eq!(
+                q.replace_many_memo(&solver.implied, &mut memo, false)?
+                    .hash(),
+                fresh.hash()
+            );
         }
         Ok(())
     }
@@ -1828,8 +2109,14 @@ mod tests {
         let x = ctx.bvs("x", 8)?;
         solver.add(&ctx.eq_(&x, &bv(&ctx, 1, 8)?)?)?;
         for k in 0..(MAX_DERIVED_FACTS as u64 + 10) {
-            let e = ctx.xor2(&ctx.add(&x, &bv(&ctx, k & 0xff, 8)?)?, &bv(&ctx, k >> 8, 8)?)?;
-            assert_eq!(solver.eval_unique(&e)?, vec![bv(&ctx, ((1 + k) & 0xff) ^ (k >> 8), 8)?]);
+            let e = ctx.xor2(
+                &ctx.add(&x, &bv(&ctx, k & 0xff, 8)?)?,
+                &bv(&ctx, k >> 8, 8)?,
+            )?;
+            assert_eq!(
+                solver.eval_unique(&e)?,
+                vec![bv(&ctx, ((1 + k) & 0xff) ^ (k >> 8), 8)?]
+            );
         }
         assert!(solver.derived.len() <= MAX_DERIVED_FACTS);
         Ok(())
@@ -1868,7 +2155,11 @@ mod tests {
         let ctx = Context::new();
         let x = ctx.bvs("x", 16)?;
         let pinned = ctx.extract(&x, 11, 0)?;
-        let parts = [ctx.extract(&x, 7, 0)?, ctx.extract(&x, 11, 4)?, ctx.extract(&x, 15, 8)?];
+        let parts = [
+            ctx.extract(&x, 7, 0)?,
+            ctx.extract(&x, 11, 4)?,
+            ctx.extract(&x, 15, 8)?,
+        ];
         let mut seed: u64 = 0x9e3779b97f4a7c15;
         let mut next = || {
             seed ^= seed << 13;
@@ -1920,10 +2211,18 @@ mod tests {
         let lo = ctx.extract(&x, 31, 0)?;
         let pin = ctx.eq_(&lo, &bv(&ctx, 0x7fff0000, 32)?)?;
         let arm = |k: u64| -> Result<AstRef<'_>, ClarirsError> {
-            ctx.and(vec![ctx.eq_(&s, &bv(&ctx, k, 8)?)?, pin.clone(), ctx.not(&b)?])
+            ctx.and(vec![
+                ctx.eq_(&s, &bv(&ctx, k, 8)?)?,
+                pin.clone(),
+                ctx.not(&b)?,
+            ])
         };
         solver.add(&ctx.or(vec![arm(0)?, arm(1)?])?)?;
-        let expr = ctx.ite(&b, &bv(&ctx, 1, 16)?, &ctx.extract(&ctx.add(&lo, &bv(&ctx, 7, 32)?)?, 15, 0)?)?;
+        let expr = ctx.ite(
+            &b,
+            &bv(&ctx, 1, 16)?,
+            &ctx.extract(&ctx.add(&lo, &bv(&ctx, 7, 32)?)?, 15, 0)?,
+        )?;
         assert_eq!(solver.eval_n(&expr, 2)?, vec![bv(&ctx, 7, 16)?]);
         assert_eq!(calls.get(), 0);
         // `s` differs between the disjuncts, so `s` is not pinned
@@ -1992,5 +2291,4 @@ mod tests {
         assert!(nonempty > 50);
         Ok(())
     }
-
 }

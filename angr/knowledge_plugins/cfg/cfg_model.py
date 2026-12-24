@@ -12,6 +12,7 @@ from sortedcontainers import SortedList
 
 from angr.engines.vex.lifter import VEX_IRSB_MAX_SIZE
 from angr.errors import AngrCFGError
+from angr.knowledge_plugins.native_addr import is_native_addr
 from angr.protos import cfg_pb2, primitives_pb2
 from angr.rustylib.cfg.graph import CfgGraph
 from angr.rustylib.memory_data import InsnDataMap, guess_data_type, tidy_data_references
@@ -465,6 +466,19 @@ class CFGModel(Serializable):
         if force_fastpath or not isinstance(addr, int) or (not anyaddr and not self.is_arm):
             return None
 
+        # The exact lookup above takes priority. Thumb addresses, context and syscall
+        # filtering need the general path below.
+        if (
+            anyaddr
+            and not self.is_arm
+            and is_syscall is None
+            and self.ident != "CFGEmulated"
+            and isinstance(self.graph, SpillingCFG)
+            and self.graph.addr_type == "int"
+            and is_native_addr(addr)
+        ):
+            return self.graph.first_containing_node(addr, VEX_IRSB_MAX_SIZE)
+
         # Keep the original order for overlapping blocks and multiple contexts. A block key carries
         # the size, so we can reject unrelated blocks without deserializing them from the spill store.
         min_start = max(addr - VEX_IRSB_MAX_SIZE, 0)
@@ -508,10 +522,11 @@ class CFGModel(Serializable):
         :param anyaddr:    Also include blocks containing addr in their interior.
         :return:           all CFGNodes
         """
-        # The integer address index preserves graph insertion order, including blocks of different sizes at
-        # the same address. A graph-wide scan here would reload every spilled node for each block of a reflow.
-        if not anyaddr and isinstance(self.graph, SpillingCFG) and self.graph.addr_type == "int":
-            return [n for n in self.graph.nodes_by_addr(addr) if is_syscall is None or n.is_syscall == is_syscall]
+        # Both integer indexes preserve graph order without reloading unrelated spilled nodes.
+        if isinstance(self.graph, SpillingCFG) and self.graph.addr_type == "int":
+            nodes = self.graph.nodes_containing(addr) if anyaddr else self.graph.nodes_by_addr(addr)
+            if nodes is not None:
+                return [n for n in nodes if is_syscall is None or n.is_syscall == is_syscall]
 
         results = []
 
