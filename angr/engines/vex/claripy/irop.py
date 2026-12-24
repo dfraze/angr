@@ -11,7 +11,7 @@ import logging
 import math
 import operator
 import re
-from functools import partial
+from functools import lru_cache, partial
 
 import pyvex
 
@@ -233,6 +233,12 @@ def translate_rm(rm_num):
     if rm is None:
         raise UnsupportedIROpError(f"unsupported rounding mode {rm_num.concrete_value}")
     return rm
+
+
+@lru_cache(maxsize=768)
+def _wide_shift_count(width, count):
+    # Three wider scalar types and at most 256 distinct byte counts.
+    return claripy.BVV(count, width)
 
 
 def _literal_integer(arg):
@@ -460,6 +466,8 @@ class SimIROp:
                 self._calculate = self._op_vector_mapped
             elif self._float and self._vector_count is not None:
                 self._calculate = self._op_vector_float_mapped
+            elif self._generic_name in shift_operation_map and self._from_size in (8, 16, 32, 64):
+                self._calculate = self._op_scalar_shift
             else:
                 self._calculate = self._op_mapped
 
@@ -568,6 +576,20 @@ class SimIROp:
     #
 
     # pylint:disable=no-self-use,unused-argument
+    def _op_scalar_shift(self, args):
+        # VEX scalar shifts take a byte count. Only that operand needs
+        # extension for a correctly typed call.
+        width = self._from_size
+        if len(args) != 2 or len(args[0]) != width or len(args[1]) != 8:
+            return self._op_mapped(args)
+        word, count = args
+        if width != 8:
+            if (value := _literal_integer(count)) is not None:
+                count = _wide_shift_count(width, value)
+            else:
+                count = claripy.ZeroExt(width - 8, count)
+        return getattr(claripy.ast.BV, shift_operation_map[self._generic_name])(word, count)
+
     def _op_mapped(self, args):
         if self._from_size is not None:
             sized_args = []
