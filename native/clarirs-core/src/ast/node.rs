@@ -343,6 +343,8 @@ mod tests {
             ctx.stringv("text")?,
             ctx.strings("s")?,
         ] {
+            let rebuilt = ctx.make_ast_annotated(leaf.op().clone(), Default::default())?;
+            assert!(Arc::ptr_eq(&leaf, &rebuilt));
             assert_eq!(leaf.simplified.load(Ordering::Acquire), leaf.hash());
             for respect in [false, true] {
                 for dbz in [false, true] {
@@ -361,6 +363,28 @@ mod tests {
             div.simplify_ext(true, true),
             Err(ClarirsError::DivisionByZero)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn factory_preserves_explicit_and_relocatable_annotations() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let local = Annotation::new(AnnotationType::SimplificationAvoidance, false, false);
+        let shared = Annotation::new(AnnotationType::Uninitialized, true, true);
+        let left = ctx.annotate(&x, [shared.clone()])?;
+        let right = ctx.annotate(&y, [local.clone(), shared.clone()])?;
+        for sum in [ctx.add(&left, &right)?, ctx.add(&right, &left)?] {
+            assert_eq!(
+                sum.annotations(),
+                &std::collections::BTreeSet::from([shared.clone()])
+            );
+            let explicit = ctx.make_ast_annotated(sum.op().clone(), [local.clone()].into())?;
+            assert!(explicit.annotations().contains(&local));
+            assert!(explicit.annotations().contains(&shared));
+            assert!(!Arc::ptr_eq(&sum, &explicit));
+        }
         Ok(())
     }
 

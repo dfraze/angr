@@ -68,22 +68,24 @@ pub trait AstFactory<'c>: Sized {
         self.make_ast_annotated(op, BTreeSet::new())
     }
 
+    // Scalar leaves have no child annotations to inherit. Constructing them
+    // directly still validates their operands and interns the result.
     fn bools<S: AsRef<str>>(&'c self, name: S) -> Result<AstRef<'c>, ClarirsError> {
         let interned = self.intern_string(name);
-        self.make_ast(AstOp::BoolS(interned))
+        self.make_ast_exact(AstOp::BoolS(interned), BTreeSet::new())
     }
 
     fn boolv(&'c self, value: bool) -> Result<AstRef<'c>, ClarirsError> {
-        self.make_ast(AstOp::BoolV(value))
+        self.make_ast_exact(AstOp::BoolV(value), BTreeSet::new())
     }
 
     fn bvs<S: AsRef<str>>(&'c self, name: S, width: u32) -> Result<AstRef<'c>, ClarirsError> {
         let interned = self.intern_string(name);
-        self.make_ast(AstOp::BVS(interned, width))
+        self.make_ast_exact(AstOp::BVS(interned, width), BTreeSet::new())
     }
 
     fn bvv(&'c self, value: BitVec) -> Result<AstRef<'c>, ClarirsError> {
-        self.make_ast(AstOp::BVV(value))
+        self.make_ast_exact(AstOp::BVV(value), BTreeSet::new())
     }
 
     fn fps<S: AsRef<str>, FS: Into<FSort>>(
@@ -92,20 +94,20 @@ pub trait AstFactory<'c>: Sized {
         sort: FS,
     ) -> Result<AstRef<'c>, ClarirsError> {
         let interned = self.intern_string(name);
-        self.make_ast(AstOp::FPS(interned, sort.into()))
+        self.make_ast_exact(AstOp::FPS(interned, sort.into()), BTreeSet::new())
     }
 
     fn fpv<F: Into<Float>>(&'c self, value: F) -> Result<AstRef<'c>, ClarirsError> {
-        self.make_ast(AstOp::FPV(value.into()))
+        self.make_ast_exact(AstOp::FPV(value.into()), BTreeSet::new())
     }
 
     fn strings<S: AsRef<str>>(&'c self, name: S) -> Result<AstRef<'c>, ClarirsError> {
         let interned = self.intern_string(name);
-        self.make_ast(AstOp::StringS(interned))
+        self.make_ast_exact(AstOp::StringS(interned), BTreeSet::new())
     }
 
     fn stringv<S: Into<String>>(&'c self, value: S) -> Result<AstRef<'c>, ClarirsError> {
-        self.make_ast(AstOp::StringV(value.into()))
+        self.make_ast_exact(AstOp::StringV(value.into()), BTreeSet::new())
     }
 
     /// Logical/bitwise negation. Requires a boolean or bitvector operand.
