@@ -469,3 +469,27 @@ fn reference_truncation_and_padding() {
         }
     }
 }
+
+#[test]
+fn bit_counts_match_unsigned_value() {
+    let mut rng = Rng(0x5ab1_c93f);
+    for width in [0, 257, 521].iter().chain(WIDTHS).copied() {
+        let check = |n: BigUint| {
+            let v = BitVec::from((n.clone(), width));
+            assert_eq!(v.count_ones(), n.count_ones() as usize);
+            assert_eq!(v.leading_zeros(), width as usize - n.bits() as usize);
+            assert_eq!(
+                v.trailing_zeros(),
+                n.trailing_zeros().unwrap_or(width as u64) as usize
+            );
+        };
+        check(BigUint::zero());
+        check(modulus(width) - BigUint::one());
+        for bit in 0..width {
+            check(BigUint::one() << bit);
+        }
+        for _ in 0..64 {
+            check(rand_biguint(&mut rng, width));
+        }
+    }
+}

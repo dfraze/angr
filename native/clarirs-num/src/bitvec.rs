@@ -342,6 +342,24 @@ impl BitVec {
         total
     }
 
+    /// Number of low zero bits, or the logical width when the value is zero.
+    pub fn trailing_zeros(&self) -> usize {
+        for (i, &word) in self.words.iter().enumerate() {
+            if word != 0 {
+                return i * 64 + word.trailing_zeros() as usize;
+            }
+        }
+        self.length as usize
+    }
+
+    /// The high word is already masked to the logical width by construction.
+    pub fn count_ones(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
     /// Counts the number of bits required to represent the BitVec.
     pub fn bits(&self) -> usize {
         self.len() as usize - self.leading_zeros()
