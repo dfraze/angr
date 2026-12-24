@@ -101,6 +101,16 @@ class TestFastRegisterStore(unittest.TestCase):
                 fast.registers.load(off, 8, inspect=False)
             )
 
+    def test_pointer_names_instrumented_fallback(self):
+        state = _state(DefaultMemory)
+        state.options.add(angr.options.AUTO_REFS)
+        result = claripy.BVS("read_value", 64)
+        with patch.object(state.registers, "load", return_value=result) as load:
+            for name in ("ip", "sp", "rax"):
+                for prefix, inspect in (("", True), ("_", False)):
+                    assert getattr(state.regs, prefix + name) is result
+                    load.assert_called_with(name, inspect=inspect, disable_actions=not inspect, events=inspect)
+
     def test_pointer_views_preserve_inspection(self):
         for memory_type in (DefaultListPagesMemory, DefaultMemory):
             with self.subTest(memory_type=memory_type):

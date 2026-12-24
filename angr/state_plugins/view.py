@@ -20,6 +20,10 @@ if TYPE_CHECKING:
 l = logging.getLogger(name=__name__)
 
 
+# Resolve the common pointer aliases without slicing a name on every read.
+_POINTER_READS = {"ip": ("ip", True), "sp": ("sp", True), "_ip": ("ip", False), "_sp": ("sp", False)}
+
+
 class SimRegNameView(SimStatePlugin, SupportsMerge):
     def __getattr__(self, k) -> claripy.ast.base.Base:
         """
@@ -32,26 +36,22 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
         :rtype:       claripy.ast.Base
         """
 
-        state: SimState = super().__getattribute__("state")
-
-        if isinstance(k, str) and k.startswith("_"):
-            k = k[1:]
-            inspect = False
-            disable_actions = True
-            events = False
-        else:
-            inspect = True
-            disable_actions = False
-            events = True
-
+        state: SimState = object.__getattribute__(self, "state")
         try:
-            # The engine reads the instruction and stack pointers even outside VEX Get.
-            # Keep named-register resolution for special names and nonstandard memories.
-            if k in ("ip", "sp") and (reg := state.arch.registers.get(k)) is not None:
-                value = fast_register_load(state, *reg, inspect=inspect, events=events)
-                if value is not NO_FAST_LOAD:
-                    return value
-            return state.registers.load(k, inspect=inspect, disable_actions=disable_actions, events=events)
+            pointer = _POINTER_READS.get(k)
+            if pointer is not None:
+                k, inspect = pointer
+                if (reg := state.arch.registers.get(k)) is not None:
+                    offset, size = reg
+                    value = fast_register_load(state, offset, size, inspect, events=inspect)
+                    if value is not NO_FAST_LOAD:
+                        return value
+            elif isinstance(k, str) and k.startswith("_"):
+                k = k[1:]
+                inspect = False
+            else:
+                inspect = True
+            return state.registers.load(k, inspect=inspect, disable_actions=not inspect, events=inspect)
         except KeyError:
             return super().__getattribute__(k)
 
