@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from functools import cache
 from typing import Literal, TypedDict
 
 from archinfo.arch_arm import is_arm_arch
@@ -372,28 +373,53 @@ def pc_make_rdata_if_necessary(nbits, cf, pf, af, zf, sf, of, platform: Platform
     return _concat_flags(nbits, vec)
 
 
-def _literal_flags(op: Literal["ADD", "SUB", "LOGIC"], nbits, arg_l, arg_r, platform: Platform):
+@cache
+def _flag_bits():
+    return claripy.BVV(0, 1), claripy.BVV(1, 1)
+
+
+def _literal_flags(
+    op: Literal["ADD", "SUB", "LOGIC", "INC", "DEC", "SHL", "SHR"], nbits, arg_l, arg_r, platform: Platform
+):
     """Compute the six one-bit flags together for plain, correctly sized operands."""
     if nbits not in (8, 16, 32, 64) or (left := _literal_integer(arg_l)) is None or len(arg_l) != nbits:
         return None
     if op == "LOGIC":
         result = left
         carry = auxiliary = overflow = 0
+    elif op in ("INC", "DEC"):
+        # These helpers receive the result and the old flags. Carry is preserved.
+        if (prior := _literal_integer(arg_r)) is None or not len(arg_r):
+            return None
+        offsets = data[platform]["CondBitOffsets"]
+        carry = (prior >> offsets["G_CC_SHIFT_C"]) & 1
+        result = left
+        previous = result - 1 if op == "INC" else result + 1
+        auxiliary = ((result ^ previous ^ 1) >> offsets["G_CC_SHIFT_A"]) & 1
+        sign = 1 << (nbits - 1)
+        overflow = result == (sign if op == "INC" else sign - 1)
     else:
         if (right := _literal_integer(arg_r)) is None or len(arg_r) != nbits:
             return None
-        mask = (1 << nbits) - 1
-        if op == "ADD":
-            result = (left + right) & mask
-            carry = result < left
-            overflow = (~(left ^ right) & (left ^ result)) >> (nbits - 1)
+        if op in ("SHL", "SHR"):
+            # The second operand holds the value one shift before the result.
+            result = left
+            carry = right >> (nbits - 1) if op == "SHL" else right & 1
+            auxiliary = 0
+            overflow = (left ^ right) >> (nbits - 1)
         else:
-            result = (left - right) & mask
-            carry = left < right
-            overflow = ((left ^ right) & (left ^ result)) >> (nbits - 1)
-        auxiliary = ((result ^ left ^ right) >> data[platform]["CondBitOffsets"]["G_CC_SHIFT_A"]) & 1
+            mask = (1 << nbits) - 1
+            if op == "ADD":
+                result = (left + right) & mask
+                carry = result < left
+                overflow = (~(left ^ right) & (left ^ result)) >> (nbits - 1)
+            else:
+                result = (left - right) & mask
+                carry = left < right
+                overflow = ((left ^ right) & (left ^ result)) >> (nbits - 1)
+            auxiliary = ((result ^ left ^ right) >> data[platform]["CondBitOffsets"]["G_CC_SHIFT_A"]) & 1
 
-    bits = (claripy.BVV(0, 1), claripy.BVV(1, 1))
+    bits = _flag_bits()
     return pc_make_rdata(
         data[platform]["size"],
         bits[carry],
@@ -451,6 +477,8 @@ def pc_actions_LOGIC(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
 
 
 def pc_actions_DEC(state, nbits, res, _, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("DEC", nbits, res, cc_ndep, platform)) is not None:
+        return flags
     arg_l = res + 1
 
     cf = (cc_ndep & data[platform]["CondBitMasks"]["G_CC_MASK_C"])[data[platform]["CondBitOffsets"]["G_CC_SHIFT_C"]]
@@ -568,6 +596,8 @@ def pc_actions_SBB(state, nbits, cc_dep1, cc_dep2, cc_ndep, platform: Platform):
 
 
 def pc_actions_INC(state, nbits, res, _, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("INC", nbits, res, cc_ndep, platform)) is not None:
+        return flags
     arg_l = res - 1
 
     cf = (cc_ndep & data[platform]["CondBitMasks"]["G_CC_MASK_C"])[data[platform]["CondBitOffsets"]["G_CC_SHIFT_C"]]
@@ -580,6 +610,8 @@ def pc_actions_INC(state, nbits, res, _, cc_ndep, platform: Platform):
 
 
 def pc_actions_SHL(state, nbits, remaining, shifted, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("SHL", nbits, remaining, shifted, platform)) is not None:
+        return flags
     cf = shifted[nbits - 1]
     pf = calc_paritybit(remaining[7:0])
     af = claripy.BVV(0, 1)
@@ -590,6 +622,8 @@ def pc_actions_SHL(state, nbits, remaining, shifted, cc_ndep, platform: Platform
 
 
 def pc_actions_SHR(state, nbits, remaining, shifted, cc_ndep, platform: Platform):
+    if (flags := _literal_flags("SHR", nbits, remaining, shifted, platform)) is not None:
+        return flags
     cf = claripy.If(shifted & 1 != 0, claripy.BVV(1, 1), claripy.BVV(0, 1))
     pf = calc_paritybit(remaining[7:0])
     af = claripy.BVV(0, 1)

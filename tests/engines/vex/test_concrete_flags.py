@@ -10,7 +10,11 @@ from angr.engines.vex.claripy.ccall import (
     _concat_flags,
     calc_paritybit,
     pc_actions_ADD,
+    pc_actions_DEC,
+    pc_actions_INC,
     pc_actions_LOGIC,
+    pc_actions_SHL,
+    pc_actions_SHR,
     pc_actions_SUB,
 )
 
@@ -98,4 +102,18 @@ def test_arithmetic_flags_preserve_symbolic_and_annotated_inputs():
                 flags = operation(None, 8, left, right, 0, "X86")
                 with patch("angr.engines.vex.claripy.ccall._literal_flags", return_value=None):
                     reference = operation(None, 8, left, right, 0, "X86")
+                assert all(a is b for a, b in zip(flags, reference, strict=True))
+
+
+def test_increment_decrement_and_shift_flags():
+    for width in (8, 16, 32, 64):
+        sign = 1 << (width - 1)
+        values = [claripy.BVV(n, width) for n in (0, 1, 15, 16, sign - 1, sign, sign + 1, 2 * sign - 1)]
+        values += [claripy.BVS("source", width), values[1].annotate(UninitializedAnnotation())]
+        for method in (pc_actions_INC, pc_actions_DEC, pc_actions_SHL, pc_actions_SHR):
+            for left, right in product(values, repeat=2):
+                args = None, width, left, right, right, "AMD64"
+                flags = method(*args)
+                with patch("angr.engines.vex.claripy.ccall._literal_flags", return_value=None):
+                    reference = method(*args)
                 assert all(a is b for a, b in zip(flags, reference, strict=True))
