@@ -350,3 +350,19 @@ fn reference_sweep_unsigned() {
         }
     }
 }
+
+#[test]
+fn reference_unaligned_extract() -> Result<(), BitVecError> {
+    let mut rng = Rng(0x3dd2_1aea_59cb_da39);
+    let input = rand_biguint(&mut rng, 521);
+    let value = bv_u(&input, 521);
+    for from in 0..521 {
+        for bits in [1, 7, 32, 63, 64, 65, 127, 128, 129, 521 - from] {
+            if from + bits <= 521 {
+                let expected = mask(&input >> from, bits);
+                assert_eq!(value.extract(from, from + bits - 1)?, bv_u(&expected, bits));
+            }
+        }
+    }
+    Ok(())
+}

@@ -17,53 +17,24 @@ impl BitVec {
         }
 
         let extract_len = to - from + 1;
-        if from / 64 == to / 64 {
-            // A slice contained in one word only needs a shift and a mask.
-            return Ok(Self::from((
-                self.words[(from / 64) as usize] >> (from % 64),
-                extract_len,
-            )));
-        }
-        let mut result = BitVec::zeros(extract_len);
-
-        let mut remaining_bits = extract_len;
-        let mut src_word_idx = (from / 64) as usize;
-        let mut src_bit_idx = (from % 64) as usize;
-        let mut dst_bit_idx = 0usize;
-
-        while remaining_bits > 0 {
-            // How many bits we can copy in this iteration
-            let bits_this_round = std::cmp::min(
-                remaining_bits as usize, // How many bits we still need
-                std::cmp::min(64 - src_bit_idx, 64 - (dst_bit_idx % 64)), // Space left in current word
-            );
-
-            // Extract bits from source word
-            // Handle the case where bits_this_round == 64 to avoid undefined behavior
-            let bits = if bits_this_round == 64 && src_bit_idx == 0 {
-                // Extract the entire word
-                self.words[src_word_idx]
-            } else {
-                let mask = ((1u64 << bits_this_round) - 1) << src_bit_idx;
-                (self.words[src_word_idx] & mask) >> src_bit_idx
-            };
-
-            // Insert bits into destination word
-            let dst_word_idx = dst_bit_idx / 64;
-            let dst_shift = dst_bit_idx % 64;
-            result.words[dst_word_idx] |= bits << dst_shift;
-
-            // Update indices
-            remaining_bits -= bits_this_round as u32;
-            src_bit_idx += bits_this_round;
-            if src_bit_idx >= 64 {
-                src_word_idx += 1;
-                src_bit_idx = 0;
+        let src = &self.words[(from / 64) as usize..];
+        let shift = from % 64;
+        if extract_len <= 64 {
+            let mut word = src[0] >> shift;
+            if shift + extract_len > 64 {
+                word |= src[1] << (64 - shift);
             }
-            dst_bit_idx += bits_this_round;
+            return Ok(Self::from((word, extract_len)));
         }
 
-        Ok(result)
+        // Unaligned slices borrow high bits from the next input word.
+        let mut words = SmallVec::from_slice(&src[..extract_len.div_ceil(64) as usize]);
+        if shift != 0 {
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = (*word >> shift) | (src.get(i + 1).copied().unwrap_or(0) << (64 - shift));
+            }
+        }
+        Self::new(words, extract_len)
     }
 
     pub fn concat(&self, other: &Self) -> Result<BitVec, BitVecError> {
@@ -113,12 +84,16 @@ impl BitVec {
             .length
             .checked_add(additional_bits)
             .ok_or(BitVecError::ConversionError)?;
-        let mut words = SmallVec::with_capacity(length.div_ceil(64) as usize);
-        words.extend_from_slice(&self.words);
-        if let Some(last) = words.last_mut() {
+        if length <= 64 && self.length != 0 {
+            let word = self.words[0] | (fill & !self.final_word_mask());
+            return Ok(Self::from((word, length)));
+        }
+        let mut words = SmallVec::from_elem(fill, length.div_ceil(64) as usize);
+        let low = &mut words[..self.words.len()];
+        low.copy_from_slice(&self.words);
+        if let Some(last) = low.last_mut() {
             *last |= fill & !self.final_word_mask();
         }
-        words.resize(length.div_ceil(64) as usize, fill);
         Self::new(words, length)
     }
 }
