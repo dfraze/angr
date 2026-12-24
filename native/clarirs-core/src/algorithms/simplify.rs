@@ -132,6 +132,30 @@ impl<'c> SimplifyState<'c> {
         }
     }
 
+    /// Reapply the current operation to its simplified operands. When the
+    /// operands are identical, the node is already validated and interned.
+    /// Annotated expressions still go through the factory to propagate the
+    /// children's relocatable annotations, including after make_ast_exact.
+    fn rebuild(&self, children: &[AstRef<'c>]) -> Result<AstRef<'c>, SimplifyError<'c>> {
+        let op = self.expr.op();
+        if self.expr.annotations().is_empty() && op.num_children() == children.len() {
+            let mut same = true;
+            let mut args = children.iter();
+            op.for_each_child(|old| {
+                let new = args.next().unwrap();
+                same &= Arc::ptr_eq(old, new) && old.annotations().is_empty();
+            });
+            if same {
+                return Ok(self.expr.clone());
+            }
+        }
+        Ok(self.expr.context().make_ast(op.with_children(children))?)
+    }
+
+    fn rebuild_binary(&self) -> Result<AstRef<'c>, SimplifyError<'c>> {
+        self.rebuild(&[self.get_child_simplified(0)?, self.get_child_simplified(1)?])
+    }
+
     fn rerun(&self, new_ast: AstRef<'c>) -> Result<AstRef<'c>, SimplifyError<'c>> {
         Err(SimplifyError::ReRun(new_ast))
     }
@@ -370,6 +394,6 @@ fn simplify_ite<'c>(state: &SimplifyState<'c>) -> Result<AstRef<'c>, SimplifyErr
         // claripy's If() constructor does: the inner branch not selected under c is dead.
         (AstOp::ITE(c, a, _), _) if *c == cond => state.rerun(ctx.ite(&cond, a, &else_)?),
         (_, AstOp::ITE(c, _, b)) if *c == cond => state.rerun(ctx.ite(&cond, &then_, b)?),
-        _ => Ok(ctx.ite(cond, then_, else_)?),
+        _ => state.rebuild(&[cond, then_, else_]),
     }
 }

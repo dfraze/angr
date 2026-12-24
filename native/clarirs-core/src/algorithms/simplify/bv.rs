@@ -26,7 +26,7 @@ pub(crate) fn simplify_bv<'c>(
             let inner = state.get_child_simplified(0)?;
             match inner.op() {
                 AstOp::BVV(value) => Ok(ctx.bvv((!value.clone())?)?),
-                _ => Ok(ctx.not(inner)?),
+                _ => state.rebuild(&[inner]),
             }
         }
         AstOp::And(_) => {
@@ -193,24 +193,24 @@ pub(crate) fn simplify_bv<'c>(
                                             } else if changed {
                                                 state.rerun(ctx.and(sym_args)?)
                                             } else {
-                                                Ok(ctx.and(sym_args)?)
+                                                state.rebuild(&sym_args)
                                             }
                                         } else if changed {
                                             state.rerun(ctx.and(sym_args)?)
                                         } else {
-                                            Ok(ctx.and(sym_args)?)
+                                            state.rebuild(&sym_args)
                                         }
                                     } else if changed {
                                         state.rerun(ctx.and(sym_args)?)
                                     } else {
-                                        Ok(ctx.and(sym_args)?)
+                                        state.rebuild(&sym_args)
                                     }
                                 }
                                 _ => {
                                     if changed {
                                         state.rerun(ctx.and(sym_args)?)
                                     } else {
-                                        Ok(ctx.and(sym_args)?)
+                                        state.rebuild(&sym_args)
                                     }
                                 }
                             }
@@ -220,7 +220,7 @@ pub(crate) fn simplify_bv<'c>(
                             if changed {
                                 state.rerun(ctx.and(sym_args)?)
                             } else {
-                                Ok(ctx.and(sym_args)?)
+                                state.rebuild(&sym_args)
                             }
                         }
                     }
@@ -229,7 +229,7 @@ pub(crate) fn simplify_bv<'c>(
                     if changed {
                         state.rerun(ctx.and(sym_args)?)
                     } else {
-                        Ok(ctx.and(sym_args)?)
+                        state.rebuild(&sym_args)
                     }
                 }
             }
@@ -337,7 +337,7 @@ pub(crate) fn simplify_bv<'c>(
                             if changed {
                                 state.rerun(ctx.or(sym_args)?)
                             } else {
-                                Ok(ctx.or(sym_args)?)
+                                state.rebuild(&sym_args)
                             }
                         }
                     }
@@ -346,7 +346,7 @@ pub(crate) fn simplify_bv<'c>(
                     if changed {
                         state.rerun(ctx.or(sym_args)?)
                     } else {
-                        Ok(ctx.or(sym_args)?)
+                        state.rebuild(&sym_args)
                     }
                 }
             }
@@ -449,7 +449,7 @@ pub(crate) fn simplify_bv<'c>(
                             if changed {
                                 state.rerun(ctx.xor(sym_args)?)
                             } else {
-                                Ok(ctx.xor(sym_args)?)
+                                state.rebuild(&sym_args)
                             }
                         }
                     }
@@ -458,7 +458,7 @@ pub(crate) fn simplify_bv<'c>(
                     if changed {
                         state.rerun(ctx.xor(sym_args)?)
                     } else {
-                        Ok(ctx.xor(sym_args)?)
+                        state.rebuild(&sym_args)
                     }
                 }
             }
@@ -473,7 +473,7 @@ pub(crate) fn simplify_bv<'c>(
                 AstOp::BVV(value) => Ok(ctx.bvv((-value.clone())?)?),
                 // -(-x) = x (double negation)
                 AstOp::Neg(inner) => Ok(inner.clone()),
-                _ => Ok(ctx.neg(inner)?),
+                _ => state.rebuild(&[inner]),
             }
         }
         AstOp::Add(_) => {
@@ -582,7 +582,7 @@ pub(crate) fn simplify_bv<'c>(
                     if changed {
                         state.rerun(ctx.add_many(sym_args)?)
                     } else {
-                        Ok(ctx.add_many(sym_args)?)
+                        state.rebuild(&sym_args)
                     }
                 }
             }
@@ -635,12 +635,12 @@ pub(crate) fn simplify_bv<'c>(
                             unreachable!()
                         }
                     } else {
-                        Ok(ctx.sub(lhs, rhs)?)
+                        state.rebuild(&[lhs, rhs])
                     }
                 }
                 (_, AstOp::BVV(v)) if v.is_zero() => Ok(lhs.clone()),
                 (..) if lhs == rhs => Ok(ctx.bvv(BitVec::zeros(lhs.size()))?),
-                _ => Ok(ctx.sub(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::Mul(_) => {
@@ -709,7 +709,7 @@ pub(crate) fn simplify_bv<'c>(
                     if changed {
                         state.rerun(ctx.mul_many(sym_args)?)
                     } else {
-                        Ok(ctx.mul_many(sym_args)?)
+                        state.rebuild(&sym_args)
                     }
                 }
             }
@@ -725,7 +725,7 @@ pub(crate) fn simplify_bv<'c>(
                     Ok(ctx.bvv((value1.clone() / value2.clone())?)?)
                 }
                 (_, AstOp::BVV(v)) if v.to_u64() == Some(1) => Ok(lhs.clone()),
-                _ => Ok(ctx.udiv(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::SDiv(..) => {
@@ -739,7 +739,7 @@ pub(crate) fn simplify_bv<'c>(
                     Ok(ctx.bvv((dividend_val.sdiv(divisor_val))?)?)
                 }
                 (_, AstOp::BVV(v)) if v.to_u64() == Some(1) => Ok(dividend_ast.clone()),
-                _ => Ok(ctx.sdiv(dividend_ast, divisor_ast)?),
+                _ => state.rebuild(&[dividend_ast, divisor_ast]),
             }
         }
         AstOp::URem(..) => {
@@ -747,7 +747,7 @@ pub(crate) fn simplify_bv<'c>(
             let rhs = state.get_child_simplified(1)?;
             match (lhs.op(), rhs.op()) {
                 (AstOp::BVV(value1), AstOp::BVV(value2)) => Ok(ctx.bvv(value1.urem(value2))?),
-                _ => Ok(ctx.urem(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::SRem(..) => {
@@ -757,7 +757,7 @@ pub(crate) fn simplify_bv<'c>(
                 (AstOp::BVV(dividend_val), AstOp::BVV(divisor_val)) => {
                     Ok(ctx.bvv((dividend_val.srem(divisor_val))?)?)
                 }
-                _ => Ok(ctx.srem(dividend_ast, divisor_ast)?),
+                _ => state.rebuild(&[dividend_ast, divisor_ast]),
             }
         }
         AstOp::ShL(..) => {
@@ -809,7 +809,7 @@ pub(crate) fn simplify_bv<'c>(
                     Ok(ctx.bvv((value.clone() << shift_amount.to_shift_amount())?)?)
                 }
                 // Fallback case
-                _ => Ok(ctx.shl(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::LShR(..) => {
@@ -853,7 +853,7 @@ pub(crate) fn simplify_bv<'c>(
                             state.rerun(ctx.zero_ext(&shifted, shr_u32)?)
                         }
                     } else {
-                        Ok(ctx.lshr(lhs, rhs)?)
+                        state.rebuild(&[lhs, rhs])
                     }
                 }
 
@@ -862,7 +862,7 @@ pub(crate) fn simplify_bv<'c>(
                     Ok(ctx.bvv((value.clone() >> shift_amount.to_shift_amount())?)?)
                 }
                 // Fallback case
-                _ => Ok(ctx.lshr(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::AShR(..) => {
@@ -880,7 +880,7 @@ pub(crate) fn simplify_bv<'c>(
                         .arithmetic_shr(shift_amount.to_shift_amount())?,
                 )?),
                 // Fallback case
-                _ => Ok(ctx.ashr(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::RotateLeft(..) => {
@@ -980,7 +980,7 @@ pub(crate) fn simplify_bv<'c>(
                     state.rerun(ctx.ite(cond, &then_ext, &else_ext)?)
                 }
                 // Symbolic case
-                (_, _) => Ok(ctx.zero_ext(inner, *num_bits)?),
+                (_, _) => state.rebuild(&[inner]),
             }
         }
         AstOp::SignExt(_, num_bits) => {
@@ -996,7 +996,7 @@ pub(crate) fn simplify_bv<'c>(
                     state.rerun(ctx.sign_ext(inner, total_ext)?)
                 }
                 // Fallback case
-                (_, _) => Ok(ctx.sign_ext(inner, *num_bits)?),
+                (_, _) => state.rebuild(&[inner]),
             }
         }
         AstOp::Extract(_, high, low) => {
@@ -1177,10 +1177,10 @@ pub(crate) fn simplify_bv<'c>(
                             }
                             state.rerun(ctx.concat(parts)?)
                         }
-                        _ => Ok(ctx.extract(inner, *high, *low)?),
+                        _ => state.rebuild(&[inner]),
                     }
                 }
-                _ => Ok(ctx.extract(inner, *high, *low)?),
+                _ => state.rebuild(&[inner]),
             }
         }
         AstOp::Concat(_) => {
@@ -1294,7 +1294,7 @@ pub(crate) fn simplify_bv<'c>(
                     )));
                 }
                 1 => merged.into_iter().next().unwrap(),
-                _ => ctx.concat(merged)?,
+                _ => state.rebuild(&merged)?,
             };
             // Re-simplify when extracts were combined so that a now-full-range
             // Extract(size - 1, 0, x) collapses back to x.

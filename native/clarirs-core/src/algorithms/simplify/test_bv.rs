@@ -4,6 +4,47 @@ use num_bigint::BigUint;
 use smallvec::SmallVec;
 
 #[test]
+fn test_rebuild_simplified_children() -> Result<(), ClarirsError> {
+    use super::SimplifyState;
+    use std::sync::Arc;
+
+    let ctx = Context::new();
+    let x = ctx.bvs("x", 32)?;
+    let y = ctx.bvs("y", 32)?;
+    let op = ctx.sub(&x, &y)?;
+    let state = SimplifyState::new(op.clone());
+    let same = state.rebuild(&[x.clone(), y.clone()]).unwrap();
+    assert!(Arc::ptr_eq(&op, &same));
+    assert_eq!(
+        state.rebuild(&[y.clone(), x.clone()]).unwrap(),
+        ctx.sub(&y, &x)?
+    );
+
+    let zero = ctx.bvv(BitVec::zeros(32))?;
+    let changed = ctx.not(ctx.add(&x, zero)?)?;
+    assert_eq!(changed.simplify()?, ctx.not(&x)?);
+
+    // The exact constructor can omit a child's relocatable annotations.
+    // Rebuilding the operation must still apply normal propagation.
+    let mark = Annotation::new(AnnotationType::Uninitialized, false, true);
+    let marked = ctx.annotate(&x, [mark.clone()])?;
+    let exact = ctx.make_ast_exact(AstOp::Sub(marked.clone(), y.clone()), Default::default())?;
+    assert!(exact.annotations().is_empty());
+    let rebuilt = SimplifyState::new(exact)
+        .rebuild(&[marked.clone(), y.clone()])
+        .unwrap();
+    assert_eq!(rebuilt, ctx.sub(&marked, &y)?);
+    assert!(rebuilt.annotations().contains(&mark));
+
+    let marked_parent = ctx.annotate(&op, [mark])?;
+    assert_eq!(
+        SimplifyState::new(marked_parent).rebuild(&[x, y]).unwrap(),
+        op
+    );
+    Ok(())
+}
+
+#[test]
 fn test_neg() -> Result<(), ClarirsError> {
     let ctx = Context::new();
 

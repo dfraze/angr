@@ -41,7 +41,7 @@ pub(crate) fn simplify_bool<'c>(
                 // !(a s<= b)  ==>  a s> b
                 AstOp::SLE(lhs, rhs) => state.rerun(ctx.sgt(lhs.clone(), rhs.clone())?),
 
-                _ => Ok(ctx.not(inner)?),
+                _ => state.rebuild(&[inner]),
             }
         }
         AstOp::And(args) => {
@@ -133,7 +133,7 @@ pub(crate) fn simplify_bool<'c>(
             // Simplify all children in one batch to avoid quadratic re-runs
             // for wide And.
             let simplified_args = state.get_all_simplified()?;
-            Ok(ctx.and(simplified_args)?)
+            state.rebuild(&simplified_args)
         }
         AstOp::Or(args) => {
             let available_args = (0..args.len())
@@ -224,7 +224,7 @@ pub(crate) fn simplify_bool<'c>(
             // Simplify all children in one batch to avoid quadratic re-runs
             // for wide Or.
             let simplified_args = state.get_all_simplified()?;
-            Ok(ctx.or(simplified_args)?)
+            state.rebuild(&simplified_args)
         }
         AstOp::Xor(..) => {
             // n-ary boolean xor: fold constants into a parity bit, strip
@@ -287,10 +287,7 @@ pub(crate) fn simplify_bool<'c>(
                     // identity: both sides are the same expression and evaluate to the same
                     // value (NaN only affects fp== itself, not bool== of two equal booleans).
                     _ if early_lhs == early_rhs => Ok(ctx.true_()?),
-                    _ => Ok(ctx.eq_(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
             // `=` on floats is identity of the value (NaN equals NaN, +0
@@ -302,10 +299,7 @@ pub(crate) fn simplify_bool<'c>(
                 match (early_lhs.op(), early_rhs.op()) {
                     (AstOp::FPV(lhs), AstOp::FPV(rhs)) => Ok(ctx.boolv(lhs.eq_smtlib(rhs)?)?),
                     _ if early_lhs == early_rhs => Ok(ctx.true_()?),
-                    _ => Ok(ctx.eq_(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
             AstType::String => {
@@ -349,10 +343,7 @@ pub(crate) fn simplify_bool<'c>(
                                 ctx.extract(rest, high, low)?,
                                 ctx.bvv(bvv.extract(low, high)?)?,
                             )?),
-                            None => Ok(ctx.eq_(
-                                state.get_child_simplified(0)?,
-                                state.get_child_simplified(1)?,
-                            )?),
+                            None => state.rebuild_binary(),
                         }
                     }
 
@@ -387,10 +378,7 @@ pub(crate) fn simplify_bool<'c>(
                                 return state.rerun(cond.clone());
                             }
                         }
-                        Ok(ctx.eq_(
-                            state.get_child_simplified(0)?,
-                            state.get_child_simplified(1)?,
-                        )?)
+                        state.rebuild_binary()
                     }
 
                     // (ite cond 1 0) == 1  ==>  cond
@@ -406,10 +394,7 @@ pub(crate) fn simplify_bool<'c>(
                                 return state.rerun(ctx.not(cond.clone())?);
                             }
                         }
-                        Ok(ctx.eq_(
-                            state.get_child_simplified(0)?,
-                            state.get_child_simplified(1)?,
-                        )?)
+                        state.rebuild_binary()
                     }
 
                     // (x - C) == 0  ==>  x == C
@@ -446,10 +431,7 @@ pub(crate) fn simplify_bool<'c>(
                         }
                     }
 
-                    _ => Ok(ctx.eq_(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
         },
@@ -469,10 +451,7 @@ pub(crate) fn simplify_bool<'c>(
                     // identity: both sides are the same expression and evaluate to the same
                     // value (NaN only affects fp!= itself, not bool!= of two equal booleans).
                     _ if early_lhs == early_rhs => Ok(ctx.false_()?),
-                    _ => Ok(ctx.neq(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
             // `distinct` on floats is the negation of `=`, so `x != x` is
@@ -484,10 +463,7 @@ pub(crate) fn simplify_bool<'c>(
                 match (early_lhs.op(), early_rhs.op()) {
                     (AstOp::FPV(lhs), AstOp::FPV(rhs)) => Ok(ctx.boolv(!lhs.eq_smtlib(rhs)?)?),
                     _ if early_lhs == early_rhs => Ok(ctx.false_()?),
-                    _ => Ok(ctx.neq(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
             AstType::String => {
@@ -531,10 +507,7 @@ pub(crate) fn simplify_bool<'c>(
                                 ctx.extract(rest, high, low)?,
                                 ctx.bvv(bvv.extract(low, high)?)?,
                             )?),
-                            None => Ok(ctx.neq(
-                                state.get_child_simplified(0)?,
-                                state.get_child_simplified(1)?,
-                            )?),
+                            None => state.rebuild_binary(),
                         }
                     }
 
@@ -569,10 +542,7 @@ pub(crate) fn simplify_bool<'c>(
                                 return state.rerun(ctx.not(cond.clone())?);
                             }
                         }
-                        Ok(ctx.neq(
-                            state.get_child_simplified(0)?,
-                            state.get_child_simplified(1)?,
-                        )?)
+                        state.rebuild_binary()
                     }
 
                     // (ite cond 1 0) != 1  ==>  !cond
@@ -588,10 +558,7 @@ pub(crate) fn simplify_bool<'c>(
                                 return state.rerun(cond.clone());
                             }
                         }
-                        Ok(ctx.neq(
-                            state.get_child_simplified(0)?,
-                            state.get_child_simplified(1)?,
-                        )?)
+                        state.rebuild_binary()
                     }
 
                     // (x - C) != 0  ==>  x != C
@@ -628,10 +595,7 @@ pub(crate) fn simplify_bool<'c>(
                         }
                     }
 
-                    _ => Ok(ctx.neq(
-                        state.get_child_simplified(0)?,
-                        state.get_child_simplified(1)?,
-                    )?),
+                    _ => state.rebuild_binary(),
                 }
             }
         },
@@ -645,7 +609,7 @@ pub(crate) fn simplify_bool<'c>(
             match (lhs.op(), rhs.op()) {
                 (..) if lhs == rhs => Ok(ctx.false_()?),
                 (AstOp::BVV(lhs), AstOp::BVV(rhs)) => Ok(ctx.boolv(lhs.signed_lt(rhs)?)?),
-                _ => Ok(ctx.slt(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::SLE(..) => {
@@ -654,7 +618,7 @@ pub(crate) fn simplify_bool<'c>(
             match (lhs.op(), rhs.op()) {
                 (..) if lhs == rhs => Ok(ctx.true_()?),
                 (AstOp::BVV(lhs), AstOp::BVV(rhs)) => Ok(ctx.boolv(lhs.signed_le(rhs)?)?),
-                _ => Ok(ctx.sle(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::SGT(..) => {
@@ -663,7 +627,7 @@ pub(crate) fn simplify_bool<'c>(
             match (lhs.op(), rhs.op()) {
                 (..) if lhs == rhs => Ok(ctx.false_()?),
                 (AstOp::BVV(lhs), AstOp::BVV(rhs)) => Ok(ctx.boolv(lhs.signed_gt(rhs)?)?),
-                _ => Ok(ctx.sgt(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         AstOp::SGE(..) => {
@@ -672,7 +636,7 @@ pub(crate) fn simplify_bool<'c>(
             match (lhs.op(), rhs.op()) {
                 (..) if lhs == rhs => Ok(ctx.true_()?),
                 (AstOp::BVV(lhs), AstOp::BVV(rhs)) => Ok(ctx.boolv(lhs.signed_ge(rhs)?)?),
-                _ => Ok(ctx.sge(lhs, rhs)?),
+                _ => state.rebuild(&[lhs, rhs]),
             }
         }
         // IEEE equality is not reflexive (NaN != NaN), so `FpEq(x, x)` only
@@ -905,7 +869,7 @@ fn simplify_unsigned_cmp<'c>(
         }
         (AstOp::BVV(c), _) => (&rhs, c, kind.flip()),
         (_, AstOp::BVV(c)) => (&lhs, c, kind),
-        _ => return Ok(kind.build(ctx, lhs, rhs)?),
+        _ => return state.rebuild(&[lhs, rhs]),
     };
     let rewritten = match x.op() {
         // If on one side there is an AND where one of the operands is a mask, and on the
@@ -993,6 +957,6 @@ fn simplify_unsigned_cmp<'c>(
         // Rebuild in the original operand order so the produced node keeps its shape.
         Some((x, c)) if rel == kind => state.rerun(kind.build(ctx, x, c)?),
         Some((x, c)) => state.rerun(kind.build(ctx, c, x)?),
-        None => Ok(kind.build(ctx, lhs, rhs)?),
+        None => state.rebuild(&[lhs, rhs]),
     }
 }
