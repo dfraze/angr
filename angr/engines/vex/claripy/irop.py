@@ -235,6 +235,13 @@ def translate_rm(rm_num):
     return rm
 
 
+def _literal_integer(arg):
+    # Evaluating an annotated constant as a Python int would discard its annotations.
+    if type(arg) is claripy.ast.BV and arg.op == "BVV" and not arg.annotations:
+        return arg.args[0]
+    return None
+
+
 generic_names = set()
 conversions = collections.defaultdict(list)
 unsupported_conversions = []
@@ -759,6 +766,8 @@ class SimIROp:
     def _op_generic_Clz(self, args):
         """Count the leading zeroes"""
         piece_size = len(args[0])
+        if (value := _literal_integer(args[0])) is not None:
+            return claripy.BVV(piece_size - value.bit_length(), piece_size)
         wtf_expr = claripy.BVV(piece_size, piece_size)
         for a in range(piece_size):
             bit = claripy.Extract(a, a, args[0])
@@ -768,6 +777,10 @@ class SimIROp:
     def _op_generic_Ctz(self, args):
         """Count the trailing zeroes"""
         piece_size = len(args[0])
+        if (value := _literal_integer(args[0])) is not None:
+            # The one-bit mask isolates the lowest set bit. As in the loop, zero returns the lane width.
+            count = (value & -value).bit_length() - 1 if value else piece_size
+            return claripy.BVV(count, piece_size)
         wtf_expr = claripy.BVV(piece_size, piece_size)
         for a in reversed(range(piece_size)):
             bit = claripy.Extract(a, a, args[0])
@@ -781,6 +794,8 @@ class SimIROp:
     def _op_generic_PopCount(self, args):
         """Count the set bits"""
         piece_size = len(args[0])
+        if (value := _literal_integer(args[0])) is not None:
+            return claripy.BVV(value.bit_count(), piece_size)
         res = claripy.BVV(0, piece_size)
         for a in range(piece_size):
             res += claripy.Extract(a, a, args[0]).zero_extend(piece_size - 1)
