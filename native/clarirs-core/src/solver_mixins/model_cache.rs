@@ -8,6 +8,61 @@ use crate::prelude::*;
 
 mod completions;
 
+/// Prove that a word depends on at most one bit of information. Follow a
+/// single varying operand through deterministic operations, stopping at a
+/// mask, a shift or a choice between two constants. No sampling is involved.
+fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
+    loop {
+        let bits = match expr.ast_type() {
+            AstType::Bool | AstType::BitVec(1) => return true,
+            AstType::BitVec(bits @ 2..=64) => bits,
+            _ => return false,
+        };
+        match expr.op() {
+            AstOp::ITE(_, a, b) => {
+                return matches!(a.op(), AstOp::BVV(_)) && matches!(b.op(), AstOp::BVV(_));
+            }
+            AstOp::ShL(_, n) | AstOp::LShR(_, n) | AstOp::AShR(_, n)
+                if matches!(n.op(), AstOp::BVV(v) if v.to_u64().is_some_and(|n| n >= u64::from(bits - 1))) =>
+            {
+                return true;
+            }
+            AstOp::And(terms) | AstOp::Or(terms) => {
+                let fixed = if matches!(expr.op(), AstOp::Or(_)) {
+                    u64::MAX >> (64 - bits)
+                } else {
+                    0
+                };
+                if terms.iter().any(|term| {
+                    matches!(term.op(), AstOp::BVV(v) if v.to_u64().is_some_and(|v| (v ^ fixed).count_ones() <= 1))
+                }) {
+                    return true;
+                }
+            }
+            AstOp::Add(_) | AstOp::Sub(..) | AstOp::Mul(_) | AstOp::Xor(_)
+            | AstOp::ShL(..) | AstOp::LShR(..) | AstOp::AShR(..)
+            | AstOp::Neg(_) | AstOp::Not(_) | AstOp::ByteReverse(_)
+            | AstOp::Extract(..) | AstOp::ZeroExt(..) | AstOp::SignExt(..) | AstOp::Concat(_) => {}
+            _ => return false,
+        }
+
+        // No recursion or DAG expansion. Two distinct varying operands can
+        // combine into more than two values even if each has only two.
+        let mut input = None;
+        let mut multiple = false;
+        expr.op().for_each_child(|child| {
+            if !matches!(child.op(), AstOp::BVV(_)) && input.replace(child).is_some() {
+                multiple = true;
+            }
+        });
+        let Some(next) = input else { return false };
+        if multiple {
+            return false;
+        }
+        expr = next;
+    }
+}
+
 /// Upper bound on the number of distinct models retained. Bounds the work each
 /// query may do scanning the cache; once reached, no new models are stored
 /// (existing ones are still used).
@@ -650,7 +705,17 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                     };
                     self.inner.eval_unique(target)?
                 }
-                None => self.inner.eval_n(expr, n)?,
+                None => {
+                    // Keep the backend's first two models in their usual order. Only skip
+                    // the final exclusion check when a third value is impossible, even
+                    // before considering the remaining constraints.
+                    let limit = if n > 2 && at_most_two_values(implied.as_ref().unwrap_or(expr)) {
+                        2
+                    } else {
+                        n
+                    };
+                    self.inner.eval_n(expr, limit)?
+                }
             }
         };
         if results.len() < n as usize {
@@ -1277,6 +1342,7 @@ mod tests {
         constraints: Vec<AstRef<'c>>,
         sat: bool,
         eval_calls: Rc<Cell<usize>>,
+        last_limit: u32,
         batch_calls: usize,
         model: HashMap<u64, AstRef<'c>>,
         unique_targets: Rc<std::cell::RefCell<Vec<AstRef<'c>>>>,
@@ -1330,7 +1396,8 @@ mod tests {
         fn max_signed(&mut self, e: &AstRef<'c>) -> Result<AstRef<'c>, ClarirsError> {
             Ok(e.clone())
         }
-        fn eval_n(&mut self, _: &AstRef<'c>, _: u32) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+        fn eval_n(&mut self, _: &AstRef<'c>, n: u32) -> Result<Vec<AstRef<'c>>, ClarirsError> {
+            self.last_limit = n;
             self.eval_calls.set(self.eval_calls.get() + 1);
             Err(ClarirsError::UnsupportedOperation("stub".to_string()))
         }
@@ -1359,6 +1426,7 @@ mod tests {
             constraints: Vec::new(),
             sat,
             eval_calls: calls.clone(),
+            last_limit: 0,
             batch_calls: 0,
             model: HashMap::new(),
             unique_targets: Default::default(),
@@ -1518,6 +1586,51 @@ mod tests {
         assert!(sibling.implied.is_empty() && child.implied.is_empty());
         assert_eq!(parent.eval_unique(&sum)?, vec![two]);
         assert_eq!(calls.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cardinality_bound_needs_a_single_varying_input() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let k = |v| bv(&ctx, v, 8);
+        let masked = ctx.and2(&x, &k(0x20)?)?;
+        let high = ctx.lshr(&x, &k(7)?)?;
+        let select = ctx.ite(&ctx.bools("choose")?, &k(10)?, &k(30)?)?;
+        for term in [
+            masked.clone(),
+            high,
+            ctx.shl(&x, &k(7)?)?,
+            ctx.ashr(&x, &k(7)?)?,
+            ctx.or2(&x, &k(0xfe)?)?,
+            ctx.sub(&k(6)?, &select)?,
+            ctx.concat([k(8)?, masked.clone()])?,
+            ctx.extract(&x, 3, 3)?,
+        ] {
+            assert!(at_most_two_values(&term));
+        }
+        for term in [
+            x.clone(),
+            ctx.and2(&x, &k(3)?)?,
+            ctx.or2(&x, &k(0xfc)?)?,
+            ctx.shl(&x, &k(6)?)?,
+            ctx.lshr(&x, &y)?,
+            ctx.add(&masked, &select)?,
+            ctx.ite(&ctx.bools("b")?, &k(3)?, &x)?,
+            ctx.concat([select, masked.clone()])?,
+        ] {
+            assert!(!at_most_two_values(&term));
+        }
+
+        let (mut solver, _) = stub(&ctx, true);
+        let both = ctx.add(&y, &masked)?;
+        assert!(solver.eval_n(&both, 4).is_err());
+        assert_eq!(solver.inner().last_limit, 4);
+        solver.add(&ctx.eq_(&y, &k(3)?)?)?;
+        assert!(solver.eval_for_cardinality(&both, 3).is_err());
+        assert_eq!(solver.inner().last_limit, 2);
+        assert!(solver.eval_exhausted.is_empty());
         Ok(())
     }
 
