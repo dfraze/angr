@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import operator
 import unittest
+from array import array
 
 from angr import claripy
 
@@ -26,6 +27,27 @@ class TestBVOperations(unittest.TestCase):
             value = claripy.BVV(text)
             assert len(value) == 8 * len(raw)
             assert value.concrete_value == int.from_bytes(raw, "big")
+
+    def test_byte_views_preserve_logical_order(self):
+        raw = bytearray(range(256))
+        view = memoryview(raw)
+        for item in (view, view[1::3], view[::-1], view[-3:1:-7], view[:0], view.toreadonly()):
+            with self.subTest(length=len(item), strides=item.strides):
+                literal = claripy.BVV(item)
+                expected = bytes(item)
+                assert len(literal) == 8 * len(item)
+                assert literal.concrete_value == int.from_bytes(expected, "big")
+                if len(item):
+                    left = claripy.BVV(255, 8 * len(item))
+                    assert (left ^ item).concrete_value == int.from_bytes(expected, "big") ^ 255
+        previous = claripy.BVV(view)
+        raw[0] = 0xAB
+        assert previous.concrete_value != claripy.BVV(view).concrete_value
+        # Wider elements are converted as numbers, independent of host byte order.
+        words = memoryview(array("H", [1, 2, 255]))
+        value = claripy.BVV(words)
+        assert len(value) == 24 and value.concrete_value == 0x0102FF
+        assert (value ^ words).concrete_value == 0
 
     def test_literal_python_int_operands(self):
         for bits in (1, 7, 32, 63, 64, 65, 127, 129, 521):

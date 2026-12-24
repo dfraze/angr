@@ -1108,6 +1108,9 @@ pub fn BVV<'py>(
     if let Ok(bytes) = value.cast_exact::<PyBytes>() {
         return bvv_bytes(py, bytes.as_bytes(), size, false);
     }
+    if let Some(bytes) = super::coerce::byte_view(&value)? {
+        return bvv_bytes(py, &bytes, size, false);
+    }
     if let Ok(int_val) = value.extract::<BigUint>() {
         let size = size.ok_or_else(|| PyValueError::new_err("size must be specified"))?;
         let a = GLOBAL_CONTEXT

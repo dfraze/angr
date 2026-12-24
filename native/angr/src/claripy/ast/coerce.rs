@@ -1,7 +1,8 @@
 use std::{cmp::max, str};
 
 use num_bigint::BigInt;
-use pyo3::types::{PyBytes, PyFloat, PyInt};
+use pyo3::buffer::PyBuffer;
+use pyo3::types::{PyBytes, PyFloat, PyInt, PyMemoryView};
 
 use crate::claripy::prelude::*;
 
@@ -132,6 +133,20 @@ impl CoerceBV {
     }
 }
 
+/// A one-dimensional byte view iterates over unsigned bytes. Copy its
+/// logical contents at once, preserving strides and negative steps. Other
+/// formats (e.g. a view of u16s) must still convert element by element.
+pub(super) fn byte_view(value: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u8>>> {
+    if value.is_exact_instance_of::<PyMemoryView>()
+        && let Ok(buf) = PyBuffer::<u8>::get(value)
+        && buf.dimensions() == 1
+        && buf.format().to_bytes() == b"B"
+    {
+        return buf.to_vec(value.py()).map(Some);
+    }
+    Ok(None)
+}
+
 /// Build a BV from raw bytes, read as a big-endian value of `bytes.len() * 8` bits.
 fn bytes_to_bv(bytes: &[u8]) -> Result<CoerceBV, ClaripyError> {
     let bv = BitVec::from_be_bytes(bytes)?;
@@ -150,6 +165,8 @@ impl<'py> FromPyObject<'_, 'py> for CoerceBV {
             Ok(CoerceBV::Bool(bool_val.get().inner.clone()))
         } else if let Ok(raw) = val.cast_exact::<PyBytes>() {
             Ok(bytes_to_bv(raw.as_bytes())?)
+        } else if let Some(raw) = byte_view(&val)? {
+            Ok(bytes_to_bv(&raw)?)
         } else if let Ok(bytes_val) = val.extract::<Vec<u8>>() {
             // Interpret the raw bytes as a big-endian bitvector of len(bytes) * 8 bits.
             Ok(bytes_to_bv(&bytes_val)?)
