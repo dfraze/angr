@@ -480,6 +480,7 @@ class SimIROp:
             elif self._float and self._vector_count is not None:
                 self._calculate = self._op_vector_float_mapped
             elif self._generic_name in shift_operation_map and self._from_size in (8, 16, 32, 64):
+                self._binary = getattr(claripy.ast.BV, shift_operation_map[self._generic_name])
                 self._calculate = self._op_scalar_shift
             else:
                 self._calculate = self._op_mapped
@@ -619,7 +620,7 @@ class SimIROp:
                 count = _wide_shift_count(width, value)
             else:
                 count = claripy.ZeroExt(width - 8, count)
-        return getattr(claripy.ast.BV, shift_operation_map[self._generic_name])(word, count)
+        return self._binary(word, count)
 
     def _op_mapped(self, args):
         if self._from_size is not None:
