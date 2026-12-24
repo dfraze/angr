@@ -4,6 +4,7 @@ import copy
 import logging
 import traceback
 from functools import cache
+from types import MemberDescriptorType
 from typing import TYPE_CHECKING
 
 import archinfo
@@ -14,6 +15,7 @@ from pyvex.enums import VEXObject
 from angr.codenode import BlockNode, HookNode, SyscallNode
 from angr.engines.successors import SimSuccessors
 from angr.protos import cfg_pb2
+from angr.rustylib import _IRCloner
 from angr.rustylib.cfg_graph import BYTES_LOADER, BYTES_MANUAL, BYTES_NONE, CfgGraph
 from angr.serializable import Serializable
 from angr.utils.ins_addr_list import InsAddrList
@@ -161,11 +163,37 @@ def _clone_ir(obj, memo: dict):
     return copy.deepcopy(obj, memo)
 
 
+@cache
+def _ir_cloner() -> _IRCloner:
+    """Register only ordinary pyvex slots. Keep custom attribute and copy hooks in Python."""
+    layouts: dict[type, tuple[str, ...]] = {}
+    for module in (pyvex, pyvex.const, pyvex.stmt, pyvex.expr):
+        for cls in vars(module).values():
+            if not isinstance(cls, type) or not issubclass(cls, VEXObject) or not cls.__module__.startswith("pyvex."):
+                continue
+            fields, dynamic = _ir_fields(cls)
+            if (
+                not dynamic
+                and cls.__getattribute__ is object.__getattribute__
+                and cls.__setattr__ is object.__setattr__
+                and not hasattr(cls, "__del__")
+                and all(isinstance(getattr(cls, field, None), MemberDescriptorType) for field in fields)
+            ):
+                layouts[cls] = fields
+    return _IRCloner(list(layouts.items()))
+
+
 def clone_irsb(irsb):
     """
     Create a deep copy of a VEX IRSB. The copy shares the arch, and we clone the IR objects
     structurally. We still deep-copy anything that is not VEX IR.
     """
+    if type(irsb) is pyvex.IRSB:
+        result = _ir_cloner().try_clone(irsb, _new_ir, archinfo.Arch)
+        if result is not None:
+            return result
+    # Discard any partial copy and restart with a single memo for arbitrary
+    # Python values, user subclasses and very deep trees.
     return _clone_ir(irsb, {})
 
 

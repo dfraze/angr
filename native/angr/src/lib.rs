@@ -20,6 +20,7 @@ pub mod fuzzer;
 pub mod graph_utils;
 pub mod icicle;
 pub mod ijr;
+mod ir_copy;
 pub mod memory_data;
 pub mod ordered_map;
 mod page_owners;
@@ -186,6 +187,7 @@ fn rustylib(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<segmentlist::Segment>()?;
     m.add_class::<segmentlist::SegmentList>()?;
+    m.add_class::<ir_copy::IrCloner>()?;
     m.add_class::<page_owners::PageOwners>()?;
     m.add_class::<page_table::SharedPageTable>()?;
     Ok(())

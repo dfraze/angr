@@ -5,8 +5,10 @@ from __future__ import annotations
 __package__ = __package__ or "tests.knowledge_plugins.cfg"  # pylint:disable=redefined-builtin
 
 import copy
+import gc
 import pickle
 import unittest
+import weakref
 
 import archinfo
 import pyvex
@@ -16,7 +18,8 @@ from angr.analyses.cfg.vm_cfg_node import VMCFGENode
 from angr.block import Block
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU64
 from angr.knowledge_plugins.cfg.block_id import BlockID
-from angr.knowledge_plugins.cfg.cfg_node import CFGENode, clone_irsb
+from angr.knowledge_plugins.cfg.cfg_node import CFGENode, _ir_cloner, clone_irsb
+from angr.rustylib import _IRCloner
 
 # mov rax, 1; add rax, rbx; ret
 STRAIGHT = b"\x48\xc7\xc0\x01\x00\x00\x00\x48\x01\xd8\xc3"
@@ -115,6 +118,66 @@ class TestCFGENodeIRSBCopy(unittest.TestCase):
         assert cloned.data is not data
         assert cloned.tagged_data is not stmt.tagged_data
         assert cloned.tagged_data[0] is cloned.data is cloned.dynamic_data
+
+    def test_native_copy_preserves_cached_exits_and_cycles(self):
+        block = _lift(BRANCH)
+        exits = list(block.exit_statements)
+        self.assertTrue(exits)
+        loop = pyvex.expr.Unop("Iop_Not64", [pyvex.expr.RdTmp(7)])
+        loop.args[0] = loop
+        block.next = loop
+
+        duplicate = _ir_cloner().try_clone(block, object.__new__, archinfo.Arch)
+        self.assertIsNotNone(duplicate)
+        self.assertIs(duplicate.arch, block.arch)
+        self.assertIsNot(duplicate.next, loop)
+        self.assertIs(duplicate.next.args[0], duplicate.next)
+        for _, index, stmt in duplicate.exit_statements:
+            self.assertIs(stmt, duplicate.statements[index])
+            self.assertIsNot(stmt, block.statements[index])
+
+    def test_native_copy_restarts_with_a_complete_python_memo(self):
+        block = _lift(STRAIGHT)
+        source = pyvex.expr.RdTmp(2)
+        block.statements.append(pyvex.stmt.WrTmp(4, source))
+        visits = []
+
+        class Reference:
+            def __deepcopy__(self, memo):
+                visits.append(self)
+                return memo[id(source)]
+
+        marker = Reference()
+        block.next = marker
+        self.assertIsNone(_ir_cloner().try_clone(block, object.__new__, archinfo.Arch))
+        self.assertEqual(visits, [])
+        duplicate = clone_irsb(block)
+        self.assertEqual(visits, [marker])
+        self.assertIs(duplicate.next, duplicate.statements[-1].data)
+        self.assertIsNot(duplicate.next, source)
+
+    def test_deep_ir_uses_python_recursion_limit(self):
+        block = _lift(STRAIGHT)
+        expr = pyvex.expr.RdTmp(7)
+        for _ in range(90):
+            expr = pyvex.expr.Unop("Iop_Not64", [expr])
+        block.next = expr
+        self.assertIsNone(_ir_cloner().try_clone(block, object.__new__, archinfo.Arch))
+        cloned = clone_irsb(block).next
+        for _ in range(90):
+            self.assertIsNot(cloned, expr)
+            expr, cloned = expr.args[0], cloned.args[0]
+        self.assertEqual(cloned.tmp, 7)
+
+    def test_native_layout_cycle_is_collectible(self):
+        class Node:
+            __slots__ = ("field",)
+
+        Node.copier = _IRCloner([(Node, ("field",))])
+        ref = weakref.ref(Node)
+        del Node
+        gc.collect()
+        self.assertIsNone(ref())
 
     def test_copy_partial_slots_and_repeated_reads(self):
         irsb = _lift(STRAIGHT)

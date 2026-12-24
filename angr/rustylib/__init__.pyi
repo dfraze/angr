@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import final
 
 from . import (
@@ -14,6 +15,11 @@ from . import (
     vexlift,
     x87,
 )
+
+@final
+class _IRCloner:
+    def __init__(self, classes: list[tuple[type, tuple[str, ...]]]) -> None: ...
+    def try_clone[T](self, obj: T, allocator: Callable[..., object], arch_type: type) -> T | None: ...
 
 class _PageOwners:
     value: int
