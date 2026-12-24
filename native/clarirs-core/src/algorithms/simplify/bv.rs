@@ -821,18 +821,7 @@ pub(crate) fn simplify_bv<'c>(
 
                 // Fully concrete case
                 (AstOp::BVV(value), AstOp::BVV(shift_amount)) => {
-                    let bit_width = value.len();
-                    let shift_amount_u32 = shift_amount.to_shift_amount();
-
-                    // If shifting >= bit_width, result is 0
-                    if shift_amount_u32 >= bit_width {
-                        Ok(ctx.bvv(BitVec::zeros(bit_width))?)
-                    } else if shift_amount_u32 == 0 {
-                        Ok(lhs.clone())
-                    } else {
-                        let result = (value.clone() << shift_amount_u32)?;
-                        Ok(ctx.bvv(result)?)
-                    }
+                    Ok(ctx.bvv((value.clone() << shift_amount.to_shift_amount())?)?)
                 }
                 // Fallback case
                 _ => Ok(ctx.shl(lhs, rhs)?),
@@ -885,16 +874,7 @@ pub(crate) fn simplify_bv<'c>(
 
                 // Fully concrete case
                 (AstOp::BVV(value), AstOp::BVV(shift_amount)) => {
-                    let bit_width = value.len();
-                    let shift_amount_u32 = shift_amount.to_shift_amount();
-                    if shift_amount_u32 >= bit_width {
-                        Ok(ctx.bvv(BitVec::zeros(bit_width))?)
-                    } else if shift_amount_u32 == 0 {
-                        Ok(lhs.clone())
-                    } else {
-                        let result = value.clone() >> shift_amount_u32;
-                        Ok(ctx.bvv(result?)?)
-                    }
+                    Ok(ctx.bvv((value.clone() >> shift_amount.to_shift_amount())?)?)
                 }
                 // Fallback case
                 _ => Ok(ctx.lshr(lhs, rhs)?),
@@ -909,45 +889,11 @@ pub(crate) fn simplify_bv<'c>(
                 // Zero shift amount
                 (_, AstOp::BVV(v)) if v.is_zero() => Ok(lhs.clone()),
                 // Fully concrete case
-                (AstOp::BVV(value), AstOp::BVV(shift_amount)) => {
-                    let shift_amount_u32 = shift_amount.to_shift_amount();
-                    let bit_length = value.len();
-
-                    // Convert value to BigUint
-                    let unsigned_value = value.to_biguint();
-
-                    // Check sign bit
-                    let sign_bit_set = (unsigned_value.clone() >> (bit_length - 1))
-                        & BigUint::one()
-                        != BigUint::zero();
-
-                    // If shifting >= bit_length, return all-ones (if negative) or all-zeros (if positive)
-                    if shift_amount_u32 >= bit_length {
-                        return if sign_bit_set {
-                            Ok(ctx.bvv(BitVec::from((
-                                (BigUint::one() << bit_length) - BigUint::one(),
-                                bit_length,
-                            )))?)
-                        } else {
-                            Ok(ctx.bvv(BitVec::zeros(bit_length))?)
-                        };
-                    }
-
-                    // Perform the shift
-                    let unsigned_shifted = unsigned_value.clone() >> shift_amount_u32;
-
-                    // Extend the sign bit if needed
-                    let result = if sign_bit_set {
-                        // Create a mask to extend the sign bit
-                        let mask = ((BigUint::one() << shift_amount_u32) - BigUint::one())
-                            << (bit_length - shift_amount_u32);
-                        unsigned_shifted | mask
-                    } else {
-                        unsigned_shifted
-                    };
-
-                    Ok(ctx.bvv(BitVec::from((result, bit_length)))?)
-                }
+                (AstOp::BVV(value), AstOp::BVV(shift_amount)) => Ok(ctx.bvv(
+                    value
+                        .clone()
+                        .arithmetic_shr(shift_amount.to_shift_amount())?,
+                )?),
                 // Fallback case
                 _ => Ok(ctx.ashr(lhs, rhs)?),
             }

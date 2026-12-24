@@ -60,13 +60,27 @@ impl BitXor for BitVec {
 impl Shl<u32> for BitVec {
     type Output = Result<Self, BitVecError>;
 
-    fn shl(self, rhs: u32) -> Self::Output {
-        // Shifting by at least the width zeros out the whole vector.
-        if rhs >= self.length {
-            return Ok(BitVec::zeros(self.length));
+    fn shl(mut self, rhs: u32) -> Self::Output {
+        if rhs == 0 {
+            return Ok(self);
         }
-        // `from_biguint` truncates to `length`, discarding bits shifted past the top.
-        Ok(BitVec::from((self.to_biguint() << rhs, self.length)))
+        if rhs >= self.length {
+            return Ok(Self::zeros(self.length));
+        }
+        // The least significant word comes first. Work backwards so the
+        // original lower words are still available for the carry.
+        let whole = (rhs / 64) as usize;
+        let part = rhs % 64;
+        for i in (whole..self.words.len()).rev() {
+            let src = i - whole;
+            let mut word = self.words[src] << part;
+            if part != 0 && src > 0 {
+                word |= self.words[src - 1] >> (64 - part);
+            }
+            self.words[i] = word;
+        }
+        self.words[..whole].fill(0);
+        Self::new(self.words, self.length)
     }
 }
 
@@ -75,14 +89,47 @@ impl Shr<u32> for BitVec {
 
     /// Logical shift right (zero-fill).
     fn shr(self, rhs: u32) -> Self::Output {
-        if rhs >= self.length {
-            return Ok(BitVec::zeros(self.length));
-        }
-        Ok(BitVec::from((self.to_biguint() >> rhs, self.length)))
+        self.shift_right(rhs, 0)
     }
 }
 
 impl BitVec {
+    /// Arithmetic shift right, including shifts past the sign bit.
+    pub fn arithmetic_shr(self, rhs: u32) -> Result<Self, BitVecError> {
+        let fill = if self.sign() { u64::MAX } else { 0 };
+        self.shift_right(rhs, fill)
+    }
+
+    fn shift_right(mut self, rhs: u32, fill: u64) -> Result<Self, BitVecError> {
+        if rhs == 0 {
+            return Ok(self);
+        }
+        if rhs >= self.length {
+            return Ok(if fill == 0 {
+                Self::zeros(self.length)
+            } else {
+                Self::ones(self.length)
+            });
+        }
+        // First sign-extend a partial top word. Carry from the next higher
+        // word, then restore the canonical width in the constructor.
+        let mask = self.final_word_mask();
+        let len = self.words.len();
+        self.words[len - 1] |= fill & !mask;
+        let whole = (rhs / 64) as usize;
+        let part = rhs % 64;
+        for i in 0..len - whole {
+            let src = i + whole;
+            let mut word = self.words[src] >> part;
+            if part != 0 {
+                word |= self.words.get(src + 1).copied().unwrap_or(fill) << (64 - part);
+            }
+            self.words[i] = word;
+        }
+        self.words[len - whole..].fill(fill);
+        Self::new(self.words, self.length)
+    }
+
     /// This value as a shift amount. A value too large for `u32` saturates,
     /// which still shifts every bit out of any vector.
     pub fn to_shift_amount(&self) -> u32 {
@@ -128,6 +175,52 @@ mod tests {
     use num_traits::One;
 
     use super::{BitVec, BitVecError};
+
+    #[test]
+    fn shifts_match_arbitrary_precision_integers() -> Result<(), BitVecError> {
+        for width in [
+            0u32, 1, 3, 8, 16, 32, 63, 64, 65, 71, 127, 128, 129, 256, 521,
+        ] {
+            let mask = (BigUint::one() << width) - BigUint::one();
+            let mut value = BigUint::from(0x6ac4_1385_aa55_ef01u64);
+            for _ in 0..12 {
+                value = (&value * 6364136223846793005u64 + 1u32) & &mask;
+                let bv = BitVec::from((value.clone(), width));
+                for count in [
+                    0,
+                    1,
+                    2,
+                    31,
+                    63,
+                    64,
+                    65,
+                    127,
+                    128,
+                    width.saturating_sub(1),
+                    width,
+                    width + 1,
+                    u32::MAX,
+                ] {
+                    let n = count.min(width);
+                    let signed = if bv.sign() {
+                        &mask ^ ((&mask ^ &value) >> n)
+                    } else {
+                        &value >> n
+                    };
+                    assert_eq!(
+                        (bv.clone() << count)?,
+                        BitVec::from(((&value << n) & &mask, width))
+                    );
+                    assert_eq!((bv.clone() >> count)?, BitVec::from((&value >> n, width)));
+                    assert_eq!(
+                        bv.clone().arithmetic_shr(count)?,
+                        BitVec::from((signed, width))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_not() -> Result<(), BitVecError> {
