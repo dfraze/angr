@@ -156,6 +156,26 @@ fn test_or() -> Result<(), ClarirsError> {
 }
 
 #[test]
+fn test_xor_keeps_odd_operands_in_first_occurrence_order() -> Result<(), ClarirsError> {
+    let ctx = Context::new();
+    let a = ctx.bools("a")?;
+    let b = ctx.bools("b")?;
+    let c = ctx.bools("c")?;
+    let repeated = [
+        a.clone(),
+        b.clone(),
+        a.clone(),
+        c.clone(),
+        a.clone(),
+        b.clone(),
+    ];
+    assert_eq!(ctx.xor(repeated)?.simplify()?, ctx.xor2(&a, &c)?);
+    let signs = [ctx.not(&a)?, b.clone(), ctx.not(&b)?, c.clone()];
+    assert_eq!(ctx.xor(signs)?.simplify()?, ctx.xor2(&a, &c)?);
+    Ok(())
+}
+
+#[test]
 fn test_xor() -> Result<(), ClarirsError> {
     let ctx = Context::new();
 

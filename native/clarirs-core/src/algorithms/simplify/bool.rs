@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 
 use ahash::{AHashMap, AHashSet};
 use num_bigint::BigUint;
@@ -145,33 +145,42 @@ pub(crate) fn simplify_bool<'c>(
             // pairs (x ^ x = false).
             let args = state.get_all_simplified()?;
             let mut parity = false;
-            let mut operands: Vec<AstRef> = Vec::with_capacity(args.len());
+            // Keep a single parity flag per node and retain first occurrence
+            // order. A second set of already emitted operands is unnecessary.
+            let mut odd = AHashMap::with_capacity(args.len());
+            let mut rest = Vec::with_capacity(args.len());
+            let mut repeated = false;
             for arg in args {
-                match arg.op() {
-                    AstOp::BoolV(b) => parity ^= b,
+                let operand = match arg.op() {
+                    AstOp::BoolV(b) => {
+                        parity ^= b;
+                        continue;
+                    }
                     AstOp::Not(inner) => {
                         parity = !parity;
-                        operands.push(inner.clone());
+                        inner.clone()
                     }
-                    _ => operands.push(arg),
+                    _ => arg,
+                };
+                match odd.entry(operand.hash()) {
+                    Entry::Vacant(e) => {
+                        e.insert(true);
+                        rest.push(operand);
+                    }
+                    Entry::Occupied(mut e) => {
+                        *e.get_mut() ^= true;
+                        repeated = true;
+                    }
                 }
             }
-
-            // xor of k copies of x is x when k is odd, false when k is even
-            let mut counts: HashMap<u64, usize> = HashMap::new();
-            for o in &operands {
-                *counts.entry(o.hash()).or_default() += 1;
+            if repeated {
+                rest.retain(|arg| odd[&arg.hash()]);
             }
-            let mut seen = HashSet::new();
-            let rest: Vec<_> = operands
-                .into_iter()
-                .filter(|o| counts[&o.hash()] % 2 == 1 && seen.insert(o.hash()))
-                .collect();
 
             let combined = match rest.len() {
                 0 => ctx.boolv(false)?,
                 1 => rest[0].clone(),
-                _ => ctx.xor(rest)?,
+                _ => state.rebuild(&rest)?,
             };
             if parity {
                 match combined.op() {
