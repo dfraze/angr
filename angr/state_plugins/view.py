@@ -9,6 +9,7 @@ from archinfo.arch_soot import ArchSoot, SootAddressDescriptor
 from angr import claripy
 from angr.sim_state import SimState
 from angr.sim_type import ALL_TYPES, SimTypeFixedSizeArray, SimTypePointer
+from angr.storage.memory_mixins.fast_register_store import NO_FAST_LOAD, fast_register_load, fast_register_store
 
 from .plugin import SimStatePlugin, SupportsMerge
 
@@ -44,6 +45,12 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
             events = True
 
         try:
+            # The engine reads the instruction and stack pointers even outside VEX Get.
+            # Keep named-register resolution for special names and nonstandard memories.
+            if k in ("ip", "sp") and (reg := state.arch.registers.get(k)) is not None:
+                value = fast_register_load(state, *reg, inspect=inspect, events=events)
+                if value is not NO_FAST_LOAD:
+                    return value
             return state.registers.load(k, inspect=inspect, disable_actions=disable_actions, events=events)
         except KeyError:
             return super().__getattribute__(k)
@@ -58,7 +65,7 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
         :return:      None
         """
 
-        if k == "state" or k in dir(SimStatePlugin):
+        if k == "state" or hasattr(SimStatePlugin, k):
             return object.__setattr__(self, k, v)
 
         if isinstance(k, str) and k.startswith("_"):
@@ -81,6 +88,12 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
             self.state.ip_is_soot_addr = isinstance(v, SootAddressDescriptor)
 
         try:
+            if (
+                k in ("ip", "sp")
+                and (reg := self.state.arch.registers.get(k)) is not None
+                and fast_register_store(self.state, reg[0], v, inspect=inspect, size=reg[1])
+            ):
+                return None
             return self.state.registers.store(k, v, inspect=inspect, disable_actions=disable_actions)
         except KeyError as err:
             # What do we do in case we are dealing with soot? there are no register

@@ -6,7 +6,7 @@ import math
 
 import pyvex
 
-from angr import claripy
+from angr import claripy, sim_options
 from angr.engines.engine import SimEngine
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 from angr.utils.constants import DEFAULT_STATEMENT
@@ -20,6 +20,10 @@ l = logging.getLogger(name=__name__)
 
 
 _VIP_PTR_ARITH = {"Iop_Add8", "Iop_Add16", "Iop_Add32", "Iop_Add64", "Iop_Sub8", "Iop_Sub16", "Iop_Sub32", "Iop_Sub64"}
+_VIP_REGISTERS = {
+    32: frozenset(("eax", "ebx", "ecx", "edx", "esp", "esi", "edi", "ebp")),
+    64: frozenset(("rbx", "rcx", "rdx", "rax", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11")),
+}
 
 
 # blog_malware_checkpoint_research
@@ -3700,30 +3704,76 @@ class VEXMixin(SimEngine):
             cache[key] = result
         return result
 
+    def _vip_can_probe_concrete(self):
+        """A concrete VIP probe reads a register and stores the same bytes back."""
+        from angr.state_plugins.inspect import SimInspector
+        from angr.state_plugins.solver import SimSolver
+        from angr.storage.memory_mixins import DefaultMemory
+
+        state = self.state
+        if type(state.registers) is not DefaultMemory or state.arch.byte_width != 8:
+            return False
+        if getattr(type(state.partial_symbolic_constraint_solver), "eval_upto", None) is not SimSolver.eval_upto:
+            return False
+        if state.supports_inspect:
+            inspector = state.inspect
+            if (
+                type(inspector) is not SimInspector
+                or inspector._breakpoints.get("reg_read")
+                or inspector._breakpoints.get("reg_write")
+            ):
+                return False
+        return not any(
+            opt in state.options
+            for opt in (
+                sim_options.AUTO_REFS,
+                sim_options.AST_DEPS,
+                sim_options.TRACK_REGISTER_ACTIONS,
+                sim_options.REVERSE_MEMORY_NAME_MAP,
+                sim_options.REVERSE_MEMORY_HASH_MAP,
+                sim_options.MEMORY_SYMBOLIC_BYTES_MAP,
+            )
+        )
+
+    def _vip_register_values(self, offset, size, sig, probe_concrete):
+        state = self.state
+        registers = state.registers
+        if probe_concrete:
+            # UltraPage keeps symbolic, annotated and uninitialized bytes out of the concrete run.
+            data = registers.concrete_load(offset, size)
+            if len(data) == size:
+                value = int.from_bytes(data, "little" if registers.endness == "Iend_LE" else "big")
+                if state.supports_inspect:
+                    # Keep the last event attributes visible to other inspection callbacks.
+                    inspector = state.inspect
+                    attrs = inspector.attrs
+                    attrs.reg_read_expr = attrs.reg_write_expr = claripy.BVV(value, size * 8)
+                    attrs.reg_read_offset = attrs.reg_write_offset = offset
+                    attrs.reg_read_length = attrs.reg_write_length = size
+                    attrs.reg_read_condition = attrs.reg_write_condition = None
+                    attrs.reg_read_endness = attrs.reg_write_endness = None
+                    inspector.action_attrs_set = False
+                return [value]
+
+        reg_val = registers.load(offset, size)
+        values = self._vip_eval_upto(reg_val, 3, sig)
+        if len(values) == 1 and not any(var.startswith("precon_sp") for var in reg_val.variables):
+            # Store a unique solution so that the next probe need not solve it again.
+            registers.store(offset, values[0], size)
+        return values
+
     def find_vip(self, probe_stmt_idx=None):
         candidate_vips = {}
-        if self.project.arch.bits == 64:
-            candidate_regs = ["rbx", "rcx", "rdx", "rax", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11"]
-        elif self.project.arch.bits == 32:
-            candidate_regs = ["eax", "ebx", "ecx", "edx", "esp", "esi", "edi", "ebp"]
+        candidate_regs = _VIP_REGISTERS[self.project.arch.bits]
 
         data_chunk_size = 256
         vip_sig = self._vip_solver_sig(self.state.partial_symbolic_constraint_solver)
-        for reg, off_size_tuple in self.project.arch.registers.items():
+        probe_concrete = self._vip_can_probe_concrete()
+        for reg, (reg_off, size) in self.project.arch.registers.items():
             if reg in candidate_regs:
-                reg_off, size = self.project.arch.registers[reg]
-                reg_val = self.state.registers.load(reg_off, size)
-                poss_addrs = self._vip_eval_upto(reg_val, 3, vip_sig)
+                poss_addrs = self._vip_register_values(reg_off, size, vip_sig, probe_concrete)
 
                 if len(poss_addrs) == 1:
-                    # we store the constant value back to the register to save solving time in the next call
-                    skip = False
-                    for var in reg_val.variables:
-                        if var.startswith("precon_sp"):
-                            skip = True
-                            break
-                    if not skip:
-                        self.state.registers.store(reg_off, poss_addrs[0], size)
                     addr = poss_addrs[0]
                     if self.project.byte_code_regions:
                         for region in self.project.byte_code_regions:
@@ -4086,24 +4136,18 @@ class VEXMixin(SimEngine):
         curr_imark = None
         rep_movsb_target = None
         for stmt_idx, stmt in enumerate(irsb.statements):
-            if (
-                "vm_graph_exploration" in self.state.globals
-                and self.state.globals["vm_graph_exploration"]
-                and "use_vip_finder" in self.state.globals
-                and self.state.globals["use_vip_finder"]
-                and stmt_idx == len(irsb.statements) // 2
-                and (
-                    self.state.globals["start_deobfuscation"] == True
-                    or self.project.start_deobfuscation_immediately == True
-                )
-            ):
-                self.find_vip(probe_stmt_idx=stmt_idx)
-            if (
-                self._ctf_finder_enabled()
-                and stmt_idx == len(irsb.statements) // 2
-                and getattr(self.project, "ctf_vpc_find_mid_block", False)
-            ):
-                self.find_ctf_vpc()
+            if stmt_idx == len(irsb.statements) // 2:
+                if (
+                    self.state.globals.get("vm_graph_exploration")
+                    and self.state.globals.get("use_vip_finder")
+                    and (
+                        self.state.globals["start_deobfuscation"] == True
+                        or self.project.start_deobfuscation_immediately == True
+                    )
+                ):
+                    self.find_vip(probe_stmt_idx=stmt_idx)
+                if self._ctf_finder_enabled() and getattr(self.project, "ctf_vpc_find_mid_block", False):
+                    self.find_ctf_vpc()
             if isinstance(stmt, pyvex.stmt.IMark):
                 ins_addr += 1
                 curr_ins_addr = stmt.addr

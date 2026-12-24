@@ -5,17 +5,18 @@ from __future__ import annotations
 import random
 import re
 import unittest
+from unittest.mock import patch
 
 import angr
 from angr import claripy
 from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE
-from angr.storage.memory_mixins import DefaultListPagesMemory
+from angr.storage.memory_mixins import DefaultListPagesMemory, DefaultMemory
 from angr.storage.memory_mixins.fast_register_store import NO_FAST_LOAD, fast_register_load, fast_register_store
 
 
-def _state():
+def _state(memory_type=DefaultListPagesMemory):
     proj = angr.load_shellcode(b"\x90" * 16, arch="amd64")
-    plugins = {"registers": DefaultListPagesMemory(memory_id="reg", endness=proj.arch.register_endness)}
+    plugins = {"registers": memory_type(memory_id="reg", endness=proj.arch.register_endness)}
     return angr.SimState(project=proj, plugins=plugins)
 
 
@@ -30,9 +31,14 @@ def _attrs(state, prefix):
 
 class TestFastRegisterStore(unittest.TestCase):
     def test_same_as_store_stack(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            with self.subTest(memory_type=memory_type):
+                self._compare_register_stacks(memory_type)
+
+    def _compare_register_stacks(self, memory_type):
         rng = random.Random(1)
         x = claripy.BVS("x", 64)
-        slow, fast = _state(), _state()
+        slow, fast = _state(memory_type), _state(memory_type)
         for i in range(300):
             off = rng.choice((16, 24, 32, 40, 184, 192))
             size = rng.choice((1, 2, 4, 8))
@@ -51,6 +57,95 @@ class TestFastRegisterStore(unittest.TestCase):
                 fast.registers.load(off, 8, inspect=False)
             )
 
+    def test_pointer_views_preserve_inspection(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            with self.subTest(memory_type=memory_type):
+                state = _state(memory_type)
+                state.ip = 0x401000
+                state.regs.sp = 0x7FFF0000
+                assert state.ip.concrete_value == 0x401000
+                assert state.regs.sp.concrete_value == 0x7FFF0000
+                before = _attrs(state, "reg_read")
+                hits = []
+
+                def rewrite(st, seen=hits):
+                    seen.append(st.inspect.attrs.reg_read_offset)
+                    st.inspect.attrs.reg_read_expr = claripy.BVV(42, 64)
+
+                state.inspect.b("reg_read", when=BP_AFTER, action=rewrite)
+                assert state._ip.concrete_value == 0x401000
+                assert state.regs._sp.concrete_value == 0x7FFF0000
+                assert not hits
+                assert _attrs(state, "reg_read") == before
+                assert state.ip.concrete_value == 42
+                assert state.regs.sp.concrete_value == 42
+                assert hits == [state.arch.ip_offset, state.arch.sp_offset]
+
+    def test_page_hits_detach_on_the_first_write_after_a_fork(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            with self.subTest(memory_type=memory_type):
+                parent = _state(memory_type)
+                first, second = claripy.BVV(0xAA, 32), claripy.BVS("word", 32)
+                assert fast_register_store(parent, 16, first, inspect=False)
+                child = parent.copy()
+                shared = parent.registers._pages[0]
+                assert fast_register_load(child, 16, 4, inspect=False) is first
+                assert child.registers._pages[0] is shared
+                assert fast_register_store(child, 16, second, inspect=False)
+                assert child.registers._pages[0] is not shared
+                assert fast_register_load(parent, 16, 4, inspect=False) is first
+                assert fast_register_load(child, 16, 4, inspect=False) is second
+                assert child.registers.changed_bytes(parent.registers) == set(range(16, 20))
+
+    def test_register_page_lookups_still_reach_custom_handlers(self):
+        class ObservedMemory(DefaultListPagesMemory):
+            def _get_page(self, pageno, writing, **kwargs):
+                events.append((writing, kwargs.get("inspect")))
+                return super()._get_page(pageno, writing, **kwargs)
+
+        events = []
+        state = _state(ObservedMemory)
+        value = claripy.BVV(0xAA, 32)
+        state.registers.store(16, value)
+        events.clear()
+        assert fast_register_load(state, 16, 4, inspect=False) is value
+        assert fast_register_store(state, 16, value, inspect=False)
+        assert events == [(False, False), (True, False)]
+
+        state = _state(DefaultMemory)
+        state.registers.store(16, value)
+        with patch.object(state.registers, "_get_page", wraps=state.registers._get_page) as get_page:
+            assert fast_register_load(state, 16, 4, inspect=False) is value
+            assert fast_register_store(state, 16, value, inspect=False)
+            assert [call.args for call in get_page.call_args_list] == [(0, False), (0, True)]
+
+    def test_tracking_falls_back(self):
+        state = _state(DefaultMemory)
+        state.options.add(angr.options.AUTO_REFS)
+        assert fast_register_load(state, 16, 8) is NO_FAST_LOAD
+        assert not fast_register_store(state, 16, claripy.BVV(1, 64))
+
+    def test_pointer_writes_preserve_size_and_hooks(self):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+            with self.subTest(memory_type=memory_type):
+                state = _state(memory_type)
+                state.inspect.b("mem_write", action=lambda _: None)
+                state.ip = claripy.BVV(0x401000, 64)
+                assert state.inspect.attrs.reg_write_length == 8
+                assert state.inspect.attrs.reg_write_offset == state.arch.ip_offset
+                state.regs.sp = claripy.BVV(0x1234, 16)
+                assert state.regs.sp.size() == 64
+                assert state.regs.sp.concrete_value == 0x1234
+
+                def rewrite(st):
+                    st.inspect.attrs.reg_write_expr = claripy.BVV(42, 64)
+
+                state.inspect.b("reg_write", when=BP_BEFORE, action=rewrite)
+                state.ip = claripy.BVV(1, 64)
+                assert state.ip.concrete_value == 42
+                state._ip = claripy.BVV(2, 64)
+                assert state.ip.concrete_value == 2
+
     def test_falls_back(self):
         state = _state()
         hits = []
@@ -61,7 +156,9 @@ class TestFastRegisterStore(unittest.TestCase):
         # symbolic offsets and non-default memories take the normal path
         assert not fast_register_store(_state(), claripy.BVS("o", 32), claripy.BVV(1, 64), True)
         proj = angr.load_shellcode(b"\x90" * 16, arch="amd64")
-        assert not fast_register_store(proj.factory.blank_state(), 16, claripy.BVV(1, 64), True)
+        fast_memory = proj.factory.blank_state(mode="fastpath")
+        assert not fast_register_store(fast_memory, 16, claripy.BVV(1, 64), True)
+        assert fast_register_load(fast_memory, 16, 8) is NO_FAST_LOAD
 
 
 if __name__ == "__main__":

@@ -147,6 +147,18 @@ class EvalTopMergerMixin(MemoryMixin):
 
         return latest_value
 
+    @staticmethod
+    def _is_vip_split(state, value, known_addr):
+        contains = state.project.loader.main_object.contains_addr
+        # Membership is necessary even before we enumerate the other path.
+        if not contains(known_addr):
+            return False
+        try:
+            choices = state.partial_symbolic_constraint_solver.eval_upto(value, 3)
+        except SOLVER_EVAL_ERRORS:
+            return False
+        return len(choices) == 2 and known_addr in choices and all(map(contains, choices))
+
     def _merge_values(
         self,
         values: Iterable[tuple[Any, Any]],
@@ -252,48 +264,13 @@ class EvalTopMergerMixin(MemoryMixin):
             # we only return value0 to make things easier and quicker for the solver, otherwise the right thing to do is return both as above
             return value0
 
-        if conc_addr0 is not None:
-            # this is to deal with the case when we have not yet explored a branch plit, but during symbolization
-            # the vips are resolving to two values and now a merge is happening with the previous single vip value
-            # we do not want vip to become TOP, so we return the initial vip and wait for the new branch discovery
-            # to deal with the two vips
-            # this also handles the continuosly changing decryption key, which function similar to the vpc, it
-            # is also supposed to be a constant wrt to the vpc
-            try:
-                conc_addrs1 = state1.partial_symbolic_constraint_solver.eval_upto(value1, 3)
-                if len(conc_addrs1) == 2 and conc_addr0 in conc_addrs1:
-                    possible_vip_split = False
-                    for addr in conc_addrs1:
-                        if state1.project.loader.main_object.contains_addr(addr):
-                            possible_vip_split = True
-                        else:
-                            possible_vip_split = False
-                            break
-
-                    if possible_vip_split:
-                        # value1 already covers the old concrete value and the newly discovered VIP.
-                        # Returning it avoids introducing a fake zero branch from an If-chain default.
-                        return value1
-
-            except SOLVER_EVAL_ERRORS:
-                pass
-        elif conc_addr1 is not None:
-            try:
-                conc_addrs0 = state0.partial_symbolic_constraint_solver.eval_upto(value0, 3)
-                if len(conc_addrs0) == 2 and conc_addr1 in conc_addrs0:
-                    possible_vip_split = False
-                    for addr in conc_addrs0:
-                        if state0.project.loader.main_object.contains_addr(addr):
-                            possible_vip_split = True
-                        else:
-                            possible_vip_split = False
-                            break
-
-                    if possible_vip_split:
-                        return value0
-
-            except SOLVER_EVAL_ERRORS:
-                pass
+        # Only an unresolved value can have two possible addresses. If one
+        # path has a single value, keep the split on the other path when it
+        # includes that address and both choices are in the main object.
+        if conc_addr0 is not None and conc_addr1 is None and self._is_vip_split(state1, value1, conc_addr0):
+            return value1
+        if conc_addr1 is not None and conc_addr0 is None and self._is_vip_split(state0, value0, conc_addr1):
+            return value0
 
         # special check to simplify away jumps that depend on guards like this
         # if (3 | big_expression) == 0:

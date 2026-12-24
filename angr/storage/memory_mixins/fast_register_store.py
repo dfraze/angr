@@ -9,14 +9,15 @@ normal store.
 
 from __future__ import annotations
 
+from functools import cache
+
 from angr import claripy
 from angr import sim_options as o
-from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE
-
-_CHAIN_OK: dict[type, bool] = {}
+from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, SimInspector
+from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
 
 # the store implementations in MRO order that `fast_register_store` reproduces
-_EXPECTED_CHAIN = (
+_EXPECTED_STORE_CHAIN = (
     "UnwrapperMixin",
     "NameResolutionMixin",
     "DataNormalizationMixin",
@@ -44,90 +45,6 @@ _OPTIONS_READ = (
 )
 
 
-def _chain_ok(cls) -> bool:
-    ok = _CHAIN_OK.get(cls)
-    if ok is None:
-        from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
-
-        chain = tuple(k.__name__ for k in cls.__mro__ if "store" in k.__dict__)
-        ok = chain == _EXPECTED_CHAIN and any(k is PagedMemoryMixin for k in cls.__mro__)
-        _CHAIN_OK[cls] = ok
-    return ok
-
-
-def fast_register_store(state, offset, data, inspect=True) -> bool:
-    """
-    Run `state.registers.store(offset, data, action=None, inspect=inspect)` for an int or BVV offset and a BV.
-    Return False and do nothing when the shortcut does not apply.
-    """
-    mem = state.registers
-    if type(offset) is int:
-        concrete_offset = offset
-    elif type(offset) is claripy.ast.BV and offset.op == "BVV":
-        # the inspect events still receive the AST of the offset
-        concrete_offset = offset.args[0]
-    else:
-        return False
-    if concrete_offset < 0 or type(data) is not claripy.ast.BV or mem.category != "reg":
-        return False
-    if not _chain_ok(type(mem)):
-        return False
-    bits = len(data)
-    byte_width = state.arch.byte_width
-    if bits == 0 or bits % byte_width != 0:
-        return False
-    options = state.options
-    for opt in _OPTIONS_READ:
-        if opt in options:
-            return False
-
-    if o.SIMPLIFY_REGISTER_WRITES in options:
-        # we simplify the value here because the size and inspect layers must see the simplified value
-        data = state.solver.simplify(data)
-        if type(data) is not claripy.ast.BV:
-            return False
-        bits = len(data)
-        if bits == 0 or bits % byte_width != 0:
-            return False
-    size = bits // byte_width
-    events = inspect and state.supports_inspect
-    if events:
-        inspector = state.inspect
-        from angr.state_plugins.inspect import SimInspector  # pylint:disable=import-outside-toplevel
-
-        # a breakpoint may rewrite the store, so we leave this case to InspectMixin
-        if type(inspector) is not SimInspector or inspector._breakpoints.get("reg_write", True):
-            return False
-        state._inspect(
-            "reg_write",
-            BP_BEFORE,
-            reg_write_offset=offset,
-            reg_write_length=size,
-            reg_write_expr=data,
-            reg_write_condition=None,
-            reg_write_endness=None,
-        )
-
-    from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin  # pylint:disable=import-outside-toplevel
-
-    # DirtyAddrsMixin passes these arguments to PagedMemoryMixin
-    PagedMemoryMixin.store(mem, concrete_offset, data, size=size, endness=None, inspect=inspect, action=None)
-
-    if events:
-        state._inspect(
-            "reg_write",
-            BP_AFTER,
-            reg_write_offset=offset,
-            reg_write_length=size,
-            reg_write_expr=data,
-            reg_write_condition=None,
-            reg_write_endness=None,
-        )
-    return True
-
-
-_LOAD_CHAIN_OK: dict[type, bool] = {}
-
 _EXPECTED_LOAD_CHAIN = (
     "UnwrapperMixin",
     "NameResolutionMixin",
@@ -144,24 +61,106 @@ _EXPECTED_LOAD_CHAIN = (
     "MemoryMixin",
 )
 
+
+@cache
+def _register_chain(cls, operation):
+    """Check the mixin order once per class and report whether inspect sees the original size."""
+    from angr.storage.memory_mixins import DefaultMemory
+
+    chain = tuple(k.__name__ for k in cls.__mro__ if operation in k.__dict__)
+    expected = _EXPECTED_LOAD_CHAIN if operation == "load" else _EXPECTED_STORE_CHAIN
+    early_inspect = cls is DefaultMemory
+    if early_inspect:
+        # DefaultMemory runs InspectMixin before size normalization. The list-page
+        # stacks run it afterwards. Keep rejecting any other changes to the chain.
+        expected = list(expected)
+        expected.remove("InspectMixin")
+        expected.insert(expected.index("ActionsMixinHigh"), "InspectMixin")
+        expected = tuple(expected)
+    return chain == expected and PagedMemoryMixin in cls.__mro__, early_inspect
+
+
+def fast_register_store(state, offset, data, inspect=True, *, size=None) -> bool:
+    """
+    Run `state.registers.store(offset, data, size=size, action=None, inspect=inspect)` for an int or BVV offset and a BV.
+    Return False and do nothing when the shortcut does not apply.
+    """
+    mem = state.registers
+    if type(offset) is int:
+        concrete_offset = offset
+    elif type(offset) is claripy.ast.BV and offset.op == "BVV":
+        # the inspect events still receive the AST of the offset
+        concrete_offset = offset.args[0]
+    else:
+        return False
+    if concrete_offset < 0 or type(data) is not claripy.ast.BV:
+        return False
+    supported, early_inspect = _register_chain(type(mem), "store")
+    if not supported or mem.category != "reg":
+        return False
+    bits = len(data)
+    byte_width = state.arch.byte_width
+    if (
+        bits == 0
+        or bits % byte_width != 0
+        or (size is not None and (type(size) is not int or size * byte_width != bits))
+    ):
+        return False
+    options = state.options
+    for opt in _OPTIONS_READ:
+        if opt in options:
+            return False
+
+    if o.SIMPLIFY_REGISTER_WRITES in options:
+        # we simplify the value here because the size and inspect layers must see the simplified value
+        data = state.solver.simplify(data)
+        if type(data) is not claripy.ast.BV:
+            return False
+        bits = len(data)
+        if bits == 0 or bits % byte_width != 0:
+            return False
+    length = size if early_inspect else bits // byte_width
+    size = bits // byte_width
+    events = inspect and state.supports_inspect
+    if events:
+        inspector = state.inspect
+
+        # a breakpoint may rewrite the store, so we leave this case to InspectMixin
+        if type(inspector) is not SimInspector or inspector._breakpoints.get("reg_write"):
+            return False
+        state._inspect(
+            "reg_write",
+            BP_BEFORE,
+            reg_write_offset=offset,
+            reg_write_length=length,
+            reg_write_expr=data,
+            reg_write_condition=None,
+            reg_write_endness=None,
+        )
+
+    # DirtyAddrsMixin passes these arguments to PagedMemoryMixin
+    PagedMemoryMixin.store(mem, concrete_offset, data, size=size, endness=None, inspect=inspect, action=None)
+
+    if events:
+        state._inspect(
+            "reg_write",
+            BP_AFTER,
+            reg_write_offset=offset,
+            reg_write_length=length,
+            reg_write_expr=data,
+            reg_write_condition=None,
+            reg_write_endness=None,
+        )
+    return True
+
+
 # options a layer above PagedMemoryMixin reads on a register load
 _LOAD_OPTIONS_READ = (o.AUTO_REFS, o.AST_DEPS)
 
 NO_FAST_LOAD = object()
 
 
-def _load_chain_ok(cls) -> bool:
-    ok = _LOAD_CHAIN_OK.get(cls)
-    if ok is None:
-        from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
-
-        chain = tuple(k.__name__ for k in cls.__mro__ if "load" in k.__dict__)
-        ok = chain == _EXPECTED_LOAD_CHAIN and any(k is PagedMemoryMixin for k in cls.__mro__)
-        _LOAD_CHAIN_OK[cls] = ok
-    return ok
-
-
-def fast_register_load(state, offset, size, inspect=True):
+def fast_register_load(state, offset, size, inspect=True, *, events=True):
     """
     Run `state.registers.load(offset, size, action=None, inspect=inspect)` for an int or BVV offset and an int
     size. Return NO_FAST_LOAD and do nothing when the shortcut does not apply.
@@ -173,20 +172,24 @@ def fast_register_load(state, offset, size, inspect=True):
         concrete_offset = offset.args[0]
     else:
         return NO_FAST_LOAD
-    if type(size) is not int or concrete_offset < 0 or mem.category != "reg" or not _load_chain_ok(type(mem)):
+    if (
+        type(size) is not int
+        or concrete_offset < 0
+        or not _register_chain(type(mem), "load")[0]
+        or mem.category != "reg"
+    ):
         return NO_FAST_LOAD
     options = state.options
     for opt in _LOAD_OPTIONS_READ:
         if opt in options:
             return NO_FAST_LOAD
 
-    events = inspect and state.supports_inspect
-    if events:
+    notify = inspect and state.supports_inspect
+    if notify:
         inspector = state.inspect
-        from angr.state_plugins.inspect import SimInspector  # pylint:disable=import-outside-toplevel
 
         # a breakpoint may supply or rewrite the value, so we leave this case to InspectMixin
-        if type(inspector) is not SimInspector or inspector._breakpoints.get("reg_read", True):
+        if type(inspector) is not SimInspector or inspector._breakpoints.get("reg_read"):
             return NO_FAST_LOAD
         state._inspect(
             "reg_read",
@@ -198,12 +201,12 @@ def fast_register_load(state, offset, size, inspect=True):
             reg_read_expr=None,
         )
 
-    from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin  # pylint:disable=import-outside-toplevel
-
     # ConditionalMixin passes these arguments to PagedMemoryMixin
-    r = PagedMemoryMixin.load(mem, concrete_offset, size, condition=None, endness=None, inspect=inspect, action=None)
+    r = PagedMemoryMixin.load(
+        mem, concrete_offset, size, condition=None, endness=None, inspect=inspect, action=None, events=events
+    )
 
-    if events:
+    if notify:
         state._inspect(
             "reg_read",
             BP_AFTER,

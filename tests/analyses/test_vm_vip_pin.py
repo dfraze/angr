@@ -7,6 +7,7 @@ __package__ = __package__ or "tests.analyses"  # pylint:disable=redefined-builti
 import unittest
 from collections import namedtuple
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import networkx as nx
 
@@ -153,6 +154,36 @@ class TestSplitSelectedMerge(unittest.TestCase):
         states = [self._state(sp == 0x7FFF0000, c), self._state(sp == 0x7FFF0000, d)]
         merged = self.merger._merge_values([(v0, None), (v1, None)], 8, all_states=states)
         assert not merged.symbolic and merged.concrete_value == 0x7FFF0C70
+
+    def test_two_way_merge_queries_only_possible_splits(self):
+        states = [self._state(), self._state()]
+        self.merger.set_state(states[0])
+        states[0].globals["cur_block_id"] = 1
+        self.proj.merger_top_dict_debug = {}
+        self.proj.to_symbolize = {1: {}}
+        top = claripy.BVS("top", 64)
+        self.merger._top_func = lambda bits: top
+        branch = claripy.BoolS("branch")
+        inside = claripy.BVV(0x1000, 64)
+        other = claripy.BVV(0x1004, 64)
+        outside = claripy.BVV(0x2000, 64)
+        split = claripy.If(branch, inside, other)
+
+        for known, candidate, expected, queries in (
+            (inside, other, top, 0),
+            (outside, split, top, 0),
+            (inside, split, split, 1),
+            (inside, claripy.If(branch, inside, outside), top, 1),
+            (inside, claripy.If(claripy.BoolS("third"), split, inside + 1), top, 1),
+            (inside + 1, split, top, 1),
+        ):
+            for index in (0, 1):
+                values = [(known, None)]
+                values.insert(index, (candidate, None))
+                solver = states[index].partial_symbolic_constraint_solver
+                with patch.object(solver, "eval_upto", wraps=solver.eval_upto) as evaluate:
+                    assert self.merger._merge_values(values, 8, all_states=states) is expected
+                    assert sum(call.args[1] == 3 for call in evaluate.call_args_list) == queries
 
     def test_list_page_reports_a_shared_split_selected_object(self):
         c = claripy.BoolS("mba_state_split_cond_1")

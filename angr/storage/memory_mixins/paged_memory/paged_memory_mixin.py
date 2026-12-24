@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Iterable
+from functools import cache
 from typing import Any, Literal, overload
 
 import cffi
@@ -21,6 +22,13 @@ l = logging.getLogger(__name__)
 
 _CONCRETIZE_UNSEEN = object()  # the AST is not decided yet in this pass
 _CONCRETIZE_SKIP = object()  # the AST must stay symbolic
+
+
+@cache
+def _stock_register_files():
+    from angr.storage.memory_mixins import DefaultListPagesMemory, DefaultMemory, TopListPagesMemory
+
+    return frozenset((DefaultListPagesMemory, DefaultMemory, TopListPagesMemory))
 
 
 class PagedMemoryMixin[PageType: PageBase](
@@ -88,6 +96,22 @@ class PagedMemoryMixin[PageType: PageBase](
             self._pages[pageno] = page
         return page
 
+    def _page_for_access(self, pageno: int, writing: bool, kwargs) -> PageType:
+        # The built-in register files have no page permission checks. Only
+        # initialization needs the extra arguments. Keep custom page lookups
+        # and all non-register requests on the full path.
+        if (
+            self.id == "reg"
+            and type(self) in _stock_register_files()
+            and "_get_page" not in self.__dict__
+            and (page := self._pages.get(pageno)) is not None
+        ):
+            if writing:
+                page = page.acquire_unique()
+                self._pages[pageno] = page
+            return page
+        return self._get_page(pageno, writing, **kwargs)
+
     def _initialize_default_page(self, pageno: int, permissions=None, **kwargs) -> PageType:
         # the difference between _initialize_default_page and _initialize_page with force_default=True
         # is that the latter may segfault. this strictly gives you a new page.
@@ -140,7 +164,7 @@ class PagedMemoryMixin[PageType: PageBase](
 
         # fasttrack basic case
         if pageoff + size <= self.page_size:
-            page = self._get_page(pageno, False, **kwargs)
+            page = self._page_for_access(pageno, False, kwargs)
             if (
                 type(page) is UltraPage
                 and size > 0
@@ -235,7 +259,7 @@ class PagedMemoryMixin[PageType: PageBase](
             else:
                 item = SimMemoryObject(data, addr, endness, length=size)
             # Go through the normal write path for permissions, page ownership and history.
-            page = self._get_page(pageno, True, **kwargs)
+            page = self._page_for_access(pageno, True, kwargs)
             if type(page) in (UltraPage, ListPage):
                 # These two pages consume no extra keywords for already-cooperating stores.
                 page.store(pageoff, item, size, endness, self, page_addr=pageno * self.page_size, cooperate=True)
