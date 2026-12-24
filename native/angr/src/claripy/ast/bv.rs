@@ -111,7 +111,11 @@ impl BV {
         py: Python<'py>,
         value: Result<BitVec, BitVecError>,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(py, &GLOBAL_CONTEXT.bvv(value?)?)
+        let value = value.map_err(|err| match err {
+            BitVecError::DivisionByZero => ClaripyError::DivisionByZero,
+            other => ClaripyError::from(other),
+        })?;
+        BV::new(py, &GLOBAL_CONTEXT.bvv(value)?)
     }
 
     #[inline]
@@ -465,12 +469,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .udiv(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| x / y, |a, b| GLOBAL_CONTEXT.udiv(a, b))
     }
 
     pub fn __rtruediv__<'py>(
@@ -478,12 +477,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .udiv(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
-        )
+        self.binary_op(py, other, |x, y| y / x, |a, b| GLOBAL_CONTEXT.udiv(b, a))
     }
 
     pub fn __floordiv__<'py>(
@@ -491,12 +485,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .udiv(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
-        )
+        self.__truediv__(py, other)
     }
 
     pub fn __rfloordiv__<'py>(
@@ -504,12 +493,7 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
-            py,
-            &GLOBAL_CONTEXT
-                .udiv(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
-        )
+        self.__rtruediv__(py, other)
     }
 
     pub fn __mod__<'py>(
@@ -517,11 +501,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .urem(&self.inner, &other.unpack_like(&self.inner)?)?
-                .simplify_ext(true, true)?,
+            other,
+            |x, y| Ok(x.urem(&y)),
+            |a, b| GLOBAL_CONTEXT.urem(a, b),
         )
     }
 
@@ -530,11 +514,11 @@ impl BV {
         py: Python<'py>,
         other: CoerceBV,
     ) -> Result<Bound<'py, BV>, ClaripyError> {
-        BV::new(
+        self.binary_op(
             py,
-            &GLOBAL_CONTEXT
-                .urem(&other.unpack_like(&self.inner)?, &self.inner)?
-                .simplify_ext(true, true)?,
+            other,
+            |x, y| Ok(y.urem(&x)),
+            |a, b| GLOBAL_CONTEXT.urem(b, a),
         )
     }
 

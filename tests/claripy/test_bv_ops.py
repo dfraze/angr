@@ -43,6 +43,26 @@ class TestBVOperations(unittest.TestCase):
                     assert op(lhs, n) is op(lhs, word)
                     assert op(n, lhs) is op(word, lhs)
 
+    def test_literal_unsigned_division_and_remainder(self):
+        for bits in (1, 7, 8, 32, 63, 64, 65, 129, 521):
+            modulus = 1 << bits
+            for x in (0, 1, modulus - 1):
+                for y in (0, 1, 7, modulus, 2 * modulus - 1, -1):
+                    with self.subTest(bits=bits, x=x, y=y):
+                        lhs, rhs = claripy.BVV(x, bits), claripy.BVV(y, bits)
+                        divisor = y % modulus
+                        for a, b in ((lhs, rhs), (x, rhs), (lhs, y)):
+                            if divisor == 0:
+                                with self.assertRaises(ZeroDivisionError):
+                                    _ = a / b
+                                with self.assertRaises(ZeroDivisionError):
+                                    _ = a // b
+                                assert (a % b).concrete_value == x
+                            else:
+                                assert (a / b).concrete_value == x // divisor
+                                assert (a // b).concrete_value == x // divisor
+                                assert (a % b).concrete_value == x % divisor
+
     def test_bvv_word_boundaries(self):
         values = (
             -(1 << 4096) + 9,
