@@ -289,6 +289,7 @@ class SimIROp:
     """
 
     __slots__ = (
+        "_binary",
         "_calculate",
         "_conversion",
         "_float",
@@ -451,6 +452,18 @@ class SimIROp:
                 unsupported_conversions.append(self.name)
                 common_unsupported_generics[self._generic_name] += 1
 
+        # Bind the BV operation once. Most scalar operands are already the right width.
+        elif (
+            self._generic_name in ("Add", "Sub", "Mul", "Xor", "Or", "And")
+            and not self._float
+            and self._vector_size is None
+            and self._vector_count is None
+            and self._from_size is not None
+        ):
+            assert self._from_side is None
+            self._binary = getattr(claripy.ast.BV, operation_map[self._generic_name])
+            self._calculate = self._op_word_binary
+
         # generic bitwise
         elif self._generic_name in bitwise_operation_map:
             assert self._from_side is None
@@ -576,6 +589,24 @@ class SimIROp:
     #
 
     # pylint:disable=no-self-use,unused-argument
+    def _resize_operand(self, arg, size):
+        if size > self._from_size:
+            raise SimOperationError(f"operation {self.name} received too large an argument")
+        if self.is_signed:
+            return claripy.SignExt(self._from_size - size, arg)
+        return claripy.ZeroExt(self._from_size - size, arg)
+
+    def _op_word_binary(self, args):
+        if len(args) != 2:
+            return self._op_mapped(args)
+        x, y = args
+        width = self._from_size
+        if (size := len(x)) != width:
+            x = self._resize_operand(x, size)
+        if (size := len(y)) != width:
+            y = self._resize_operand(y, size)
+        return self._binary(x, y)
+
     def _op_scalar_shift(self, args):
         # VEX scalar shifts take a byte count. Only that operand needs
         # extension for a correctly typed call.
@@ -595,15 +626,7 @@ class SimIROp:
             sized_args = []
             for a in args:
                 s = a.size()
-                if s == self._from_size:
-                    sized_args.append(a)
-                elif s < self._from_size:
-                    if self.is_signed:
-                        sized_args.append(claripy.SignExt(self._from_size - s, a))
-                    else:
-                        sized_args.append(claripy.ZeroExt(self._from_size - s, a))
-                elif s > self._from_size:
-                    raise SimOperationError(f"operation {self.name} received too large an argument")
+                sized_args.append(a if s == self._from_size else self._resize_operand(a, s))
         else:
             sized_args = args
 
