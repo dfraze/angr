@@ -9,7 +9,7 @@ from unittest import TestCase, main
 import angr
 from angr import claripy
 from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, InspectAttrs, SimInspector
-from angr.state_plugins.sim_action_object import SimActionObject, _raw_ast
+from angr.state_plugins.sim_action_object import SimActionObject, _raw_ast, ast_stripping_decorator
 
 
 class TestInspectActionFastPath(TestCase):
@@ -129,6 +129,32 @@ class TestInspectActionFastPath(TestCase):
         assert _raw_ast(sao) is x
         assert _raw_ast((sao, 1)) == (x, 1) and type(_raw_ast([sao])) is list
         assert _raw_ast({"a": sao})["a"] is x
+
+    def test_strip_action_arguments(self):
+        @ast_stripping_decorator
+        def capture(*args, **kwargs):
+            return args, kwargs
+
+        x = claripy.BVS("x", 8)
+        wrapped = SimActionObject(x)
+        constraints = [wrapped, {"x": (wrapped, 1)}]
+        args, kwargs = capture(wrapped, constraints, extra=constraints, exact=True)
+        assert args[0] is x and args[1][0] is x
+        assert kwargs["extra"][1]["x"][0] is x and kwargs["exact"] is True
+        assert constraints[0] is wrapped and constraints[1]["x"][0] is wrapped
+        assert capture(wrapped)[0][0] is x
+        assert capture() == ((), {})
+
+        seen = []
+
+        def produce(value):
+            seen.append(value)
+            return wrapped
+
+        stream = map(produce, [0, 1])
+        args, _ = capture(stream)
+        assert not seen
+        assert next(args[0]) is x and seen == [0]
 
     def test_simplify_strips_only_the_expression(self):
         state = self._state()

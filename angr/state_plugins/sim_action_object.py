@@ -16,6 +16,10 @@ if typing.TYPE_CHECKING:
     from angr.state_plugins.sim_action import SimActionData, SimActionOperation
 
 
+_CONTAINERS = (tuple, list, set, frozenset)
+_ITERATORS = (zip, filter, map)
+
+
 def _raw_ast(a):
     if type(a) in _RAW_AST_LEAVES:
         return a
@@ -23,9 +27,9 @@ def _raw_ast(a):
         return a.ast
     if isinstance(a, dict):
         return {k: _raw_ast(v) for k, v in a.items()}
-    if isinstance(a, tuple | list | set | frozenset):
+    if isinstance(a, _CONTAINERS):
         return type(a)(_raw_ast(b) for b in a)
-    if isinstance(a, zip | filter | map):
+    if isinstance(a, _ITERATORS):
         return (_raw_ast(i) for i in a)
     return a
 
@@ -41,7 +45,7 @@ def _all_objects(a):
         yield a
     elif isinstance(a, dict):
         yield from chain(*(_all_objects(b) for b in a.values()))
-    elif isinstance(a, tuple | list | set | frozenset):
+    elif isinstance(a, _CONTAINERS):
         yield from chain(*(_all_objects(b) for b in a))
 
 
@@ -60,9 +64,11 @@ def ast_preserving_op(f, *args):
 def ast_stripping_decorator(f):
     @functools.wraps(f)
     def ast_stripper(*args, **kwargs):
-        new_args = _raw_ast(args)
-        new_kwargs = _raw_ast(kwargs)
-        return f(*new_args, **new_kwargs)
+        # Python has already given us a tuple and a fresh keyword dictionary.
+        new_args = tuple(map(_raw_ast, args))
+        if not kwargs:
+            return f(*new_args)
+        return f(*new_args, **{k: _raw_ast(v) for k, v in kwargs.items()})
 
     return ast_stripper
 
