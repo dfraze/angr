@@ -366,3 +366,38 @@ fn reference_unaligned_extract() -> Result<(), BitVecError> {
     }
     Ok(())
 }
+
+#[test]
+fn reference_carry_and_borrow_chains() -> Result<(), BitVecError> {
+    for width in [0, 1, 7, 32, 63, 64, 65, 127, 128, 129, 521] {
+        let zero = BitVec::zeros(width);
+        let ones = BitVec::ones(width);
+        let one = BitVec::from((1, width));
+        // Propagate all the way through the most significant partial word.
+        assert_eq!((ones.clone() + one.clone())?, zero);
+        assert_eq!((ones.clone() + 1u64)?, zero);
+        assert_eq!((zero.clone() - one.clone())?, ones);
+        assert_eq!((-one)?, ones);
+        assert_eq!((!zero.clone())?, ones);
+        assert_eq!((-zero.clone())?, zero);
+        assert_eq!((!ones.clone())?, zero);
+
+        // Exercise carries that stop before the end of the vector too.
+        for boundary in (0..width).step_by(64) {
+            let high = BigUint::one() << boundary;
+            let low = &high - 1u8;
+            let a = bv_u(&low, width);
+            let b = bv_u(&high, width);
+            for addend in [0, 1, 2, u64::MAX] {
+                let expected = bv_u(&mask(&low + addend, width), width);
+                assert_eq!((a.clone() + addend)?, expected);
+                let delta = BitVec::from((addend, width));
+                assert_eq!((a.clone() + delta.clone())?, expected);
+                assert_eq!((expected - delta)?, a);
+            }
+            assert_eq!((b.clone() - a.clone())?, BitVec::from((1, width)));
+            assert_eq!(((-b.clone())? + b)?, zero);
+        }
+    }
+    Ok(())
+}

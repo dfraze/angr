@@ -5,31 +5,14 @@ use num_traits::One;
 
 use super::{BitVec, BitVecError};
 
-impl BitVec {
-    /// Applies a per-word binary operation to two equal-length bitvectors.
-    /// `new` re-canonicalizes the result (masking the final word).
-    fn zip_words<F>(&self, rhs: &Self, op: F) -> Result<Self, BitVecError>
-    where
-        F: Fn(u64, u64) -> u64,
-    {
-        self.check_same_length(rhs)?;
-        let words = self
-            .words
-            .iter()
-            .zip(rhs.words.iter())
-            .map(|(l, r)| op(*l, *r))
-            .collect();
-        BitVec::new(words, self.length)
-    }
-}
-
 impl Not for BitVec {
     type Output = Result<Self, BitVecError>;
 
-    fn not(self) -> Self::Output {
-        // `new` masks the bits above `length` in the final word.
-        let words = self.words.iter().map(|w| !w).collect();
-        BitVec::new(words, self.length)
+    fn not(mut self) -> Self::Output {
+        for word in &mut self.words {
+            *word = !*word;
+        }
+        Self::new(self.words, self.length)
     }
 }
 

@@ -91,6 +91,20 @@ impl BitVec {
         }
     }
 
+    /// Update the left operand from least to most significant word, allowing
+    /// the operation to propagate carry or borrow between words.
+    fn zip_words(
+        mut self,
+        rhs: &Self,
+        mut op: impl FnMut(u64, u64) -> u64,
+    ) -> Result<Self, BitVecError> {
+        self.check_same_length(rhs)?;
+        for (left, &right) in self.words.iter_mut().zip(&rhs.words) {
+            *left = op(*left, right);
+        }
+        Self::new(self.words, self.length)
+    }
+
     pub fn to_biguint(&self) -> BigUint {
         // Both types store the least significant digit first. Split each word
         // into BigUint's u32 digits once, avoiding a growing shift for every word.

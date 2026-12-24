@@ -2,15 +2,19 @@ use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
 use num_bigint::BigUint;
 use num_traits::Zero;
-use smallvec::SmallVec;
 
 use super::{BitVec, BitVecError};
 
 impl Neg for BitVec {
     type Output = Result<Self, BitVecError>;
 
-    fn neg(self) -> Self::Output {
-        (!self.clone())? + BitVec::from((1, self.length))
+    fn neg(mut self) -> Self::Output {
+        // Two's complement negation is a subtraction from zero.
+        let mut borrow = false;
+        for word in &mut self.words {
+            (*word, borrow) = 0u64.borrowing_sub(*word, borrow);
+        }
+        Self::new(self.words, self.length)
     }
 }
 
@@ -18,33 +22,28 @@ impl Add for BitVec {
     type Output = Result<Self, BitVecError>;
 
     fn add(self, rhs: Self) -> Self::Output {
-        self.check_same_length(&rhs)?;
-
-        let mut result = SmallVec::with_capacity(self.words.len());
-        let mut carry = 0u64;
-
-        // Add corresponding words with carry
-        for i in 0..self.words.len() {
-            let lhs = self.words.get(i).copied().unwrap_or(0);
-            let rhs = rhs.words.get(i).copied().unwrap_or(0);
-
-            let (sum1, carry1) = lhs.overflowing_add(rhs);
-            let (sum2, carry2) = sum1.overflowing_add(carry);
-
-            carry = (carry1 as u64) + (carry2 as u64);
-            result.push(sum2);
-        }
-
-        // `new` masks the bits above `length` in the final word.
-        BitVec::new(result, self.length)
+        let mut carry = false;
+        self.zip_words(&rhs, |a, b| {
+            let (sum, next) = a.carrying_add(b, carry);
+            carry = next;
+            sum
+        })
     }
 }
 
 impl Add<u64> for BitVec {
     type Output = Result<Self, BitVecError>;
 
-    fn add(self, rhs: u64) -> Self::Output {
-        BitVec::from((rhs, self.length)) + self
+    fn add(mut self, mut rhs: u64) -> Self::Output {
+        for word in &mut self.words {
+            let (sum, carry) = word.overflowing_add(rhs);
+            *word = sum;
+            if !carry {
+                break;
+            }
+            rhs = 1;
+        }
+        Self::new(self.words, self.length)
     }
 }
 
@@ -52,7 +51,12 @@ impl Sub for BitVec {
     type Output = Result<Self, BitVecError>;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        self.clone() + (-rhs)?
+        let mut borrow = false;
+        self.zip_words(&rhs, |a, b| {
+            let (diff, next) = a.borrowing_sub(b, borrow);
+            borrow = next;
+            diff
+        })
     }
 }
 
