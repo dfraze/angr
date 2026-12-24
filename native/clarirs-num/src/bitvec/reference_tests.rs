@@ -229,6 +229,11 @@ fn reference_sweep_unsigned() {
                 "udiv w={width} a={a} b={b}"
             );
             assert_eq!(
+                (bv_a.clone() % bv_b.clone()).unwrap(),
+                bv_u(&(&a % &b), width),
+                "rem w={width} a={a} b={b}"
+            );
+            assert_eq!(
                 bv_a.urem(&bv_b),
                 bv_u(&(&a % &b), width),
                 "urem w={width} a={a} b={b}"
@@ -400,4 +405,34 @@ fn reference_carry_and_borrow_chains() -> Result<(), BitVecError> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn arithmetic_width_and_zero_errors() {
+    for width in [0, 1, 63, 64, 65, 129] {
+        let x = BitVec::ones(width);
+        let zero = BitVec::zeros(width);
+        assert!(matches!(
+            x.clone() / zero.clone(),
+            Err(BitVecError::DivisionByZero)
+        ));
+        assert!(matches!(
+            x.clone() % zero.clone(),
+            Err(BitVecError::DivisionByZero)
+        ));
+        assert_eq!(x.urem(&zero), x);
+        let y = BitVec::zeros(width + 1);
+        for result in [
+            x.clone() + y.clone(),
+            x.clone() - y.clone(),
+            x.clone() * y.clone(),
+            x.clone() / y.clone(),
+            x.clone() % y.clone(),
+            x.clone() ^ y.clone(),
+        ] {
+            assert!(
+                matches!(result, Err(BitVecError::MismatchedLengths { left, right }) if left == width && right == width + 1)
+            );
+        }
+    }
 }

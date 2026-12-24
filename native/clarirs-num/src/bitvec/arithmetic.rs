@@ -65,6 +65,9 @@ impl Mul for BitVec {
 
     fn mul(self, rhs: Self) -> Result<Self, BitVecError> {
         self.check_same_length(&rhs)?;
+        if let (Some(a), Some(b)) = (self.to_u64(), rhs.to_u64()) {
+            return Ok(Self::from((a.wrapping_mul(b), self.length)));
+        }
         Ok(BitVec::from((
             BigUint::from(&self) * BigUint::from(&rhs),
             self.length,
@@ -79,6 +82,9 @@ impl Div for BitVec {
         self.check_same_length(&rhs)?;
         if rhs.is_zero() {
             return Err(BitVecError::DivisionByZero);
+        }
+        if let (Some(a), Some(b)) = (self.to_u64(), rhs.to_u64()) {
+            return Ok(Self::from((a / b, self.length)));
         }
         Ok(BitVec::from((
             BigUint::from(&self) / BigUint::from(&rhs),
@@ -97,6 +103,9 @@ impl Rem for BitVec {
         if rhs.is_zero() {
             return Err(BitVecError::DivisionByZero);
         }
+        if let (Some(a), Some(b)) = (self.to_u64(), rhs.to_u64()) {
+            return Ok(Self::from((a % b, self.length)));
+        }
         Ok(BitVec::from((
             BigUint::from(&self) % BigUint::from(&rhs),
             self.length,
@@ -110,6 +119,9 @@ impl BitVec {
             return self.clone();
         }
         let bitwidth = self.len();
+        if let (Some(a), Some(b)) = (self.to_u64(), other.to_u64()) {
+            return Self::from((a % b, bitwidth));
+        }
         let remainder = self.to_biguint() % other.to_biguint();
         BitVec::from((remainder, bitwidth))
     }
