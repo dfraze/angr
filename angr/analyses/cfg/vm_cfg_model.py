@@ -57,6 +57,12 @@ class VMCFGModel(CFGModel):
         if node in self.graph:
             self.graph.remove_node(node)
 
+    def discard_nodes(self) -> None:
+        """Release an obsolete graph and the two indexes whose nodes point back to this model."""
+        self.graph.clear()
+        self._vm_nodes.clear()
+        self._nodes_by_addr.clear()
+
     def get_node(self, block_id):
         return self._vm_nodes.get(block_id)
 

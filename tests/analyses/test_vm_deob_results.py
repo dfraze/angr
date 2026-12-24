@@ -5,9 +5,11 @@ from __future__ import annotations
 __package__ = __package__ or "tests.analyses"  # pylint:disable=redefined-builtin
 
 import contextlib
+import gc
 import os
 import tempfile
 import unittest
+import weakref
 from unittest import mock
 
 import pyvex
@@ -17,6 +19,7 @@ from angr.analyses.cfg.cfg_vm_deobfuscation import CFGVMDeobfuscation
 from angr.analyses.cfg.vm_cfg_model import VMCFGModel
 from angr.analyses.cfg.vm_cfg_node import VMCFGENode
 from angr.analyses.cfg.vm_exploration_memo import ExplorationMemo
+from angr.analyses.symbolizer.symbolizer import Symbolizer
 from angr.analyses.vm_deobfuscation import vm_deobfuscation as vm
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import VMDeobfuscation
 from angr.engines.successors import SimSuccessors
@@ -134,6 +137,25 @@ class TestVMDeobfuscationResults(unittest.TestCase):
             # A callback that changes the policy while the pass runs owns its change.
             vm._call_with_frozen_heap(symbolizer, (), {"changing_policy": True})
             assert collector.get_threshold() == (1234, 5, 9)
+
+    def test_symbolizer_releases_last_step(self):
+        proj = angr.load_shellcode(CODE, "AMD64", load_address=0x1000)
+        cfg = _deobfuscated_cfg(proj)
+        head, _ = cfg.nodes()
+        states = []
+
+        def finish_step(analysis):
+            previous = proj.factory.blank_state(addr=0x1000)
+            current = previous.copy()
+            states.extend((weakref.ref(previous), weakref.ref(current)))
+            analysis._engine.state = current
+            analysis._engine.successors = SimSuccessors(0x1000, previous)
+
+        with mock.patch.object(Symbolizer, "_analyze", finish_step):
+            result = proj.analyses.Symbolizer(graph=cfg.graph, start=head)
+        gc.collect()
+        assert len(states) == 2 and all(ref() is None for ref in states)
+        assert result._engine.project is proj
 
     def test_pre_frozen_analysis_keeps_one_collection_policy(self):
         analysis = mock.Mock()
@@ -253,6 +275,7 @@ class TestVMDeobfuscationResults(unittest.TestCase):
         prepared = analysis._prepare_explored_graph(cfg)
 
         first, last = prepared.nodes()
+        assert cfg.get_node(head.block_id) is head and cfg.graph.has_edge(head, tail)
         assert head.input_state is None and tail.final_states is None
         assert prepared.get_node(end_id) is None
         assert prepared.get_node(head.block_id) is first
@@ -263,6 +286,38 @@ class TestVMDeobfuscationResults(unittest.TestCase):
         assert first.irsb.statements is original_stmts
         assert first.irsb.next.con.block_id == last.block_id
         assert not hasattr(head.irsb.next.con, "block_id")
+
+    def test_release_exploration_indexes(self):
+        proj = angr.load_shellcode(CODE, "AMD64", load_address=0x1000)
+        analysis = VMDeobfuscation.__new__(VMDeobfuscation)
+        analysis.project = proj
+        analysis.start_addr = 0x1000
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                cfg = _deobfuscated_cfg(proj)
+                head, tail = cfg.nodes()
+                cfg._nodes_by_addr[head.addr].append(head)
+                cfg._nodes_by_addr[tail.addr].append(tail)
+                old_id = head.block_id
+                statements = head.irsb.statements
+                old_head = weakref.ref(head)
+                del head, tail
+                source = cfg
+                if wrapped:
+                    source = CFGVMDeobfuscation.__new__(CFGVMDeobfuscation)
+                    source._model = cfg
+
+                prepared = analysis._prepare_explored_graph(source, consume=True)
+                assert not cfg.graph
+                assert cfg.get_node(old_id) is None and cfg.get_any_node(0x1000) is None
+                gc.collect()
+                assert old_head() is None
+                first, last = prepared.nodes()
+                assert prepared.get_node(old_id) is first
+                assert prepared.get_any_node(0x1000) is first
+                assert prepared.get_successors(first) == [last]
+                assert first.irsb.statements is statements
+                assert first.irsb.next.con.block_id == last.block_id
 
     def _decompile(self, tmpdir, write_result_files):
         proj = angr.load_shellcode(CODE, "AMD64", load_address=0x1000)

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 __package__ = __package__ or "tests.factory.block"  # pylint:disable=redefined-builtin
 
+import gc
 import os
+import pickle
 import unittest
+import weakref
 
 import angr
 from tests.common import bin_location
@@ -15,6 +18,38 @@ test_location = os.path.join(bin_location, "tests")
 # pylint: disable=missing-class-docstring
 # pylint: disable=no-self-use
 class TestBlockBytes(unittest.TestCase):
+    def test_full_block_releases_the_state(self):
+        code = b"\x90\xc3"
+        p = angr.load_shellcode(code, arch="AMD64", load_address=0x1000)
+        state = p.factory.blank_state(addr=0x1000)
+        block = state.block()
+        assert block._backup_state is None
+        original = weakref.ref(state)
+        state.globals["current_block"] = block
+        del state
+        gc.collect()
+        assert original() is None
+        assert block.bytes == code
+        assert block.vex is block.vex_nostmt
+        assert [ins.mnemonic for ins in block.capstone.insns] == ["nop", "ret"]
+        restored = pickle.loads(pickle.dumps(block))
+        assert restored.bytes == code
+        assert str(restored.vex) == str(block.vex)
+
+    def test_partial_block_keeps_state_for_full_lift(self):
+        code = b"\x90\xc3"
+        p = angr.load_shellcode(code, arch="AMD64", load_address=0x1000)
+        state = p.factory.blank_state(addr=0x1000)
+        block = state.block(size=len(code))
+        assert block._backup_state is state
+        partial = block.vex_nostmt
+        assert block._backup_state is state
+        full = block.vex
+        assert full.statements and full.size == partial.size == len(code)
+        assert block._backup_state is None
+        assert block.vex is full and block.vex_nostmt is partial
+        assert block.bytes == code
+
     def _lifted_blocks(self, p, addr, size):
         state = p.factory.blank_state()
         byte_string = p.loader.memory.load(addr, size)

@@ -325,6 +325,11 @@ class Block(Serializable):
             self.size = vex_block.size
             if self._bytes is not None:
                 self._bytes = self._bytes[: self.size]
+            # Both accessors can use the full IRSB. Keeping its source state would retain all the
+            # pages of a branch and form a cycle when that state also caches this block. A lift
+            # without statements still needs the original state for a later full lift.
+            if self._backup_state is not None and type(self) is Block and type(self._vex) is IRSB:
+                self._backup_state = None
 
     def __repr__(self):
         return f"<Block for {self.addr:#x}, {self.size} bytes>"

@@ -1315,7 +1315,7 @@ class VMDeobfuscation(Analysis):
         with open(pickled_file_name, "wb") as f:
             pickle.dump(self.project.semantically_same_branch_points, f)
 
-        cfg = self._prepare_explored_graph(cfg)
+        cfg = self._prepare_explored_graph(cfg, consume=True)
         pickled_file_name = self.artifacts.path("data_sens_cfg")
         cfg = self.pickle_dump_load_cfg(cfg, pickled_file_name, DUMP)
 
@@ -1477,7 +1477,10 @@ class VMDeobfuscation(Analysis):
                 node.input_state = None
                 node.final_states = None
             node = None  # remove refernce to this node, so gc can collect it
-            new_cfg.graph.clear()
+            if type(new_cfg) is VMCFGModel:
+                new_cfg.discard_nodes()
+            else:
+                new_cfg.graph.clear()
             new_cfg = None
             _return_freed_memory()
             if self._exploration_memo is not None:
@@ -1516,7 +1519,7 @@ class VMDeobfuscation(Analysis):
             with open(pickled_file_name, "wb") as f:
                 pickle.dump(self.project.rep_movsb_addr, f)
 
-            new_cfg = self._prepare_explored_graph(new_cfg)
+            new_cfg = self._prepare_explored_graph(new_cfg, consume=True)
             pickled_file_name = self.artifacts.path(f"{symb_iter}_symbolizer_cfg_pickle")
             new_cfg = self.pickle_dump_load_cfg(new_cfg, pickled_file_name, DUMP)
 
@@ -7620,7 +7623,7 @@ class VMDeobfuscation(Analysis):
 
         return new_model
 
-    def _prepare_explored_graph(self, cfg):
+    def _prepare_explored_graph(self, cfg, *, consume=False):
         """Drop the exploration states and label the edges of the surviving component once per exploration."""
         self.project.kb.cfgs.cfgs = {}
         for node in cfg.graph:
@@ -7628,6 +7631,12 @@ class VMDeobfuscation(Analysis):
             node.final_states = None
 
         model = self.new_model_without_terminator_graph(cfg.graph, self.project, "without_path_terminator")
+        # A checkpoint can hold either the model or the analysis that owns it. Once the new model
+        # owns the blocks, release the private exploration graph before the next pass allocates states.
+        if consume:
+            source = getattr(cfg, "model", cfg)
+            if type(source) is VMCFGModel and source.graph is not model.graph:
+                source.discard_nodes()
         model = self.keep_only_one_graph(model, self.start_addr)
         return self.convert_to_data_sensitive_irsb(model, self.project, None)
 

@@ -1095,6 +1095,10 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         # we save the entry points of loop here, which will be used later
         self._analyze()
         self._initial_state = None
+        # The engine's bound handlers form a cycle. Drop its last step now so that the
+        # input, successors and their shared memory pages can be released with the pass.
+        self._engine.state = None
+        self._engine.successors = None
 
         for node in graph.nodes():
             ## end points which are not reachable are skippe from replacements collections
