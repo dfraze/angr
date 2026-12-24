@@ -19,6 +19,32 @@ test_location = os.path.join(bin_location, "tests")
 
 
 class TestState(unittest.TestCase):
+    def test_copy_preserves_plugin_aliases(self):
+        class Leaf(angr.SimStatePlugin):
+            @angr.SimStatePlugin.memo
+            def copy(self, memo):
+                return Leaf()
+
+        class Parent(angr.SimStatePlugin):
+            def __init__(self, leaf):
+                super().__init__()
+                self.leaf = leaf
+
+            def copy(self, memo):
+                return Parent(self.leaf.copy(memo))
+
+        state = minimal_project("AMD64").factory.blank_state()
+        parent = Parent(Leaf())
+        state.register_plugin("parent_a", parent)
+        state.register_plugin("parent_b", parent)
+        state.register_plugin("leaf", parent.leaf)
+        child = state.copy()
+        assert child.parent_a is child.parent_b
+        assert child.parent_a.leaf is child.leaf
+        assert child.parent_a is not state.parent_a
+        assert child.leaf is not state.leaf
+        assert child.leaf.state._get_strongref() is child
+
     def test_copy_scratch_preserves_execution_context(self):
         state = minimal_project("AMD64").factory.blank_state()
         scratch = state.scratch

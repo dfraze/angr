@@ -107,10 +107,11 @@ class SimStatePlugin:
         def inner(self: Any, memo: dict[int, Any] | None = None) -> S_co:
             if memo is None:
                 memo = {}
-            if id(self) in memo:
-                return memo[id(self)]
+            key = id(self)
+            if key in memo:
+                return memo[key]
             c = f(self, memo)
-            memo[id(self)] = c
+            memo[key] = c
             return c
 
         return cast(_CopyFunc[S_co], inner)

@@ -618,12 +618,14 @@ class SimState[IPTypeConc, IPTypeSym](PluginHub[SimStatePlugin]):
     def _copy_plugins(self):
         memo = {}
         out = {}
-        for n, p in self._active_plugins.items():
-            if id(p) in memo:
-                out[n] = memo[id(p)]
+        for name, plugin in self._active_plugins.items():
+            key = id(plugin)
+            if key in memo:
+                out[name] = memo[key]
             else:
-                out[n] = p.copy(memo)
-                memo[id(p)] = out[n]
+                # Plugins can also be reached through other plugins, and
+                # custom copy methods need not use SimStatePlugin.memo.
+                out[name] = memo[key] = plugin.copy(memo)
 
         return out
 
