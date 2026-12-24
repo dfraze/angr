@@ -436,3 +436,36 @@ fn arithmetic_width_and_zero_errors() {
         }
     }
 }
+
+#[test]
+fn reference_truncation_and_padding() {
+    let mut rng = Rng(0x2d37_f12e_f575_8956);
+    for width in [0, 1, 7, 63, 64, 65, 128, 129, 521] {
+        let m = modulus(width);
+        assert_eq!(BitVec::zeros(width).to_biguint(), BigUint::zero());
+        assert_eq!(BitVec::ones(width).to_biguint(), &m - 1u8);
+        assert_eq!(
+            BitVec::from((u64::MAX, width)).to_biguint(),
+            BigUint::from(u64::MAX) % &m
+        );
+        for n in [
+            BigUint::zero(),
+            BigUint::one(),
+            &m - 1u8,
+            m.clone(),
+            &m + 1u8,
+            &m << 125u32,
+            rand_biguint(&mut rng, width + 257),
+        ] {
+            let lo = &n % &m;
+            let unsigned = BitVec::from((n.clone(), width));
+            assert_eq!(unsigned.len(), width);
+            assert_eq!(unsigned.to_biguint(), lo);
+            let positive = BigInt::from(n);
+            assert_eq!(BitVec::from((positive.clone(), width)), unsigned);
+            let negative = BitVec::from((-positive, width));
+            assert_eq!(negative.len(), width);
+            assert_eq!(negative.to_biguint(), (&m - &lo) % &m);
+        }
+    }
+}

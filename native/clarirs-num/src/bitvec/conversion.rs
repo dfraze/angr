@@ -1,5 +1,5 @@
 use num_bigint::{BigInt, BigUint, Sign};
-use num_traits::{Num, Zero};
+use num_traits::Num;
 use smallvec::SmallVec;
 
 use super::{BitVec, BitVecError};
@@ -8,16 +8,7 @@ impl From<(u64, u32)> for BitVec {
     /// Builds a `BitVec` of `length` bits from `value`, truncating to the low
     /// `length` bits.
     fn from((value, length): (u64, u32)) -> Self {
-        // Truncate the value to fit within the given length.
-        let truncated_value = if length < 64 {
-            value & ((1u64 << length) - 1)
-        } else {
-            value
-        };
-
-        let mut words = SmallVec::new();
-        words.push(truncated_value);
-        BitVec::new(words, length).expect("BitVec::new is infallible")
+        Self::new(SmallVec::from_buf([value]), length).expect("BitVec::new is infallible")
     }
 }
 
@@ -25,15 +16,12 @@ impl From<(BigUint, u32)> for BitVec {
     /// Builds a `BitVec` of `length` bits from `value`, truncating to the low
     /// `length` bits.
     fn from((value, length): (BigUint, u32)) -> Self {
-        let truncated = if value.bits() as u32 > length {
-            value % (BigUint::from(1u8) << length)
-        } else {
-            value
-        };
-
-        // A zero value yields an empty digit list, which `new` pads out.
-        let digits: SmallVec<[u64; 1]> = truncated.iter_u64_digits().collect();
-        BitVec::new(digits, length).expect("BitVec::new is infallible")
+        // Write only the low digits and leave any upper padding zero.
+        let mut words = SmallVec::from_elem(0, length.div_ceil(64) as usize);
+        for (word, digit) in words.iter_mut().zip(value.iter_u64_digits()) {
+            *word = digit;
+        }
+        Self::new(words, length).expect("BitVec::new is infallible")
     }
 }
 
@@ -41,20 +29,14 @@ impl From<(BigInt, u32)> for BitVec {
     /// Builds a `BitVec` of `length` bits from a signed `value`, using two's
     /// complement and truncating to `length` bits.
     fn from((value, length): (BigInt, u32)) -> Self {
-        let big_uint = if value.sign() == Sign::Minus {
-            // For negative values, compute 2's complement: 2^length - (|value| % 2^length)
-            let modulus = BigUint::from(1u8) << length;
-            let truncated_magnitude = value.magnitude() % &modulus;
-            if truncated_magnitude.is_zero() {
-                BigUint::zero()
-            } else {
-                &modulus - truncated_magnitude
-            }
+        let (sign, magnitude) = value.into_parts();
+        let bits = Self::from((magnitude, length));
+        if sign == Sign::Minus {
+            // Fixed-width negation also handles multiples of 2^length.
+            (-bits).expect("BitVec negation is infallible")
         } else {
-            // For positive values, truncate the magnitude
-            value.magnitude() % (BigUint::from(1u8) << length)
-        };
-        BitVec::from((big_uint, length))
+            bits
+        }
     }
 }
 

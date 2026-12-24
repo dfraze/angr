@@ -360,19 +360,17 @@ impl BitVec {
         }
     }
 
-    // Creates and returns a BitVec with these zero-filled words.
     pub fn zeros(length: u32) -> BitVec {
-        let mut words = SmallVec::new();
-        let num_words = (length as usize).div_ceil(64); // Number of 64-bit words
-        for _ in 0..num_words {
-            words.push(0);
-        }
-        BitVec::new(words, length).expect("BitVec::new should never fail in zeros()")
+        Self::filled(length, 0)
     }
 
-    // Creates and returns a BitVec with these one-filled words.
     pub fn ones(length: u32) -> BitVec {
-        BitVec::from(((BigUint::one() << length) - 1u8, length))
+        Self::filled(length, u64::MAX)
+    }
+
+    fn filled(length: u32, word: u64) -> BitVec {
+        let words = SmallVec::from_elem(word, length.div_ceil(64) as usize);
+        Self::new(words, length).expect("BitVec::new is infallible")
     }
 }
 
