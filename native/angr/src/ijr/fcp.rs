@@ -1,9 +1,9 @@
 //! `FastConstantPropagation` (angr/analyses/fcp/fcp.py) over the Rust VEX view, with the same replacements.
 //!
-//! Python values map to `Val`: ints are [`U256`], `SpOffset` is `Val::Sp`, and everything else that is not
-//! None (the `SV` a stack load returns, float constants) is `Val::Opaque`. The replacement table is keyed like the
-//! Python one: `CodeLocation(block.addr, stmt_idx, ins_addr)` -> `{VEXTmp | VEXReg: int}`, insertion-ordered,
-//! last write wins.
+//! Python integers map to [`U256`] and `SpOffset` to `Val::Sp`. All other non-None values, including
+//! stack-load `SV` objects and float constants, map to `Val::Opaque`. As in Python, the replacement
+//! table maps `CodeLocation(block.addr, stmt_idx, ins_addr)` to `{VEXTmp | VEXReg: int}` in insertion
+//! order, with the last write winning.
 
 use std::rc::Rc;
 
@@ -578,7 +578,7 @@ pub fn run_fcp(
             Some(v) => v.bind(py).is_truthy()?,
             None => false,
         };
-        let g = rec.graph.bind(py).shared()?;
+        let g = rec.graph.try_borrow(py)?;
         let Some(start) = g.get_startpoint() else {
             return Ok(Err("no_startpoint"));
         };

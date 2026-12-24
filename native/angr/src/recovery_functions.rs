@@ -8,23 +8,30 @@
 //! Every mutating call replicates one of the `Function` mutators (`register`, `transit_to`, `call_to`, ...) on
 //! the graph and records a log entry so the Python view can update its networkx mirrors incrementally.
 
+mod calls;
+mod recipe;
+use crate::shared_borrow::SharedBorrow;
+use calls::ScanCalls;
+use recipe::Recipe;
+pub(crate) use recipe::Step;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use indexmap::IndexMap;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::cfg::jobs::ScanAddresses;
 use crate::function_core::{ChangeCursor, ChangeLog, FunctionIndex, NetChanges};
 use crate::function_graph::{
     EdgeKind, EndpointKind, FunctionGraph, NodeKind, PRESENT_CONFIRMED, PRESENT_INS_ADDR,
     PRESENT_OUTSIDE, PRESENT_STMT_IDX, PRESENT_TYPE, SiteKind,
 };
 use crate::ordered_map::OrderedMap;
-use crate::shared_borrow::SharedBorrow;
 
 /// Log entry ops; the view replays them onto its networkx mirrors.
 pub const LOG_REGISTER: u8 = 0;
@@ -42,7 +49,6 @@ pub const CG_CALL: u8 = 0;
 pub const CG_FAKERET: u8 = 1;
 pub const CG_TRANSITION: u8 = 2;
 pub const CG_EXCEPTION: u8 = 3;
-/// An edge without a type.
 pub const CG_NONE: u8 = 4;
 
 /// `(kind, addr, size, thumb)`: the identity of a CodeNode without the object.
@@ -50,6 +56,7 @@ pub type NodeSpec = (NodeKind, u64, u32, bool);
 
 /// The `Function.info` key that tells whether a function uses the x87 register stack.
 pub const X87_INFO_KEY: &str = "uses_x87_stack";
+pub(crate) const BP_INFO_KEY: &str = "bp_as_gpr";
 
 /// A JSON-able `Function.info` value; the typed variants are what the scan reads from Rust.
 #[derive(Clone)]
@@ -88,182 +95,280 @@ impl InfoValue {
     }
 }
 
-/// `Function.info` of a scan-time function: a few keys in insertion order. Most functions only have the x87 key,
-/// so the keys are scanned and that key is not allocated.
+type Metadata = IndexMap<String, InfoValue>;
+
+/// Most functions have only the x87 and base pointer flags. Use shared
+/// immutable defaults until a caller asks for mutable metadata or a
+/// view. Both cases use the same allocation for all uncommon fields.
 #[derive(Default)]
-pub struct InfoMap(Vec<(Cow<'static, str>, InfoValue)>);
+enum RecordInfo {
+    #[default]
+    Empty,
+    X86 {
+        x87: bool,
+        bp: Option<bool>,
+    },
+    Owned(Box<ViewFields>),
+}
 
-impl InfoMap {
-    fn with_capacity(n: usize) -> Self {
-        InfoMap(Vec::with_capacity(n))
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn get(&self, key: &str) -> Option<&InfoValue> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    }
-
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
-    }
-
-    /// Sets a key. An existing key keeps its position.
-    pub fn insert(&mut self, key: &str, value: InfoValue) {
-        if let Some(entry) = self.0.iter_mut().find(|(k, _)| k == key) {
-            entry.1 = value;
-            return;
+impl RecordInfo {
+    fn read(&self) -> &Metadata {
+        use std::sync::LazyLock;
+        static EMPTY: LazyLock<Metadata> = LazyLock::new(IndexMap::new);
+        // The scanner records x87 first, followed by the frame check.
+        static X86: LazyLock<[[Metadata; 3]; 2]> = LazyLock::new(|| {
+            [false, true].map(|x87| {
+                [None, Some(false), Some(true)].map(|bp| {
+                    let mut m = Metadata::from([(X87_INFO_KEY.to_owned(), InfoValue::Bool(x87))]);
+                    if let Some(b) = bp {
+                        m.insert(BP_INFO_KEY.to_owned(), InfoValue::Bool(b));
+                    }
+                    m
+                })
+            })
+        });
+        match self {
+            Self::Empty => &EMPTY,
+            Self::X86 { x87, bp } => &X86[*x87 as usize][bp.map_or(0, |b| 1 + b as usize)],
+            Self::Owned(view) => &view.info,
         }
-        let key = if key == X87_INFO_KEY {
-            Cow::Borrowed(X87_INFO_KEY)
-        } else {
-            Cow::Owned(key.to_owned())
+    }
+
+    fn write(&mut self) -> &mut Metadata {
+        &mut self.view_mut().info
+    }
+
+    fn view(&self) -> Option<&ViewFields> {
+        match self {
+            Self::Owned(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn view_mut(&mut self) -> &mut ViewFields {
+        if !matches!(self, Self::Owned(_)) {
+            *self = Self::Owned(Box::new(ViewFields {
+                info: self.read().clone(),
+                ..ViewFields::default()
+            }));
+        }
+        let Self::Owned(view) = self else {
+            unreachable!()
         };
-        self.0.push((key, value));
+        view
+    }
+}
+
+/// Views need names and mutation history. The scanner normally only reads
+/// status, graph and metadata, so avoid storing three empty vectors per head.
+#[derive(Default)]
+struct ViewFields {
+    info: Metadata,
+    /// Bumped on every graph mutation made through the store. A pending
+    /// private graph counts its own generations during replay.
+    generation: u64,
+    name: String,
+    previous_names: Vec<String>,
+    log: Option<Vec<(u8, u32, u32)>>,
+}
+
+// A plain scan-time graph has no Python aliases until graph() publishes
+// the first view. Work on it as a Rust value in the meantime. Imported
+// graphs and previously observed graphs always retain their object identity.
+pub(crate) enum ScanGraph {
+    // Ordinary functions keep the register/return summary next to
+    // their fields. Only the variable-length edits need an allocation.
+    Private(Recipe),
+    Shared(Py<FunctionGraph>),
+}
+
+use crate::function_graph::{GraphRef, ReadGraph, WriteGraph};
+
+impl ScanGraph {
+    pub(crate) fn try_borrow<'a>(&'a self, py: Python<'a>) -> PyResult<ReadGraph<'a>> {
+        Ok(match self {
+            Self::Private(g) => GraphRef::Private(&g.read().0),
+            Self::Shared(g) => GraphRef::Shared(g.bind(py).try_borrow()?),
+        })
     }
 
-    pub fn shift_remove(&mut self, key: &str) -> Option<InfoValue> {
-        let pos = self.0.iter().position(|(k, _)| k == key)?;
-        Some(self.0.remove(pos).1)
+    pub(crate) fn borrow<'a>(&'a self, py: Python<'a>) -> ReadGraph<'a> {
+        self.try_borrow(py).expect("graph already borrowed mutably")
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &InfoValue)> {
-        self.0.iter().map(|(k, v)| (k.as_ref(), v))
+    pub(crate) fn try_borrow_mut<'a>(&'a mut self, py: Python<'a>) -> PyResult<WriteGraph<'a>> {
+        Ok(match self {
+            Self::Private(g) => GraphRef::Private(g.write()),
+            Self::Shared(g) => GraphRef::Shared(g.bind(py).try_borrow_mut()?),
+        })
+    }
+
+    pub(crate) fn publish(&mut self, py: Python<'_>, addr: u64) -> PyResult<Py<FunctionGraph>> {
+        match self {
+            Self::Shared(g) => Ok(g.clone_ref(py)),
+            Self::Private(g) => {
+                let obj = FunctionGraph::untracked(py, FunctionGraph::new(addr))?;
+                std::mem::swap(&mut *obj.borrow_mut(py), g.write());
+                *self = Self::Shared(obj.clone_ref(py));
+                Ok(obj)
+            }
+        }
     }
 }
 
 pub struct FuncRecord {
-    pub name: String,
+    fields: FuncFields,
+    pub(crate) graph: ScanGraph,
+}
+
+impl std::ops::Deref for FuncRecord {
+    type Target = FuncFields;
+    fn deref(&self) -> &FuncFields {
+        &self.fields
+    }
+}
+
+impl std::ops::DerefMut for FuncRecord {
+    fn deref_mut(&mut self) -> &mut FuncFields {
+        &mut self.fields
+    }
+}
+
+pub struct FuncFields {
+    /// Independent of is_default_name, which views can change on its own.
+    implicit_name: bool,
     pub is_default_name: bool,
-    pub previous_names: Vec<String>,
-    /// Shared by the functions of a binary.
     pub binary_name: Option<Arc<str>>,
     pub is_syscall: bool,
     pub is_simprocedure: bool,
     pub is_plt: bool,
     pub is_alignment: bool,
     pub returning: Option<bool>,
-    pub info: InfoMap,
-    pub graph: Py<FunctionGraph>,
-    /// Bumped on every graph mutation made through the store.
-    pub generation: u64,
-    /// Mutations since the view last drained them; only kept while `log_enabled`.
-    pub log: Vec<(u8, u32, u32)>,
-    pub log_enabled: bool,
+    // Only a hint for repeated calls. The entry node is independently
+    // owned by the paged CFG and its local ID can be reused.
+    pub(crate) entry_local: u32,
+    info: RecordInfo,
 }
 
 impl FuncRecord {
-    fn new(graph: Py<FunctionGraph>) -> Self {
-        FuncRecord {
-            name: String::new(),
-            is_default_name: false,
-            previous_names: Vec::new(),
-            binary_name: None,
-            is_syscall: false,
-            is_simprocedure: false,
-            is_plt: false,
-            is_alignment: false,
-            returning: None,
-            info: InfoMap::default(),
+    fn new(graph: ScanGraph) -> Self {
+        Self {
             graph,
-            generation: 0,
-            log: Vec::new(),
-            log_enabled: false,
+            fields: FuncFields {
+                implicit_name: false,
+                is_default_name: false,
+                binary_name: None,
+                is_syscall: false,
+                is_simprocedure: false,
+                is_plt: false,
+                is_alignment: false,
+                returning: None,
+                entry_local: u32::MAX,
+                info: RecordInfo::default(),
+            },
         }
     }
 
-    fn add_x87_node(&mut self, uses_x87_stack: Option<bool>) {
-        let info = &mut self.info;
-        if uses_x87_stack != Some(false) {
-            if !matches!(info.get(X87_INFO_KEY), Some(InfoValue::Bool(true))) {
-                info.insert(X87_INFO_KEY, InfoValue::Bool(true));
+    pub(crate) fn ops<'a>(&'a mut self, py: Python<'a>) -> PyResult<FuncOps<'a>> {
+        Ok(FuncOps {
+            rec: &mut self.fields,
+            g: self.graph.try_borrow_mut(py)?,
+        })
+    }
+}
+
+impl FuncFields {
+    fn view_mut(&mut self) -> &mut ViewFields {
+        self.info.view_mut()
+    }
+
+    pub(crate) fn name(&self, addr: u64) -> Cow<'_, str> {
+        if self.implicit_name {
+            Cow::Owned(format!("sub_{addr:x}"))
+        } else {
+            Cow::Borrowed(self.info.view().map_or("", |v| v.name.as_str()))
+        }
+    }
+
+    pub(crate) fn previous_names(&self) -> &[String] {
+        self.info
+            .view()
+            .map_or(&[], |v| v.previous_names.as_slice())
+    }
+
+    fn disable_log(&mut self) {
+        if let RecordInfo::Owned(v) = &mut self.info {
+            v.log = None;
+        }
+    }
+
+    pub(crate) fn info(&self) -> &Metadata {
+        self.info.read()
+    }
+
+    // The scan asks about the same few fields on every frame and
+    // call. Only user-supplied metadata needs a dictionary lookup.
+    pub(crate) fn info_contains(&self, key: &str) -> bool {
+        match &self.info {
+            RecordInfo::Empty => false,
+            RecordInfo::X86 { bp, .. } => {
+                key == X87_INFO_KEY || (key == BP_INFO_KEY && bp.is_some())
             }
-        } else if !info.contains_key(X87_INFO_KEY) {
-            info.insert(X87_INFO_KEY, InfoValue::Bool(false));
+            RecordInfo::Owned(view) => view.info.contains_key(key),
         }
     }
 
-    fn log(&mut self, op: u8, a: u32, b: u32) {
-        self.generation += 1;
-        if self.log_enabled {
-            self.log.push((op, a, b));
+    pub(crate) fn set_bp_as_gpr(&mut self, value: bool) {
+        if let RecordInfo::X86 { bp, .. } = &mut self.info {
+            *bp = Some(value);
+        } else {
+            self.info
+                .write()
+                .insert(BP_INFO_KEY.to_owned(), InfoValue::Bool(value));
         }
     }
-}
 
-/// The function records by address. The addresses are also kept in order.
-#[derive(Default)]
-pub struct FuncMap {
-    recs: FxHashMap<u64, Box<FuncRecord>>,
-    order: BTreeSet<u64>,
-}
-
-impl FuncMap {
-    pub fn get(&self, addr: &u64) -> Option<&FuncRecord> {
-        self.recs.get(addr).map(|r| &**r)
+    /// When copying into rebuilt functions x87 is recomputed from CFG nodes.
+    pub(crate) fn only_base_pointer(&self) -> Option<bool> {
+        match &self.info {
+            RecordInfo::X86 { bp, .. } => *bp,
+            // Publishing a name or view also promotes the inline flags
+            // to a map. A lone frame flag after discarding the old x87
+            // fields must still use the shared immutable combination.
+            RecordInfo::Owned(view) => {
+                let InfoValue::Bool(bp) = view.info.get(BP_INFO_KEY)? else {
+                    return None;
+                };
+                view.info
+                    .keys()
+                    .all(|k| matches!(k.as_str(), BP_INFO_KEY | X87_INFO_KEY | "x87_ret_ftops"))
+                    .then_some(*bp)
+            }
+            RecordInfo::Empty => None,
+        }
     }
 
-    pub fn get_mut(&mut self, addr: &u64) -> Option<&mut FuncRecord> {
-        self.recs.get_mut(addr).map(|r| &mut **r)
-    }
-
-    pub fn contains_key(&self, addr: &u64) -> bool {
-        self.recs.contains_key(addr)
-    }
-
-    pub fn insert(&mut self, addr: u64, rec: FuncRecord) {
-        self.recs.insert(addr, Box::new(rec));
-        self.order.insert(addr);
-    }
-
-    pub fn remove(&mut self, addr: &u64) -> Option<FuncRecord> {
-        let rec = self.recs.remove(addr)?;
-        self.order.remove(addr);
-        Some(*rec)
-    }
-
-    pub fn len(&self) -> usize {
-        self.recs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.recs.is_empty()
-    }
-
-    /// The addresses in ascending order.
-    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &u64> {
-        self.order.iter()
-    }
-
-    /// The addresses of a range in ascending order.
-    pub fn range_keys(
-        &self,
-        range: impl std::ops::RangeBounds<u64>,
-    ) -> impl DoubleEndedIterator<Item = u64> {
-        self.order.range(range).copied()
-    }
-
-    /// The records in ascending order of their addresses.
-    pub fn iter(&self) -> impl Iterator<Item = (&u64, &FuncRecord)> {
-        self.order.iter().map(|a| (a, &*self.recs[a]))
-    }
-
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut FuncRecord> {
-        self.recs.values_mut().map(|r| &mut **r)
-    }
-}
-
-impl std::ops::Index<&u64> for FuncMap {
-    type Output = FuncRecord;
-
-    fn index(&self, addr: &u64) -> &FuncRecord {
-        &self.recs[addr]
+    pub(crate) fn add_x87_node(&mut self, uses_x87_stack: Option<bool>) {
+        let uses = uses_x87_stack != Some(false);
+        match &mut self.info {
+            RecordInfo::Empty => {
+                self.info = RecordInfo::X86 {
+                    x87: uses,
+                    bp: None,
+                }
+            }
+            RecordInfo::X86 { x87, .. } => *x87 |= uses,
+            RecordInfo::Owned(view) => {
+                let info = &mut view.info;
+                if uses {
+                    if !matches!(info.get(X87_INFO_KEY), Some(InfoValue::Bool(true))) {
+                        info.insert(X87_INFO_KEY.to_owned(), InfoValue::Bool(true));
+                    }
+                } else if !info.contains_key(X87_INFO_KEY) {
+                    info.insert(X87_INFO_KEY.to_owned(), InfoValue::Bool(false));
+                }
+            }
+        }
     }
 }
 
@@ -358,6 +463,8 @@ impl EdgeTypes {
 /// The neighbors of a callgraph node on one side, in insertion order, each with a value.
 #[derive(Clone)]
 enum Adjacency<V> {
+    // Leaves need no allocation. Preserve insertion order on promotion.
+    One(u64, V),
     Small(Vec<(u64, V)>),
     Hub(Box<OrderedMap<u64, V>>),
 }
@@ -371,6 +478,7 @@ impl<V> Default for Adjacency<V> {
 impl<V: Default> Adjacency<V> {
     fn len(&self) -> usize {
         match self {
+            Adjacency::One(..) => 1,
             Adjacency::Small(items) => items.len(),
             Adjacency::Hub(map) => map.len(),
         }
@@ -378,6 +486,7 @@ impl<V: Default> Adjacency<V> {
 
     fn get(&self, n: u64) -> Option<&V> {
         match self {
+            Adjacency::One(k, v) => (*k == n).then_some(v),
             Adjacency::Small(items) => items.iter().find(|(k, _)| *k == n).map(|(_, v)| v),
             Adjacency::Hub(map) => map.get(&n),
         }
@@ -385,6 +494,7 @@ impl<V: Default> Adjacency<V> {
 
     fn get_mut(&mut self, n: u64) -> Option<&mut V> {
         match self {
+            Adjacency::One(k, v) => (*k == n).then_some(v),
             Adjacency::Small(items) => items.iter_mut().find(|(k, _)| *k == n).map(|(_, v)| v),
             Adjacency::Hub(map) => map.get_mut(&n),
         }
@@ -397,6 +507,15 @@ impl<V: Default> Adjacency<V> {
     /// The value of `n`. A missing neighbor is added at the end with the default value first.
     fn get_or_insert_default(&mut self, n: u64) -> &mut V {
         if let Adjacency::Small(items) = self
+            && items.is_empty()
+            && items.capacity() == 0
+        {
+            *self = Adjacency::One(n, V::default());
+        } else if let Adjacency::One(k, v) = self
+            && *k != n
+        {
+            *self = Adjacency::Small(vec![(*k, std::mem::take(v)), (n, V::default())]);
+        } else if let Adjacency::Small(items) = self
             && items.len() >= CG_HUB_MIN_LEN
         {
             let mut map = OrderedMap::new();
@@ -406,6 +525,7 @@ impl<V: Default> Adjacency<V> {
             *self = Adjacency::Hub(Box::new(map));
         }
         match self {
+            Adjacency::One(_, v) => v,
             Adjacency::Small(items) => {
                 let i = match items.iter().position(|(k, _)| *k == n) {
                     Some(i) => i,
@@ -426,6 +546,14 @@ impl<V: Default> Adjacency<V> {
     /// Removes `n` and keeps the order of the remaining neighbors.
     fn shift_remove(&mut self, n: u64) -> Option<V> {
         match self {
+            Adjacency::One(k, v) => {
+                if *k != n {
+                    return None;
+                }
+                let value = std::mem::take(v);
+                *self = Self::default();
+                Some(value)
+            }
             Adjacency::Small(items) => {
                 let i = items.iter().position(|(k, _)| *k == n)?;
                 Some(items.remove(i).1)
@@ -436,6 +564,7 @@ impl<V: Default> Adjacency<V> {
 
     fn for_each(&self, mut f: impl FnMut(u64, &V)) {
         match self {
+            Adjacency::One(k, v) => f(*k, v),
             Adjacency::Small(items) => {
                 for (k, v) in items {
                     f(*k, v);
@@ -457,6 +586,7 @@ impl<V: Default> Adjacency<V> {
 
     fn shrink(&mut self) {
         match self {
+            Adjacency::One(..) => {}
             Adjacency::Small(items) => items.shrink_to_fit(),
             Adjacency::Hub(map) => map.shrink_to_fit(),
         }
@@ -475,6 +605,41 @@ struct CallGraphNode {
 #[derive(Clone, Default)]
 pub struct CallGraph {
     nodes: OrderedMap<u64, CallGraphNode>,
+}
+
+impl CallGraph {
+    pub(crate) fn reserve(&mut self, count: usize) {
+        self.nodes.reserve(count);
+    }
+    pub(crate) fn add_node_at(&mut self, n: u64, position: usize) {
+        self.nodes.get_or_insert_at(n, position);
+    }
+    pub(crate) fn add_edge_at(&mut self, u: u64, v: u64, ty: u8, src: usize, dst: usize) -> bool {
+        self.add_node_at(u, src);
+        self.add_node_at(v, dst);
+        let types = self
+            .nodes
+            .get_mut(&u)
+            .unwrap()
+            .succ
+            .get_or_insert_default(v);
+        if types.as_slice().contains(&ty) {
+            return false;
+        }
+        types.push(ty);
+        self.nodes
+            .get_mut(&v)
+            .unwrap()
+            .pred
+            .get_or_insert_default(u);
+        true
+    }
+
+    pub(crate) fn for_each_predecessor(&self, addr: u64, mut visit: impl FnMut(u64)) {
+        if let Some(node) = self.nodes.get(&addr) {
+            node.pred.for_each(|n, _| visit(n));
+        }
+    }
 }
 
 impl CallGraph {
@@ -629,24 +794,7 @@ impl CallGraph {
     /// Adds the edge unless an edge of the same type exists (what `FunctionManager._add_*` check first).
     #[pyo3(name = "add_edge_once")]
     pub fn add_edge(&mut self, u: u64, v: u64, ty: u8) -> bool {
-        self.add_node(u);
-        self.add_node(v);
-        let types = self
-            .nodes
-            .get_mut(&u)
-            .unwrap()
-            .succ
-            .get_or_insert_default(v);
-        if types.as_slice().contains(&ty) {
-            return false;
-        }
-        types.push(ty);
-        self.nodes
-            .get_mut(&v)
-            .unwrap()
-            .pred
-            .get_or_insert_default(u);
-        true
+        self.add_edge_at(u, v, ty, usize::MAX, usize::MAX)
     }
 
     /// networkx `add_edge`: adds another edge between the two nodes. Returns its key.
@@ -723,6 +871,38 @@ impl CallGraph {
                 .for_each(|_, types| count += types.as_slice().len());
         }
         count
+    }
+
+    /// Visit each caller once in the same order as the final Python
+    /// fake-return pass (sorted callees, per-callee set of predecessors).
+    fn nonreturning_callers(
+        &self,
+        index: &crate::function_core::FunctionIndex,
+    ) -> PyResult<Vec<u64>> {
+        use crate::cfg::jobs::{cpython_set_order, py_hash_u64};
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut result = Vec::new();
+        let mut callers = Vec::new();
+        for addr in index.nonreturning_addrs() {
+            callers.clear();
+            callers.extend(self.predecessors(addr)?.into_iter().filter(|&p| p != addr));
+            let mut visit = |caller| {
+                if seen.insert(caller) && index.contains_addr(caller) {
+                    result.push(caller);
+                }
+            };
+            match callers.as_slice() {
+                [] => (),
+                &[only] => visit(only),
+                _ => {
+                    let hashes: Vec<_> = callers.iter().copied().map(py_hash_u64).collect();
+                    for i in cpython_set_order(&hashes) {
+                        visit(callers[i]);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn predecessors(&self, n: u64) -> PyResult<Vec<u64>> {
@@ -814,56 +994,168 @@ impl CallGraph {
         if !node_d.is_empty() {
             return Err(PyValueError::new_err("the graph is not empty"));
         }
-        let mut succ_of: FxHashMap<u64, Bound<'_, PyDict>> = FxHashMap::default();
-        let mut pred_of: FxHashMap<u64, Bound<'_, PyDict>> = FxHashMap::default();
-        for n in self.nodes.keys() {
-            node_d.set_item(n, PyDict::new(py))?;
-            let s = PyDict::new(py);
-            let p = PyDict::new(py);
-            succ_d.set_item(n, &s)?;
-            pred_d.set_item(n, &p)?;
-            succ_of.insert(*n, s);
-            pred_of.insert(*n, p);
+        let types = [CG_CALL, CG_FAKERET, CG_TRANSITION, CG_EXCEPTION]
+            .map(|kind| pyo3::types::PyString::intern(py, cg_type_name(kind).unwrap()));
+        // Reuse a single Python integer per address. The successor dictionary
+        // already indexes each edge, including parallel edges.
+        let mut nodes = FxHashMap::default();
+        nodes.reserve(self.nodes.len());
+        for &n in self.nodes.keys() {
+            let addr = n.into_pyobject(py)?;
+            node_d.set_item(&addr, PyDict::new(py))?;
+            let succ = PyDict::new(py);
+            let pred = PyDict::new(py);
+            succ_d.set_item(&addr, &succ)?;
+            pred_d.set_item(&addr, &pred)?;
+            nodes.insert(n, (addr, succ, pred));
         }
-        let mut keydicts: FxHashMap<(u64, u64), Bound<'_, PyDict>> = FxHashMap::default();
         for (u, node) in self.nodes.iter() {
             for v in node.succ.keys() {
                 let keydict = PyDict::new(py);
                 for (i, &t) in self.types_of(*u, v).iter().enumerate() {
                     let data = PyDict::new(py);
-                    if let Some(name) = cg_type_name(t) {
-                        data.set_item("type", name)?;
+                    if let Some(name) = types.get(t as usize) {
+                        data.set_item(pyo3::intern!(py, "type"), name)?;
                     }
                     keydict.set_item(i, data)?;
                 }
-                succ_of[u].set_item(v, &keydict)?;
-                keydicts.insert((*u, v), keydict);
+                nodes[u].1.set_item(&nodes[&v].0, keydict)?;
             }
         }
         for (v, node) in self.nodes.iter() {
+            let (dst, _, pred) = &nodes[v];
             for u in node.pred.keys() {
-                pred_of[v].set_item(u, &keydicts[&(u, *v)])?;
+                let (src, succ, _) = &nodes[&u];
+                let keydict = succ.get_item(dst)?.expect("predecessor has a successor");
+                pred.set_item(src, keydict)?;
             }
         }
         Ok(())
     }
 }
 
+/// Four packed positions per 64 code bytes cover most function
+/// addresses. Only outliers and further collisions use the sparse
+/// map. The scanner and final builder maintain independent orders.
+#[derive(Clone, Default)]
+pub(crate) struct FunctionSlots {
+    base: u64,
+    groups: Vec<[u32; 4]>,
+    overflow: FxHashMap<u64, usize>,
+}
+
+impl FunctionSlots {
+    const BITS: u32 = 6;
+    const MASK: u32 = (1 << Self::BITS) - 1;
+
+    fn new(base: u64, len: usize) -> Self {
+        Self {
+            base,
+            overflow: FxHashMap::default(),
+            groups: vec![[0; 4]; len.div_ceil(1 << Self::BITS)],
+        }
+    }
+
+    fn location(&self, addr: u64) -> (usize, u32) {
+        let d = addr.wrapping_sub(self.base);
+        (
+            usize::try_from(d >> Self::BITS).unwrap_or(usize::MAX),
+            d as u32 & Self::MASK,
+        )
+    }
+
+    // Nonempty positions always have a positive high part. Mark a
+    // group as sparse by storing a tag with no position in lane 0.
+    // This makes every negative lookup in a normal group definitive.
+    const SPARSE: u32 = 1;
+
+    pub(crate) fn record(&mut self, addr: u64, i: usize) {
+        let (index, tag) = self.location(addr);
+        if let Some(group) = self.groups.get_mut(index)
+            && group[0] != Self::SPARSE
+        {
+            if i < (u32::MAX >> Self::BITS) as usize
+                && let Some(slot) = group
+                    .iter_mut()
+                    .find(|x| **x == 0 || **x & Self::MASK == tag)
+            {
+                *slot = ((i as u32 + 1) << Self::BITS) | tag;
+                return;
+            }
+            // Move the entire group once. It stays sparse even if its
+            // population drops during overlap removal.
+            let base = addr.wrapping_sub(u64::from(tag));
+            for &word in group.iter().take_while(|x| **x != 0) {
+                self.overflow.insert(
+                    base.wrapping_add(u64::from(word & Self::MASK)),
+                    ((word >> Self::BITS) - 1) as usize,
+                );
+            }
+            *group = [Self::SPARSE, 0, 0, 0];
+        }
+        self.overflow.insert(addr, i);
+    }
+
+    fn remove(&mut self, addr: u64) {
+        let (index, tag) = self.location(addr);
+        if let Some(group) = self.groups.get_mut(index)
+            && group[0] != Self::SPARSE
+        {
+            if let Some(i) = group.iter().position(|&x| x != 0 && x & Self::MASK == tag) {
+                group[i..].rotate_left(1);
+                group[3] = 0;
+            }
+        } else {
+            self.overflow.remove(&addr);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, addr: u64) -> Option<usize> {
+        let (index, tag) = self.location(addr);
+        if let Some(group) = self.groups.get(index)
+            && group[0] != Self::SPARSE
+        {
+            // Zero denotes an empty lane, even for tag zero. At most
+            // one lane can contribute a nonzero position.
+            let lanes = group.map(|x| {
+                if x & Self::MASK == tag {
+                    x >> Self::BITS
+                } else {
+                    0
+                }
+            });
+            let hit = lanes.into_iter().fold(0, |a, b| a | b);
+            return (hit as usize).checked_sub(1);
+        }
+        self.overflow.get(&addr).copied()
+    }
+}
+
 #[pyclass(module = "angr.rustylib.recovery_functions")]
 pub struct RecoveryFunctions {
-    pub funcs: FuncMap,
-    pub nonreturning: BTreeSet<u64>,
-    pub unknown_returning: BTreeSet<u64>,
-    pub callgraph: CallGraph,
+    // Keep the insertion order separate so address-only passes can
+    // scan contiguous keys without reading the large graph histories.
+    pub(crate) funcs: Vec<FuncRecord>,
+    keys: Vec<u64>,
+    /// Dense scans only need the bitmap for short lookaheads. Bulk build
+    /// the ordered index on its first read, then maintain it incrementally.
+    addresses: OnceLock<BTreeSet<u64>>,
+    // A callback can change the scan-time function set, even while
+    // the function builder has workers reading a snapshot of its keys.
+    pub(crate) head_revision: u64,
+    /// Scan-time accelerator for short lookaheads within dense executable code.
+    heads: Option<ScanAddresses>,
+    head_slots: FunctionSlots,
+    nonreturning: FxHashSet<u64>,
+    pub callgraph: ScanCalls,
     /// `factory(addr, syscall)` creates a missing function (and its record) on the Python side.
     pub factory: Option<Py<PyAny>>,
     /// Lets the store create a missing function by itself when nothing but its address determines its record.
     pub plain: Option<PlainFactory>,
     /// Opt-in log of function additions and removals.
     pub changes: ChangeLog,
-    /// The binary name that was set last.
     last_binary_name: Option<Arc<str>>,
-    /// How often creating a missing function ran Python code.
     python_calls: AtomicU64,
 }
 
@@ -888,13 +1180,33 @@ fn delta_of(spec: NodeSpec) -> i32 {
     }
 }
 
-/// Graph mutators replicating the `Function` methods; each logs onto the record.
-pub(crate) struct FuncOps<'a> {
-    pub(crate) rec: &'a mut FuncRecord,
-    pub(crate) g: PyRefMut<'a, FunctionGraph>,
+/// Only scan-time function views observe individual graph mutations.
+/// The reconstruction pass publishes its graphs once they are complete.
+pub(crate) trait MutationLog {
+    fn log(&mut self, op: u8, a: u32, b: u32);
 }
 
-impl FuncOps<'_> {
+impl MutationLog for FuncFields {
+    fn log(&mut self, op: u8, a: u32, b: u32) {
+        let view = self.view_mut();
+        view.generation += 1;
+        if let Some(log) = &mut view.log {
+            log.push((op, a, b));
+        }
+    }
+}
+
+impl MutationLog for () {
+    fn log(&mut self, _op: u8, _a: u32, _b: u32) {}
+}
+
+/// Graph mutators replicating the `Function` methods.
+pub(crate) struct FuncOps<'a, G = WriteGraph<'a>, R = FuncFields> {
+    pub(crate) rec: &'a mut R,
+    pub(crate) g: G,
+}
+
+impl<G: std::ops::DerefMut<Target = FunctionGraph>, R: MutationLog> FuncOps<'_, G, R> {
     /// `Function.register`
     pub(crate) fn register(&mut self, is_local: bool, spec: NodeSpec) -> u32 {
         let (kind, addr, size, thumb) = spec;
@@ -963,6 +1275,20 @@ impl FuncOps<'_> {
     ) {
         let src = self.register(true, from);
         let dst = to.map(|t| self.register(!outside, t));
+        self.transit_registered(src, dst, outside, ins_addr, stmt_idx, is_exception);
+    }
+
+    /// Ordered registration and edge creation are distinct operations.
+    /// A private walk can reuse its own local IDs for the latter.
+    pub(crate) fn transit_registered(
+        &mut self,
+        src: u32,
+        dst: Option<u32>,
+        outside: bool,
+        ins_addr: Option<u64>,
+        stmt_idx: Option<i64>,
+        is_exception: bool,
+    ) {
         if outside {
             let _ = self.g.add_site(src, SiteKind::Jumpout);
         }
@@ -1006,6 +1332,23 @@ impl FuncOps<'_> {
         syscall: bool,
     ) {
         let src = self.register(true, from);
+        self.call_registered(src, to_func, stmt_idx, ins_addr, syscall);
+        if let Some(ret) = ret
+            && !syscall
+        {
+            self.register(!return_to_outside, ret);
+            self.fakeret_to(from, ret, None, return_to_outside);
+        }
+    }
+
+    pub(crate) fn call_registered(
+        &mut self,
+        src: u32,
+        to_func: NodeSpec,
+        stmt_idx: Option<i64>,
+        ins_addr: Option<u64>,
+        syscall: bool,
+    ) {
         let dst = self.graph_node(to_func);
         let kind = if syscall {
             EdgeKind::Syscall
@@ -1022,12 +1365,6 @@ impl FuncOps<'_> {
             stmt_idx,
             false,
         );
-        if let Some(ret) = ret
-            && !syscall
-        {
-            self.register(!return_to_outside, ret);
-            self.fakeret_to(from, ret, None, return_to_outside);
-        }
     }
 
     /// `Function.fakeret_to`
@@ -1044,6 +1381,16 @@ impl FuncOps<'_> {
         } else {
             self.graph_node(to)
         };
+        self.fakeret_registered(src, dst, confirmed, to_outside);
+    }
+
+    pub(crate) fn fakeret_registered(
+        &mut self,
+        src: u32,
+        dst: u32,
+        confirmed: Option<bool>,
+        to_outside: bool,
+    ) {
         match confirmed {
             None => self.add_edge(
                 src,
@@ -1108,6 +1455,10 @@ impl FuncOps<'_> {
     /// `Function.add_return_site`
     pub(crate) fn add_return_site(&mut self, node: NodeSpec) {
         let idx = self.register(true, node);
+        self.return_registered(idx);
+    }
+
+    pub(crate) fn return_registered(&mut self, idx: u32) {
         let _ = self.g.add_site(idx, SiteKind::Ret);
         let _ = self.g.add_endpoint(idx, EndpointKind::Return);
     }
@@ -1128,99 +1479,357 @@ impl FuncOps<'_> {
 }
 
 impl RecoveryFunctions {
-    /// A counter that changes whenever creating a missing function ran Python code.
-    pub(crate) fn python_calls(&self) -> u64 {
-        self.python_calls.load(Ordering::Relaxed)
+    pub(crate) fn reserve_entries(&mut self, py: Python<'_>, count: usize) {
+        if let Some(plain) = &self.plain
+            && let Ok(mut index) = plain.index.bind(py).try_borrow_mut()
+        {
+            index.reserve_labels(count);
+        }
+        let additional = count.saturating_sub(self.funcs.len());
+        self.funcs.reserve(additional);
+        self.keys.reserve(additional);
+        self.callgraph.reserve(additional);
     }
 
-    pub(crate) fn rec(&self, addr: u64) -> PyResult<&FuncRecord> {
-        self.funcs.get(&addr).ok_or_else(|| missing(addr))
+    pub(crate) fn head_keys(&self) -> &[u64] {
+        &self.keys
     }
 
-    pub(crate) fn rec_mut(&mut self, addr: u64) -> PyResult<&mut FuncRecord> {
-        self.funcs.get_mut(&addr).ok_or_else(|| missing(addr))
+    fn ordered_heads(&self) -> &BTreeSet<u64> {
+        self.addresses
+            .get_or_init(|| self.keys.iter().copied().collect())
     }
 
-    /// A binary name as a string that consecutive functions of the same binary share.
-    fn shared_binary_name(&mut self, name: Option<String>) -> Option<Arc<str>> {
-        let name = name?;
-        match &self.last_binary_name {
-            Some(last) if **last == *name => Some(last.clone()),
-            _ => {
-                let shared: Arc<str> = name.into();
-                self.last_binary_name = Some(shared.clone());
-                Some(shared)
+    pub(crate) fn index_heads(&mut self, start: u64, end: u64) {
+        // A Python handoff can restart the scanner on the same range.
+        // Insertions and deletions already maintain its membership.
+        if let Some(heads) = &self.heads {
+            let (base, bits) = heads.dense();
+            if base == start && bits.len() as u64 == end - start {
+                return;
+            }
+        }
+        let mut heads = ScanAddresses::default();
+        heads.enable_dense(start, end);
+        let mut slots = FunctionSlots::new(start, (end - start) as usize);
+        for (i, &addr) in self.keys.iter().enumerate() {
+            heads.insert(addr);
+            slots.record(addr, i);
+        }
+        self.head_slots = slots;
+        self.heads = Some(heads);
+    }
+
+    /// Entry filtering can borrow the scan index directly. Speculative
+    /// walks take their own copy before callbacks can modify the store.
+    pub(crate) fn head_addresses(&self) -> Cow<'_, ScanAddresses> {
+        match &self.heads {
+            Some(heads) => Cow::Borrowed(heads),
+            None => Cow::Owned(ScanAddresses::from_sparse(self.keys.iter().copied())),
+        }
+    }
+
+    fn update_head(&mut self, addr: u64, present: bool) {
+        self.head_revision = self.head_revision.saturating_add(1);
+        if let Some(addresses) = self.addresses.get_mut() {
+            if present {
+                addresses.insert(addr);
+            } else {
+                addresses.remove(&addr);
+            }
+        }
+        if let Some(heads) = &mut self.heads {
+            if present {
+                heads.insert(addr);
+            } else {
+                heads.remove(&addr);
             }
         }
     }
 
-    /// `add_node` of a block that the scan created or reached, then `add_x87_node` if the scan tracks the x87
-    /// stack. Returns `returning` of the function.
-    pub(crate) fn add_scanned_node(
-        slf: &Bound<'_, Self>,
-        function_addr: u64,
-        node: NodeSpec,
-        uses_x87_stack: Option<Option<bool>>,
-    ) -> PyResult<Option<bool>> {
-        let py = slf.py();
-        let mut this = slf.shared_mut()?;
-        if !this.funcs.contains_key(&function_addr) {
-            drop(this);
-            Self::ensure_function(slf, function_addr, false)?;
-            this = slf.shared_mut()?;
+    /// Only function starts inside the maximum lift window can shorten
+    /// a block. Usually we need to inspect at most seven machine words.
+    pub(crate) fn next_head(&self, addr: u64, width: u64) -> Option<u64> {
+        if width == 0 {
+            return None;
         }
-        let rec = this.rec_mut(function_addr)?;
-        let g = rec.graph.bind(py).try_borrow_mut()?;
-        FuncOps { rec: &mut *rec, g }.register(true, node);
-        if let Some(uses_x87_stack) = uses_x87_stack {
-            rec.add_x87_node(uses_x87_stack);
+        let first = addr.checked_add(1)?;
+        let last = addr.saturating_add(width);
+        if let Some((base, bits)) = self.heads.as_ref().map(ScanAddresses::dense)
+            && first >= base
+            && last - base < bits.len() as u64
+        {
+            const BITS: usize = usize::BITS as usize;
+            let lo = (first - base) as usize;
+            let hi = (last - base) as usize;
+            let mut mask = usize::MAX << (lo % BITS);
+            for i in lo / BITS..=hi / BITS {
+                let word = bits.as_slice()[i] & mask;
+                if word != 0 {
+                    let bit = i * BITS + word.trailing_zeros() as usize;
+                    return (bit <= hi).then_some(base + bit as u64);
+                }
+                mask = usize::MAX;
+            }
+            return None;
+        }
+        self.ceiling_addr(first).filter(|&head| head <= last)
+    }
+
+    pub(crate) fn builder_slots(&self) -> FunctionSlots {
+        self.heads
+            .as_ref()
+            .map_or_else(FunctionSlots::default, |heads| {
+                let (base, bits) = heads.dense();
+                FunctionSlots::new(base, bits.len())
+            })
+    }
+
+    #[inline]
+    pub(crate) fn head_index(&self, addr: u64) -> Option<usize> {
+        let i = self.head_slots.lookup(addr)?;
+        debug_assert_eq!(self.keys[i], addr);
+        Some(i)
+    }
+
+    /// A queued call can cross an insertion, removal or swap. Only
+    /// bypass the address directory if this is still the caller's row.
+    #[inline]
+    pub(crate) fn caller_index(&self, addr: u64, hint: u32) -> Option<usize> {
+        if self.keys.get(hint as usize) == Some(&addr) {
+            Some(hint as usize)
+        } else {
+            self.head_index(addr)
+        }
+    }
+
+    // Creating a function normally also appends it to the call graph.
+    // Both indexes validate slots independently: a graph-only node or
+    // a swap removal can put them in different orders.
+    fn link_functions(&mut self, src: u64, dst: u64, ty: u8) {
+        self.callgraph.link(
+            src,
+            dst,
+            ty,
+            self.head_slots.lookup(src).unwrap_or(usize::MAX),
+            self.head_slots.lookup(dst).unwrap_or(usize::MAX),
+            self.funcs.len(),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, addr: u64) -> Option<&FuncRecord> {
+        Some(&self.funcs[self.head_index(addr)?])
+    }
+
+    pub(crate) fn rec(&self, addr: u64) -> PyResult<&FuncRecord> {
+        self.lookup(addr).ok_or_else(|| missing(addr))
+    }
+
+    #[inline]
+    pub(crate) fn lookup_mut(&mut self, addr: u64) -> Option<&mut FuncRecord> {
+        let i = self.head_index(addr)?;
+        Some(&mut self.funcs[i])
+    }
+
+    pub(crate) fn rec_mut(&mut self, addr: u64) -> PyResult<&mut FuncRecord> {
+        self.lookup_mut(addr).ok_or_else(|| missing(addr))
+    }
+
+    pub(crate) fn ops<'a>(&'a mut self, py: Python<'a>, addr: u64) -> PyResult<FuncOps<'a>> {
+        let rec = self.rec_mut(addr)?;
+        rec.ops(py)
+    }
+
+    /// Both functions have already been looked up or created by the caller.
+    /// Commit an ordinary scan call using the same two row positions
+    /// for both stores. The independent call index validates each hint
+    /// before using it, including after removals and graph-only inserts.
+    pub(crate) fn link_direct_call(
+        &mut self,
+        py: Python<'_>,
+        (caller, hint): (u64, u32),
+        from: NodeSpec,
+        (target, dst): (u64, usize),
+        stmt: Option<i64>,
+        ins: Option<u64>,
+    ) -> PyResult<()> {
+        let src = self
+            .caller_index(caller, hint)
+            .ok_or_else(|| missing(caller))?;
+        self.funcs[src].step_with(py, || Step::Call {
+            from,
+            target,
+            ins,
+            stmt,
+        })?;
+        self.callgraph
+            .link(caller, target, CG_CALL, src, dst, self.funcs.len());
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn link_call(
+        &mut self,
+        py: Python<'_>,
+        function_addr: u64,
+        from_node: NodeSpec,
+        to_addr: Option<u64>,
+        retn_node: Option<NodeSpec>,
+        syscall: bool,
+        stmt_idx: Option<i64>,
+        ins_addr: Option<u64>,
+        return_to_outside: bool,
+    ) -> PyResult<()> {
+        if let Some(target) = to_addr
+            && retn_node.is_none()
+            && !syscall
+            && !return_to_outside
+        {
+            let dst = self.head_slots.lookup(target).unwrap_or(usize::MAX);
+            return self.link_direct_call(
+                py,
+                (function_addr, u32::MAX),
+                from_node,
+                (target, dst),
+                stmt_idx,
+                ins_addr,
+            );
+        } else {
+            let mut ops = self.ops(py, function_addr)?;
+            ops.g
+                .add_call_site(from_node.1, to_addr, retn_node.map(|n| n.1));
+            if let Some(to_addr) = to_addr {
+                ops.call_to(
+                    from_node,
+                    (NodeKind::Func, to_addr, 0, false),
+                    retn_node,
+                    stmt_idx,
+                    ins_addr,
+                    return_to_outside,
+                    syscall,
+                );
+            }
+            if return_to_outside {
+                ops.add_retout_site(from_node);
+            }
+        }
+        if let Some(to_addr) = to_addr {
+            self.link_functions(function_addr, to_addr, CG_CALL);
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn link_outside(
+        &mut self,
+        py: Python<'_>,
+        function_addr: u64,
+        from_node: NodeSpec,
+        to_node: Option<NodeSpec>,
+        to_function_addr: Option<u64>,
+        ins_addr: Option<u64>,
+        stmt_idx: Option<i64>,
+        is_exception: bool,
+    ) -> PyResult<()> {
+        let Some(to_node) = to_node else {
+            self.ops(py, function_addr)?.add_jumpout_site(from_node);
+            return Ok(());
+        };
+        // An outside alias of the entry can set its block size before
+        // it becomes local. Leave that unusual case to the live graph.
+        if to_node.1 == function_addr {
+            self.ops(py, function_addr)?.transit_to(
+                from_node,
+                Some(to_node),
+                true,
+                ins_addr,
+                stmt_idx,
+                is_exception,
+            );
+        } else {
+            self.rec_mut(function_addr)?.step(
+                py,
+                Step::Outside {
+                    from: from_node,
+                    to: to_node,
+                    ins: ins_addr,
+                    stmt: stmt_idx,
+                    exception: is_exception,
+                },
+            )?;
+        }
+        if let Some(to_function_addr) = to_function_addr {
+            let ty = if is_exception {
+                CG_EXCEPTION
+            } else {
+                CG_TRANSITION
+            };
+            self.link_functions(function_addr, to_function_addr, ty);
+        }
+        Ok(())
+    }
+
+    /// Register the scanned node and read its function's current status in
+    /// one map lookup on the common path where the function already exists.
+    pub(crate) fn add_scanned_node(
+        store: &Bound<'_, Self>,
+        addr: u64,
+        spec: NodeSpec,
+        x87: Option<Option<bool>>,
+    ) -> PyResult<Option<bool>> {
+        let py = store.py();
+        let mut st = store.shared_mut()?;
+        let rec = match st.lookup_mut(addr) {
+            Some(rec) => rec,
+            None => {
+                drop(st);
+                Self::ensure_function(store, addr, false)?;
+                st = store.shared_mut()?;
+                st.rec_mut(addr)?
+            }
+        };
+        rec.step(py, Step::Local(spec))?;
+        if let Some(flag) = x87 {
+            rec.add_x87_node(flag);
         }
         Ok(rec.returning)
     }
 
-    pub(crate) fn ops<'a>(&'a mut self, py: Python<'a>, addr: u64) -> PyResult<FuncOps<'a>> {
-        let rec = self.funcs.get_mut(&addr).ok_or_else(|| missing(addr))?;
-        let g = rec.graph.bind(py).try_borrow_mut()?;
-        Ok(FuncOps { rec, g })
-    }
-
-    fn update_returning_sets(&mut self, addr: u64, v: Option<bool>) {
-        match v {
-            Some(false) => {
-                self.nonreturning.insert(addr);
-                self.unknown_returning.remove(&addr);
-            }
-            Some(true) => {
-                self.nonreturning.remove(&addr);
-                self.unknown_returning.remove(&addr);
-            }
-            None => {
-                self.unknown_returning.insert(addr);
-                self.nonreturning.remove(&addr);
-            }
+    fn update_nonreturning(&mut self, addr: u64, value: Option<bool>) {
+        if value == Some(false) {
+            self.nonreturning.insert(addr);
+        } else {
+            self.nonreturning.remove(&addr);
         }
     }
 
+    fn append_record(&mut self, addr: u64, rec: FuncRecord) {
+        debug_assert!(self.head_slots.lookup(addr).is_none());
+        self.head_slots.record(addr, self.funcs.len());
+        self.keys.push(addr);
+        self.funcs.push(rec);
+        self.update_head(addr, true);
+        self.changes.record(addr, true);
+        self.callgraph.add_node(addr);
+    }
+
     /// Creates the record of a new function (returning unknown, callgraph node added).
-    pub fn create_record(&mut self, py: Python<'_>, addr: u64) -> PyResult<Py<FunctionGraph>> {
-        if self.funcs.contains_key(&addr) {
+    fn create_record(&mut self, addr: u64, graph: ScanGraph) -> PyResult<()> {
+        if self.contains(addr) {
             return Err(PyValueError::new_err(format!(
                 "function {addr:#x} already exists"
             )));
         }
-        let graph = FunctionGraph::untracked(py, FunctionGraph::new(addr))?;
-        self.funcs.insert(addr, FuncRecord::new(graph.clone()));
-        self.changes.record(addr, true);
-        self.unknown_returning.insert(addr);
-        self.callgraph.add_node(addr);
-        Ok(graph)
+        self.append_record(addr, FuncRecord::new(graph));
+        Ok(())
     }
 
     /// Creates a missing function through the factory; no borrow is held while it runs.
     pub fn ensure_function(slf: &Bound<'_, Self>, addr: u64, syscall: bool) -> PyResult<()> {
         let factory = {
             let this = slf.shared()?;
-            if this.funcs.contains_key(&addr) {
+            if this.contains(addr) {
                 return Ok(());
             }
             this.python_calls.fetch_add(1, Ordering::Relaxed);
@@ -1233,7 +1842,7 @@ impl RecoveryFunctions {
             return Ok(());
         }
         factory.call1(slf.py(), (addr, syscall))?;
-        if slf.shared()?.funcs.contains_key(&addr) {
+        if slf.shared()?.contains(addr) {
             Ok(())
         } else {
             Err(PyValueError::new_err(format!(
@@ -1265,30 +1874,77 @@ impl RecoveryFunctions {
         {
             return Ok(false);
         }
-        let mut index = index.bind(py).shared_mut()?;
+        slf.shared_mut()?.add_plain(py, addr, &index)
+    }
+
+    // During the scanner's native drain, we already checked hooks and
+    // the built-in syscall policy. Only consult exact label dictionaries
+    // here. A custom policy can re-enter Python and needs the usual path.
+    pub(crate) fn add_unhooked_entry(
+        &mut self,
+        py: Python<'_>,
+        addr: u64,
+        hooks: &Bound<'_, PyDict>,
+    ) -> PyResult<bool> {
+        let Some(plain) = &self.plain else {
+            return Ok(false);
+        };
+        if self.factory.is_none() || !plain.hooks.bind(py).is(hooks) {
+            return Ok(false);
+        }
+        let Ok(labels) = plain.labels.bind(py).cast_exact::<PyDict>() else {
+            return Ok(false);
+        };
+        if labels.contains(addr)? {
+            return Ok(false);
+        }
+        let index = plain.index.clone_ref(py);
+        self.add_plain(py, addr, &index)
+    }
+
+    fn add_plain(
+        &mut self,
+        py: Python<'_>,
+        addr: u64,
+        index: &Py<FunctionIndex>,
+    ) -> PyResult<bool> {
+        let mut index = index.bind(py).try_borrow_mut()?;
         let Some(is_plt) = index.plt_cached(addr) else {
             return Ok(false);
         };
-        let (found, binary_name) = index.binary_name_cached(addr);
-        if !found {
+        let Some(binary_name) = index.shared_binary_name(addr) else {
             return Ok(false);
-        }
-        let binary_name = binary_name.map(str::to_owned);
-        let name = format!("sub_{addr:x}");
-        let binary_name = slf.shared_mut()?.shared_binary_name(binary_name);
+        };
         {
-            let mut this = slf.shared_mut()?;
-            this.create_record(py, addr)?;
-            let rec = this.rec_mut(addr)?;
+            self.create_record(addr, ScanGraph::Private(Recipe::new(addr)))?;
+            // create_record appends an absent key. No view or factory
+            // can move it before the initial attributes are installed.
+            let rec = self.funcs.last_mut().expect("new function");
+            debug_assert_eq!(self.keys.last(), Some(&addr));
             rec.is_plt = is_plt;
-            rec.name = name.clone();
+            index.add_generated(addr, None);
+            rec.implicit_name = true;
             rec.is_default_name = true;
             rec.binary_name = binary_name;
-            this.update_returning_sets(addr, None);
         }
-        index.set_from_signature(addr, None);
-        index.name_changed(addr, None, &name);
         Ok(true)
+    }
+
+    /// A binary name as a string that consecutive functions of the same binary share.
+    fn shared_binary_name(&mut self, name: Option<String>) -> Option<Arc<str>> {
+        let name = name?;
+        match &self.last_binary_name {
+            Some(last) if **last == *name => Some(last.clone()),
+            _ => {
+                let shared: Arc<str> = name.into();
+                self.last_binary_name = Some(shared.clone());
+                Some(shared)
+            }
+        }
+    }
+
+    pub(crate) fn python_calls(&self) -> u64 {
+        self.python_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -1297,10 +1953,14 @@ impl RecoveryFunctions {
     #[new]
     pub fn new() -> Self {
         RecoveryFunctions {
-            funcs: FuncMap::default(),
-            nonreturning: BTreeSet::new(),
-            unknown_returning: BTreeSet::new(),
-            callgraph: CallGraph::default(),
+            funcs: Vec::new(),
+            keys: Vec::new(),
+            addresses: OnceLock::new(),
+            head_revision: 0,
+            heads: None,
+            head_slots: FunctionSlots::default(),
+            nonreturning: FxHashSet::default(),
+            callgraph: ScanCalls::default(),
             factory: None,
             plain: None,
             changes: ChangeLog::default(),
@@ -1354,7 +2014,9 @@ impl RecoveryFunctions {
 
     /// Creates a record with default flags and a fresh graph; returns the graph.
     pub fn create(&mut self, py: Python<'_>, addr: u64) -> PyResult<Py<FunctionGraph>> {
-        self.create_record(py, addr)
+        let graph = FunctionGraph::untracked(py, FunctionGraph::new(addr))?;
+        self.create_record(addr, ScanGraph::Shared(graph.clone_ref(py)))?;
+        Ok(graph)
     }
 
     /// Imports an existing function (its graph is shared, not copied).
@@ -1375,15 +2037,15 @@ impl RecoveryFunctions {
         returning: Option<bool>,
         info: &Bound<'_, PyDict>,
     ) -> PyResult<()> {
-        if self.funcs.contains_key(&addr) {
+        if self.contains(addr) {
             return Err(PyValueError::new_err(format!(
                 "function {addr:#x} already exists"
             )));
         }
-        let mut rec = FuncRecord::new(graph);
-        rec.name = name;
+        let mut rec = FuncRecord::new(ScanGraph::Shared(graph));
+        rec.view_mut().name = name;
         rec.is_default_name = is_default_name;
-        rec.previous_names = previous_names;
+        rec.view_mut().previous_names = previous_names;
         rec.binary_name = self.shared_binary_name(binary_name);
         rec.is_syscall = is_syscall;
         rec.is_simprocedure = is_simprocedure;
@@ -1392,28 +2054,39 @@ impl RecoveryFunctions {
         rec.returning = returning;
         for (k, v) in info.iter() {
             rec.info
-                .insert(k.cast::<PyString>()?.to_str()?, InfoValue::from_py(&v));
+                .write()
+                .insert(k.extract::<String>()?, InfoValue::from_py(&v));
         }
-        self.funcs.insert(addr, rec);
-        self.changes.record(addr, true);
-        self.update_returning_sets(addr, returning);
-        self.callgraph.add_node(addr);
+        self.append_record(addr, rec);
+        self.update_nonreturning(addr, returning);
         Ok(())
     }
 
     pub fn remove(&mut self, addr: u64) -> bool {
-        if self.funcs.remove(&addr).is_none() {
+        let Some(row) = self.head_index(addr) else {
             return false;
+        };
+        self.head_slots.remove(addr);
+        self.keys.swap_remove(row);
+        self.funcs.swap_remove(row);
+        if let Some(&moved) = self.keys.get(row) {
+            // A previously overflowing key may now fit into the vacant
+            // lane. Remove its old position before choosing a new one.
+            self.head_slots.remove(moved);
+            self.head_slots.record(moved, row);
         }
+        self.update_head(addr, false);
         self.changes.record(addr, false);
         self.nonreturning.remove(&addr);
-        self.unknown_returning.remove(&addr);
         self.callgraph.remove_node(addr);
         true
     }
 
     pub fn contains(&self, addr: u64) -> bool {
-        self.funcs.contains_key(&addr)
+        match &self.heads {
+            Some(heads) => heads.contains(&addr),
+            None => self.head_slots.lookup(addr).is_some(),
+        }
     }
 
     /// `FunctionIndex.changes_cursor` for the function set of the store.
@@ -1432,7 +2105,7 @@ impl RecoveryFunctions {
 
     /// All function addresses in ascending order.
     pub fn addrs(&self) -> Vec<u64> {
-        self.funcs.keys().copied().collect()
+        self.ordered_heads().iter().copied().collect()
     }
 
     /// `SortedDict.irange`
@@ -1459,7 +2132,7 @@ impl RecoveryFunctions {
         {
             return Vec::new();
         }
-        let it = self.funcs.range_keys((lo, hi));
+        let it = self.ordered_heads().range((lo, hi)).copied();
         if reverse {
             it.rev().collect()
         } else {
@@ -1468,72 +2141,83 @@ impl RecoveryFunctions {
     }
 
     pub fn ceiling_addr(&self, addr: u64) -> Option<u64> {
-        self.funcs.range_keys(addr..).next()
+        self.ordered_heads().range(addr..).next().copied()
     }
 
     pub fn floor_addr(&self, addr: u64) -> Option<u64> {
-        self.funcs.range_keys(..=addr).next_back()
+        self.ordered_heads().range(..=addr).next_back().copied()
     }
 
-    pub fn graph(&self, addr: u64) -> PyResult<Py<FunctionGraph>> {
-        Ok(self.rec(addr)?.graph.clone())
+    pub fn graph(&mut self, py: Python<'_>, addr: u64) -> PyResult<Py<FunctionGraph>> {
+        self.rec_mut(addr)?.publish(py, addr)
     }
 
     /// Replaces the graph of a function (`Function.clear_transition_graph`).
     pub fn reset_graph(&mut self, py: Python<'_>, addr: u64) -> PyResult<Py<FunctionGraph>> {
         let graph = FunctionGraph::untracked(py, FunctionGraph::new(addr))?;
         let rec = self.rec_mut(addr)?;
-        rec.graph = graph.clone();
-        rec.generation += 1;
-        rec.log.clear();
-        rec.log_enabled = false;
+        let replayed = rec.graph.initial_generation();
+        rec.view_mut().generation += replayed + 1;
+        rec.graph = ScanGraph::Shared(graph.clone_ref(py));
+        rec.disable_log();
         Ok(graph)
     }
 
-    /// Drops the graph of every function and the callgraph; all functions then share one empty graph. For a store
-    /// that is only read for its addresses and flags from here on.
+    /// Release the scan graphs once their data has been transferred.
     pub fn drop_graphs(&mut self, py: Python<'_>) -> PyResult<()> {
         let empty = FunctionGraph::untracked(py, FunctionGraph::new(0))?;
-        for rec in self.funcs.values_mut() {
-            rec.graph = empty.clone_ref(py);
-            rec.generation += 1;
-            rec.log = Vec::new();
-            rec.log_enabled = false;
+        for rec in &mut self.funcs {
+            // Asking for a private graph's generation replays all of its
+            // queued edits. Only an existing view keeps a generation across
+            // this reset. Discard other recipes without ever building them.
+            if let RecordInfo::Owned(view) = &mut rec.fields.info {
+                view.generation += rec.graph.initial_generation() + 1;
+                view.log = None;
+            }
+            rec.graph = ScanGraph::Shared(empty.clone_ref(py));
         }
-        self.callgraph = CallGraph::default();
+        self.callgraph = ScanCalls::default();
         Ok(())
     }
 
     pub fn generation(&self, addr: u64) -> PyResult<u64> {
-        Ok(self.rec(addr)?.generation)
+        let rec = self.rec(addr)?;
+        Ok(rec.info.view().map_or(0, |v| v.generation) + rec.graph.initial_generation())
     }
 
     /// Start recording mutations for the view's mirrors.
     pub fn enable_log(&mut self, addr: u64) -> PyResult<()> {
-        self.rec_mut(addr)?.log_enabled = true;
+        let rec = self.rec_mut(addr)?;
+        if let ScanGraph::Private(r) = &mut rec.graph {
+            r.write();
+        }
+        rec.view_mut().log.get_or_insert_default();
         Ok(())
     }
 
     pub fn disable_log(&mut self, addr: u64) -> PyResult<()> {
-        let rec = self.rec_mut(addr)?;
-        rec.log_enabled = false;
-        rec.log.clear();
+        self.rec_mut(addr)?.disable_log();
         Ok(())
     }
 
     /// Returns and clears the recorded mutations: `(op, a, b)` tuples.
     pub fn take_log(&mut self, addr: u64) -> PyResult<Vec<(u8, u32, u32)>> {
-        Ok(std::mem::take(&mut self.rec_mut(addr)?.log))
+        Ok(match &mut self.rec_mut(addr)?.info {
+            RecordInfo::Owned(v) => v.log.as_mut().map(std::mem::take).unwrap_or_default(),
+            _ => Vec::new(),
+        })
     }
 
     // --- fields --------------------------------------------------------------------------------
 
-    pub fn name(&self, addr: u64) -> PyResult<&str> {
-        Ok(&self.rec(addr)?.name)
+    pub fn name(&self, addr: u64) -> PyResult<Cow<'_, str>> {
+        Ok(self.rec(addr)?.name(addr))
     }
 
     pub fn set_name(&mut self, addr: u64, name: String) -> PyResult<()> {
-        self.rec_mut(addr)?.name = name;
+        let rec = self.rec_mut(addr)?;
+        rec.implicit_name = false;
+        rec.view_mut().name = name;
         Ok(())
     }
 
@@ -1547,16 +2231,16 @@ impl RecoveryFunctions {
     }
 
     pub fn previous_names(&self, addr: u64) -> PyResult<Vec<String>> {
-        Ok(self.rec(addr)?.previous_names.clone())
+        Ok(self.rec(addr)?.previous_names().to_vec())
     }
 
     pub fn set_previous_names(&mut self, addr: u64, names: Vec<String>) -> PyResult<()> {
-        self.rec_mut(addr)?.previous_names = names;
+        self.rec_mut(addr)?.view_mut().previous_names = names;
         Ok(())
     }
 
     pub fn add_previous_name(&mut self, addr: u64, name: String) -> PyResult<()> {
-        let rec = self.rec_mut(addr)?;
+        let rec = self.rec_mut(addr)?.view_mut();
         if !rec.previous_names.contains(&name) {
             rec.previous_names.push(name);
         }
@@ -1615,7 +2299,7 @@ impl RecoveryFunctions {
 
     pub fn set_returning(&mut self, addr: u64, v: Option<bool>) -> PyResult<()> {
         self.rec_mut(addr)?.returning = v;
-        self.update_returning_sets(addr, v);
+        self.update_nonreturning(addr, v);
         Ok(())
     }
 
@@ -1623,55 +2307,51 @@ impl RecoveryFunctions {
 
     pub fn info_get(&self, py: Python<'_>, addr: u64, key: &str) -> PyResult<Option<Py<PyAny>>> {
         self.rec(addr)?
-            .info
+            .info()
             .get(key)
             .map(|v| v.to_py(py).map(Bound::unbind))
             .transpose()
     }
 
-    pub fn info_set(&mut self, addr: u64, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    pub fn info_set(&mut self, addr: u64, key: String, value: &Bound<'_, PyAny>) -> PyResult<()> {
         self.rec_mut(addr)?
             .info
+            .write()
             .insert(key, InfoValue::from_py(value));
         Ok(())
     }
 
     pub fn info_del(&mut self, addr: u64, key: &str) -> PyResult<bool> {
-        Ok(self.rec_mut(addr)?.info.shift_remove(key).is_some())
+        Ok(self.rec_mut(addr)?.info.write().shift_remove(key).is_some())
     }
 
     pub fn info_contains(&self, addr: u64, key: &str) -> PyResult<bool> {
-        Ok(self.rec(addr)?.info.contains_key(key))
+        Ok(self.rec(addr)?.info_contains(key))
     }
 
     pub fn info_len(&self, addr: u64) -> PyResult<usize> {
-        Ok(self.rec(addr)?.info.len())
+        Ok(self.rec(addr)?.info().len())
     }
 
     pub fn info_keys(&self, addr: u64) -> PyResult<Vec<String>> {
-        Ok(self
-            .rec(addr)?
-            .info
-            .iter()
-            .map(|(k, _)| k.to_owned())
-            .collect())
+        Ok(self.rec(addr)?.info().keys().cloned().collect())
     }
 
     /// The info of a function as a new dict, in insertion order.
     pub fn info_dict<'py>(&self, py: Python<'py>, addr: u64) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        for (k, v) in self.rec(addr)?.info.iter() {
+        for (k, v) in self.rec(addr)?.info() {
             d.set_item(k, v.to_py(py)?)?;
         }
         Ok(d)
     }
 
     pub fn info_replace(&mut self, addr: u64, info: &Bound<'_, PyDict>) -> PyResult<()> {
-        let mut map = InfoMap::with_capacity(info.len());
+        let mut map = IndexMap::with_capacity(info.len());
         for (k, v) in info.iter() {
-            map.insert(k.cast::<PyString>()?.to_str()?, InfoValue::from_py(&v));
+            map.insert(k.extract::<String>()?, InfoValue::from_py(&v));
         }
-        self.rec_mut(addr)?.info = map;
+        self.rec_mut(addr)?.view_mut().info = map;
         Ok(())
     }
 
@@ -1683,7 +2363,7 @@ impl RecoveryFunctions {
 
     /// `info["gp"]`-style integer lookups from Rust.
     pub fn info_int(&self, addr: u64, key: &str) -> PyResult<Option<i64>> {
-        Ok(match self.rec(addr)?.info.get(key) {
+        Ok(match self.rec(addr)?.info().get(key) {
             Some(InfoValue::Int(v)) => Some(*v),
             Some(InfoValue::Bool(b)) => Some(*b as i64),
             _ => None,
@@ -1691,7 +2371,7 @@ impl RecoveryFunctions {
     }
 
     pub fn info_bool(&self, addr: u64, key: &str) -> PyResult<Option<bool>> {
-        Ok(match self.rec(addr)?.info.get(key) {
+        Ok(match self.rec(addr)?.info().get(key) {
             Some(InfoValue::Bool(b)) => Some(*b),
             Some(InfoValue::Int(v)) => Some(*v != 0),
             _ => None,
@@ -1701,11 +2381,23 @@ impl RecoveryFunctions {
     // --- returning sets and block counts ----------------------------------------------------------
 
     pub fn nonreturning_addrs(&self) -> Vec<u64> {
-        self.nonreturning.iter().copied().collect()
+        let mut addrs: Vec<_> = self.nonreturning.iter().copied().collect();
+        addrs.sort_unstable();
+        addrs
     }
 
     pub fn unknown_returning_addrs(&self) -> Vec<u64> {
-        self.unknown_returning.iter().copied().collect()
+        // Enumeration is a bulk operation. Point queries already have
+        // the function record, so discovery need not keep a second
+        // hash set of all functions that have yet to return.
+        let mut addrs: Vec<_> = self
+            .keys
+            .iter()
+            .zip(&self.funcs)
+            .filter_map(|(&addr, f)| f.returning.is_none().then_some(addr))
+            .collect();
+        addrs.sort_unstable();
+        addrs
     }
 
     pub fn is_nonreturning(&self, addr: u64) -> bool {
@@ -1713,24 +2405,35 @@ impl RecoveryFunctions {
     }
 
     pub fn is_returning_unknown(&self, addr: u64) -> bool {
-        self.unknown_returning.contains(&addr)
+        self.lookup(addr).is_some_and(|f| f.returning.is_none())
     }
 
     /// The number of local blocks of a function, or None if it does not exist.
     pub fn block_count(&self, py: Python<'_>, addr: u64) -> PyResult<Option<usize>> {
-        match self.funcs.get(&addr) {
-            Some(r) => Ok(Some(r.graph.bind(py).shared()?.local_count())),
-            None => Ok(None),
+        let Some(r) = self.lookup(addr) else {
+            return Ok(None);
+        };
+        if let Some(short) = r.graph.short_locals()
+            && let Some(addrs) = short.complete()
+        {
+            return Ok(Some(addrs.len()));
         }
+        Ok(Some(r.graph.try_borrow(py)?.local_count()))
     }
 
     pub fn addrs_with_block_count(&self, py: Python<'_>, count: usize) -> PyResult<Vec<u64>> {
         let mut addrs = Vec::new();
-        for (&a, r) in self.funcs.iter() {
-            if r.graph.bind(py).shared()?.local_count() == count {
-                addrs.push(a);
+        for (&addr, record) in self.keys.iter().zip(&self.funcs) {
+            let g = &record.graph;
+            let n = match g.short_summary() {
+                Some((n, _)) if count <= 4 || n <= 4 => n,
+                _ => g.try_borrow(py)?.local_count(),
+            };
+            if count == n {
+                addrs.push(addr);
             }
         }
+        addrs.sort_unstable();
         Ok(addrs)
     }
 
@@ -1770,7 +2473,9 @@ impl RecoveryFunctions {
     }
 
     pub fn cg_predecessors(&self, n: u64) -> PyResult<Vec<u64>> {
-        self.callgraph.predecessors(n)
+        self.callgraph
+            .scan_predecessors(n)
+            .ok_or_else(|| missing(n))
     }
 
     pub fn cg_successors(&self, n: u64) -> PyResult<Vec<u64>> {
@@ -1805,8 +2510,8 @@ impl RecoveryFunctions {
     }
 
     pub fn cg_clear(&mut self) {
-        self.callgraph = CallGraph::default();
-        for &addr in self.funcs.keys() {
+        self.callgraph = ScanCalls::default();
+        for addr in self.addrs() {
             self.callgraph.add_node(addr);
         }
     }
@@ -1850,30 +2555,17 @@ impl RecoveryFunctions {
             Self::ensure_function(slf, to_addr, syscall)?;
         }
         Self::ensure_function(slf, function_addr, false)?;
-        let mut this = slf.shared_mut()?;
-        {
-            let mut ops = this.ops(py, function_addr)?;
-            ops.g
-                .add_call_site(from_node.1, to_addr, retn_node.map(|n| n.1));
-            if let Some(to_addr) = to_addr {
-                ops.call_to(
-                    from_node,
-                    (NodeKind::Func, to_addr, 0, false),
-                    retn_node,
-                    stmt_idx,
-                    ins_addr,
-                    return_to_outside,
-                    syscall,
-                );
-            }
-            if return_to_outside {
-                ops.add_retout_site(from_node);
-            }
-        }
-        if let Some(to_addr) = to_addr {
-            this.callgraph.add_edge(function_addr, to_addr, CG_CALL);
-        }
-        Ok(())
+        slf.shared_mut()?.link_call(
+            py,
+            function_addr,
+            from_node,
+            to_addr,
+            retn_node,
+            syscall,
+            stmt_idx,
+            ins_addr,
+            return_to_outside,
+        )
     }
 
     /// `FunctionManager.add_fakeret_to`
@@ -1926,7 +2618,8 @@ impl RecoveryFunctions {
         let py = slf.py();
         Self::ensure_function(slf, function_addr, false)?;
         let mut this = slf.shared_mut()?;
-        this.ops(py, function_addr)?.add_return_site(from_node);
+        this.rec_mut(function_addr)?
+            .step(py, Step::Return(from_node))?;
         Ok(())
     }
 
@@ -1971,31 +2664,16 @@ impl RecoveryFunctions {
     ) -> PyResult<()> {
         let py = slf.py();
         Self::ensure_function(slf, function_addr, false)?;
-        let mut this = slf.shared_mut()?;
-        {
-            let mut ops = this.ops(py, function_addr)?;
-            let Some(to_node) = to_node else {
-                ops.add_jumpout_site(from_node);
-                return Ok(());
-            };
-            ops.transit_to(
-                from_node,
-                Some(to_node),
-                true,
-                ins_addr,
-                stmt_idx,
-                is_exception,
-            );
-        }
-        if let Some(to_function_addr) = to_function_addr {
-            let ty = if is_exception {
-                CG_EXCEPTION
-            } else {
-                CG_TRANSITION
-            };
-            this.callgraph.add_edge(function_addr, to_function_addr, ty);
-        }
-        Ok(())
+        slf.shared_mut()?.link_outside(
+            py,
+            function_addr,
+            from_node,
+            to_node,
+            to_function_addr,
+            ins_addr,
+            stmt_idx,
+            is_exception,
+        )
     }
 
     /// `FunctionManager.add_return_from_call`
@@ -2009,13 +2687,14 @@ impl RecoveryFunctions {
     ) -> PyResult<()> {
         let py = slf.py();
         Self::ensure_function(slf, function_addr, false)?;
-        let mut this = slf.shared_mut()?;
-        this.ops(py, function_addr)?.return_from_call(
-            (NodeKind::Func, src_function_addr, 0, false),
-            to_node,
-            to_outside,
-        );
-        Ok(())
+        slf.shared_mut()?.rec_mut(function_addr)?.step(
+            py,
+            Step::Confirm {
+                callee: src_function_addr,
+                to: to_node,
+                outside: to_outside,
+            },
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -2057,6 +2736,261 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_status_tracks_missing_and_moved_records() {
+        let mut functions = RecoveryFunctions::new();
+        functions.index_heads(0x100, 0x200);
+        for addr in [0x102, 0x8000, 0x100] {
+            assert!(!functions.is_returning_unknown(addr));
+            functions
+                .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                .unwrap();
+        }
+        assert_eq!(functions.unknown_returning_addrs(), [0x100, 0x102, 0x8000]);
+        functions.set_returning(0x102, Some(false)).unwrap();
+        functions.set_returning(0x8000, Some(true)).unwrap();
+        assert!(functions.is_nonreturning(0x102));
+        assert_eq!(functions.unknown_returning_addrs(), [0x100]);
+        assert!(functions.remove(0x102));
+        assert!(!functions.is_nonreturning(0x102));
+        assert!(!functions.is_returning_unknown(0x102));
+        assert!(functions.is_returning_unknown(0x100));
+        functions.set_returning(0x8000, None).unwrap();
+        assert_eq!(functions.unknown_returning_addrs(), [0x100, 0x8000]);
+    }
+
+    #[test]
+    fn filter_by_count_keeps_address_order_without_materializing_short_graphs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut store = RecoveryFunctions::new();
+            for (addr, n) in [(0x60, 1), (0x20, 6), (0x10, 1), (0x40, 5), (0x30, 0)] {
+                store
+                    .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                    .unwrap();
+                for i in 0..n {
+                    store
+                        .rec_mut(addr)
+                        .unwrap()
+                        .step(py, Step::Local((NodeKind::Block, addr + i, 1, false)))
+                        .unwrap();
+                }
+            }
+            assert_eq!(store.addrs_with_block_count(py, 1).unwrap(), [0x10, 0x60]);
+            assert_eq!(store.addrs_with_block_count(py, 0).unwrap(), [0x30]);
+            assert_eq!(store.addrs_with_block_count(py, 5).unwrap(), [0x40]);
+            assert_eq!(store.addrs_with_block_count(py, 6).unwrap(), [0x20]);
+            assert!(store.rec(0x10).unwrap().graph.short_summary().is_some());
+            assert!(store.addresses.get().is_none());
+        });
+    }
+
+    #[test]
+    fn x86_metadata_is_ordered_and_copy_on_write() {
+        let mut info = RecordInfo::X86 {
+            x87: false,
+            bp: Some(true),
+        };
+        assert_eq!(info.read().get_index(0).unwrap().0, X87_INFO_KEY);
+        assert_eq!(info.read().get_index(1).unwrap().0, BP_INFO_KEY);
+        info.write()
+            .insert(BP_INFO_KEY.into(), InfoValue::Bool(false));
+        let other = RecordInfo::X86 {
+            x87: false,
+            bp: Some(true),
+        };
+        assert!(matches!(
+            other.read().get(BP_INFO_KEY),
+            Some(InfoValue::Bool(true))
+        ));
+        assert!(matches!(
+            info.read().get(BP_INFO_KEY),
+            Some(InfoValue::Bool(false))
+        ));
+    }
+
+    #[test]
+    fn writing_inline_metadata_preserves_order_and_isolation() {
+        let mut info = RecordInfo::X86 {
+            x87: true,
+            bp: None,
+        };
+        info.write().insert("gp".to_owned(), InfoValue::Int(3));
+        assert_eq!(info.read().get_index(0).unwrap().0, X87_INFO_KEY);
+        assert_eq!(info.read().get_index(1).unwrap().0, "gp");
+        info.write().shift_remove(X87_INFO_KEY);
+        assert!(!info.read().contains_key(X87_INFO_KEY));
+        let other = RecordInfo::X86 {
+            x87: true,
+            bp: None,
+        };
+        assert!(matches!(
+            other.read().get(X87_INFO_KEY),
+            Some(InfoValue::Bool(true))
+        ));
+        assert_eq!(other.read().len(), 1);
+    }
+
+    #[test]
+    fn head_snapshot_includes_sparse_functions_and_survives_later_edits() {
+        let mut store = RecoveryFunctions::new();
+        let add = |s: &mut RecoveryFunctions, a| {
+            s.create_record(a, ScanGraph::Private(Recipe::new(a)))
+                .unwrap()
+        };
+        for a in [0, 0x105, 0x120, u64::MAX] {
+            add(&mut store, a);
+        }
+        assert!(matches!(store.head_addresses(), Cow::Owned(_)));
+        store.index_heads(0x100, 0x120);
+        assert!(matches!(store.head_addresses(), Cow::Borrowed(_)));
+        let heads = store.head_addresses().into_owned();
+        for a in [0, 0x105, 0x120, u64::MAX] {
+            store.remove(a);
+            assert!(heads.contains(&a));
+            assert!(!store.head_addresses().contains(&a));
+        }
+        for a in [0x101, 0x130] {
+            add(&mut store, a);
+            assert!(store.head_addresses().contains(&a));
+            assert!(!heads.contains(&a));
+        }
+        store.index_heads(0x110, 0x200);
+        for a in [0x101, 0x130] {
+            assert!(store.head_addresses().contains(&a));
+        }
+    }
+
+    #[test]
+    fn next_head_matches_the_range_index_across_word_and_region_boundaries() {
+        let base = u64::MAX - 1023;
+        let mut funcs = RecoveryFunctions::new();
+        let mut expected_heads = BTreeSet::from([1, base - 31, base + 64, base + 856, u64::MAX]);
+        for &addr in &expected_heads {
+            funcs
+                .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                .unwrap();
+        }
+        funcs.index_heads(base, base + 857);
+        assert_eq!(funcs.next_head(base, 65), Some(base + 64));
+        assert!(funcs.addresses.get().is_none());
+        for (addr, present) in [(base + 7, true), (base + 63, true), (base + 64, false)] {
+            if present {
+                funcs
+                    .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                    .unwrap();
+                expected_heads.insert(addr);
+            } else {
+                assert!(funcs.remove(addr));
+                expected_heads.remove(&addr);
+            }
+            for offset in 0..1100 {
+                let start = u64::MAX - offset;
+                for width in [0, 1, 63, 64, 65, 400] {
+                    let expected = expected_heads
+                        .iter()
+                        .copied()
+                        .find(|&a| a > start && a - start <= width);
+                    assert_eq!(funcs.next_head(start, width), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn builder_slots_preserve_positions_on_collision_and_map_fallback() {
+        let mut records = IndexMap::<u64, (), rustc_hash::FxBuildHasher>::default();
+        let mut slots = FunctionSlots::new(0x100, 65);
+        let addrs = [
+            0x100, 0xff, 0x101, 0x102, 0x120, 0x13f, 0x140, 0x180, 0x13f, 0x120,
+        ];
+        for a in addrs {
+            slots.record(a, records.insert_full(a, ()).0);
+            for b in (0xff..=0x180).chain([u64::MAX]) {
+                assert_eq!(slots.lookup(b), records.get_index_of(&b));
+            }
+        }
+        let max = (u32::MAX >> FunctionSlots::BITS) as usize;
+        slots.record(0x143, max);
+        assert_eq!(slots.lookup(0x143), Some(max));
+        assert_eq!(slots.lookup(0x140), records.get_index_of(&0x140));
+        slots.remove(0x102);
+        slots.record(0x120, 123);
+        slots.remove(0x120);
+        assert_eq!(slots.lookup(0x120), None);
+        assert_eq!(slots.lookup(0x13f), records.get_index_of(&0x13f));
+        let mut wrapped = FunctionSlots::new(u64::MAX - 1, 64);
+        for i in 0..6u64 {
+            wrapped.record(i.wrapping_sub(2), i as usize);
+        }
+        for i in 0..6u64 {
+            assert_eq!(wrapped.lookup(i.wrapping_sub(2)), Some(i as usize));
+        }
+    }
+
+    #[test]
+    fn record_lookup_checks_unaligned_heads_and_swapped_indices() {
+        let mut store = RecoveryFunctions::new();
+        for a in [0xff, 0x100, 0x104, 0x10c, 0x118, 0x131, 0x140, u64::MAX] {
+            store
+                .create_record(a, ScanGraph::Private(Recipe::new(a)))
+                .unwrap();
+        }
+        store.index_heads(0x100, 0x131);
+        store
+            .create_record(0x12c, ScanGraph::Private(Recipe::new(0x12c)))
+            .unwrap();
+        for drop in [0x104, 0x10c, 0xff, 0x12c] {
+            assert!(store.remove(drop));
+            for a in (0xf0..0x150).chain([u64::MAX]) {
+                let expected = store.keys.iter().position(|&k| k == a);
+                assert_eq!(store.head_index(a), expected);
+                for hint in [0, 2, 3, 5, 8, u32::MAX] {
+                    assert_eq!(store.caller_index(a, hint), expected);
+                }
+            }
+        }
+        store.rec_mut(0x100).unwrap().returning = Some(true);
+        assert_eq!(store.rec(0x100).unwrap().returning, Some(true));
+        assert!(store.rec_mut(0x104).is_err());
+    }
+
+    #[test]
+    fn overflow_positions_follow_swap_removal_and_reindexing() {
+        let mut store = RecoveryFunctions::new();
+        store.index_heads(0x100, 0x180);
+        let mut expected = IndexMap::new();
+        // After the first removal the last item moves out of the
+        // overflow map. Removing that item must leave no stale row.
+        for addr in [0x100, 0x101, 0x102, 0x103, 0x104, u64::MAX, 0x105] {
+            store
+                .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                .unwrap();
+            expected.insert(addr, ());
+        }
+        for addr in [0x100, 0x105, 0x104, 0x101, u64::MAX] {
+            assert!(store.remove(addr));
+            assert!(!store.remove(addr));
+            expected.swap_remove(&addr);
+            for key in (0xf0..0x190).chain([u64::MAX]) {
+                assert_eq!(store.head_index(key), expected.get_index_of(&key));
+                assert_eq!(store.contains(key), expected.contains_key(&key));
+            }
+            assert!(store.head_keys().iter().eq(expected.keys()));
+        }
+        store.index_heads(0, 0x80);
+        for addr in [0x100, 0x104, u64::MAX] {
+            store
+                .create_record(addr, ScanGraph::Private(Recipe::new(addr)))
+                .unwrap();
+            expected.insert(addr, ());
+        }
+        store.index_heads(0x100, 0x180);
+        for addr in expected.keys() {
+            assert_eq!(store.head_index(*addr), expected.get_index_of(addr));
+        }
+    }
+
+    #[test]
     fn callgraph_keeps_insertion_order_and_dedupes_types() {
         let mut cg = CallGraph::default();
         assert!(cg.add_edge(1, 2, CG_CALL));
@@ -2068,6 +3002,26 @@ mod tests {
         assert!(cg.remove_node(1));
         assert_eq!(cg.predecessors(2).unwrap(), vec![3]);
         assert!(!cg.contains(1));
+    }
+
+    #[test]
+    fn callgraph_removes_self_edges_and_reinserts_neighbors_last() {
+        let mut cg = CallGraph::default();
+        assert!(cg.add_edge(9, 9, CG_CALL));
+        assert!(cg.add_edge(9, 2, CG_CALL));
+        assert!(cg.add_edge(9, 7, CG_TRANSITION));
+        assert!(cg.add_edge(2, 9, CG_CALL));
+        assert!(cg.remove_node(2));
+        assert!(cg.add_edge(9, 2, CG_FAKERET));
+        assert_eq!(cg.nodes(), vec![9, 7, 2]);
+        assert_eq!(cg.successors(9).unwrap(), vec![9, 7, 2]);
+        assert_eq!(cg.predecessors(9).unwrap(), vec![9]);
+        assert!(cg.remove_node(9));
+        assert_eq!(cg.in_edges(None).unwrap().len(), 0);
+        assert_eq!(cg.number_of_edges(), 0);
+        assert!(cg.add_edge(7, 2, CG_CALL));
+        assert!(cg.remove_node(2));
+        assert_eq!(cg.number_of_edges(), 0);
     }
 
     /// The callgraph layout before the compact one: two insertion-ordered maps of insertion-ordered maps.

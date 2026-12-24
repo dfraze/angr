@@ -162,6 +162,127 @@ performed:
 5) For all indirect jumps (block exits with a non-constant destination) Indirect
    Jump Resolution is performed.
 
+Parallel execution
+^^^^^^^^^^^^^^^^^^
+
+The Rust backend uses Rayon for large prologue scans, data reference indexes,
+overlap checks, function graph construction and database encoding. CFGFast
+chooses block boundaries and function owners in scan order. Edits to different
+function graphs can run concurrently. Edits within each function retain their
+original order. Python callbacks run on the calling thread.
+
+The scan records edits to private function graphs until a query needs the
+graph. During function recovery, the traversal assigns each block to an
+owner while workers apply earlier batches of edits. A query that depends on
+those edits waits for them to finish. The final functions take ownership
+of their completed graphs. Accessing a graph from Python creates its wrapper
+once. During a large initial spill, CFGFast can write ordinary functions to
+the database directly from their native records. Looking up one of these
+functions from Python creates the usual ``Function`` object on demand.
+
+The graph store packs address and instruction data into segments. It can
+compact a segment's address index before evicting it. When all segments
+fit in memory, workers can read the resident graph pages directly while
+building functions. The main traversal updates page recency as it accepts
+each group of blocks. Graph edits and evictions wait for any current group
+of readers to finish and invalidate the shared view before changing a page.
+The segment budget covers the resident graph. Worker predictions,
+traversal data and Python objects also contribute to process memory.
+
+With a pyvex build that exposes the thread-safe v1 API, a whole-image AMD64
+scan with a large executable region can lift candidate blocks ahead of the
+job queue. Workers share one libVEX library, each with its own translation
+state and a snapshot of the loader bytes. With older pyvex builds, lifting
+stays on the calling thread and other parallel passes remain available.
+
+For Windows PE files, workers register the same regions as the main lifter to fold loads
+from read-only memory and delay-load import slots. Workers clear these
+registrations before accepting work from another project.
+
+The prediction loop leaves room for the ordered scan. On pools of four or
+more threads it also leaves room for index updates. Later work, including
+lifting gaps in the scan, can use the full pool.
+
+For eligible AMD64 PE blocks, workers can compute the scan metadata from
+instruction layouts measured with libVEX. Requests for full
+IR still use the lifter. The scanner checks the live bytes and block limit
+before using a prediction. If a prediction is unavailable or unsuitable,
+CFGFast lifts the block on the calling thread.
+
+The Rust scanner checks 16 adjacent opcode and ModRM byte pairs at a time
+when there are enough bytes. Current release builds vectorize this
+check with SSE2 on x86-64 and NEON on AArch64. On x86-64 hosts, the
+scanner also packs the flags that identify a VEX instruction layout
+using SSE2. Each x86-64 lifting worker selects a version of
+the layout loop when it starts. It uses AVX-512BW with AVX-512VL,
+AVX2, or the baseline implementation according to CPU and operating
+system support. The dense region scanner can use AVX-512BW alone to
+check 64 bytes at a time. Other architectures have a portable fallback.
+These paths work with the standard release build and the default
+graph cache budget.
+
+The graph store groups nearby block starts so one lookup can compare
+four address tags together. A group with more starts uses a full
+index. Small function graphs compare up to 16 one-byte tags and check
+each candidate against the complete address. During overlap removal,
+the scanner checks 16 neighboring pairs of sorted blocks together.
+It stops at the first possible overlap, hook or syscall and handles
+that case in the original order. The grouped checks preserve the
+graph's public IDs and serialized format.
+
+Set ``RAYON_NUM_THREADS`` before starting Python to limit the number of Rayon
+workers per process. For example, ``RAYON_NUM_THREADS=1`` keeps these passes
+serial when running many analyses in separate processes. Small batches run
+serially. A forked child that inherits an initialized pool uses the serial
+path for new work.
+
+To measure a release build from the repository root, first run the image
+with the default worker count. The optional one- and four-worker runs show
+how the time changes. The benchmark loads a fresh project for each sample and
+calls ``project.analyses.CFGFast()`` with its default settings. It reports load
+and analysis times separately, then hashes the ordered nodes, ownership,
+edges and function return statuses outside the timed interval.
+
+.. code-block:: bash
+
+   python -m tests.perf.perf_cfgfast /path/to/image
+   RAYON_NUM_THREADS=1 python -m tests.perf.perf_cfgfast --repeat 3 /path/to/image
+   RAYON_NUM_THREADS=4 python -m tests.perf.perf_cfgfast --repeat 3 /path/to/image
+
+Some decompressed Linux kernel ELFs store a physical entry point. In that case,
+use the executable ``PT_LOAD`` segment containing it to calculate
+``p_vaddr + (e_entry - p_paddr)`` and pass that virtual address to both commands
+with ``--entry-point``. This selects the mapped entry for the loader and leaves the
+image and CFGFast scan regions unchanged.
+
+CFGFast builds the callgraph during function recovery. With the Rust backend,
+the first read of ``cfg.kb.functions.callgraph`` may also construct its NetworkX
+``MultiDiGraph`` from the native graph. Later reads return the same object.
+If your application uses that view immediately, include the first read in
+your application timing. The benchmark stops when ``CFGFast()`` returns.
+
+Graph paging
+^^^^^^^^^^^^
+
+On large images, CFGFast automatically pages graph segments to the runtime
+database. Within each segment, node and edge storage grows in pages of
+4,096 slots to limit unused capacity. Most nodes use the block address as
+the start of their instruction list. Segments store a separate base and
+length for unusual layouts and long lists. Remote endpoints need only a
+node ID and two adjacency links. Edges in a segment can share a jump kind,
+statement index and instruction address prefix. The store writes full
+records to disk so that page contents remain independent.
+
+When the graph exceeds its budget, the store first tries to compact
+address indexes in the least recently used segments. It can then evict
+whole segments if necessary.
+
+Use ``cfg.graph.segment_stats()`` to inspect the budget, resident bytes,
+loads, evictions and writebacks. A graph that fits entirely in its budget
+can still have writebacks because CFGFast flushes dirty segments when the
+analysis finishes. The budget covers graph segments only. Functions, lift
+results and loader data also contribute to process memory use.
+
 Finding function starts
 ^^^^^^^^^^^^^^^^^^^^^^^
 

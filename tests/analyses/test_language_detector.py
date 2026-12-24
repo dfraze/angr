@@ -129,6 +129,29 @@ class TestLanguageDetectorRust(unittest.TestCase):
         assert det.language == "rust"
         assert any("string" in e or "rustc" in e for e in det.evidence) is True
 
+    def test_large_backer_markers_are_scored_once(self):
+        first = b"rustc 1.75.0\x00" + bytes(1024 * 1024) + b"/rustc/hash/library"
+        second = bytearray(b".cargo/registry/src\x00rustc 1.76.0\x00go.buildinfo")
+        obj = _make_mock_project().loader.main_object
+        obj.memory.backers.return_value = [(0, first), (len(first), second)]
+        scores = defaultdict(int)
+        evidence = []
+        LanguageDetector._check_strings(obj, scores, evidence)
+        assert dict(scores) == {"rust": 13, "go": 3}
+        assert evidence == [
+            "string: rustc 1.75.0",
+            "string: /rustc/ stdlib path marker",
+            "string: .cargo/registry marker",
+            "string: Go version/build marker",
+        ]
+
+    def test_marker_search_respects_backer_boundaries(self):
+        obj = _make_mock_project().loader.main_object
+        obj.memory.backers.return_value = [(0, b"rus"), (3, b"tc 1.75.0")]
+        scores = defaultdict(int)
+        LanguageDetector._check_strings(obj, scores, [])
+        assert not scores
+
 
 class TestLanguageDetectorGo(unittest.TestCase):
     """Test Go detection via symbols and sections."""

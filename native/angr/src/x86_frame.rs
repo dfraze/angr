@@ -5,6 +5,39 @@
 //! capstone agrees on, and every instruction must start where VEX says one does; anything else is None (ask
 //! capstone).
 
+/// Cheap filter before the length decoder. A pair can also be part of
+/// an immediate or displacement, so a hit still needs decoding.
+pub(crate) fn has_frame_pair(mut bytes: &[u8]) -> bool {
+    // The fixed array and bitwise operators let LLVM compare 16 pairs
+    // together on SSE2 and NEON. Overlap by one byte across vectors and
+    // end with the last full window so every pair is checked in bounds.
+    if bytes.len() > 16 {
+        let matches = |window: &[u8]| {
+            let w = window.first_chunk::<17>().unwrap();
+            let hits: [u8; 16] = std::array::from_fn(|i| {
+                let op = w[i];
+                let rm = w[i + 1];
+                u8::from(
+                    (op == 0x89) & (rm == 0xe5)
+                        | (op == 0x8b) & (rm == 0xec)
+                        | (op == 0x8d) & ((rm == 0x2c) | (rm == 0x6c) | (rm == 0xac)),
+                )
+            });
+            hits != [0; 16]
+        };
+        while bytes.len() > 32 {
+            if matches(bytes) {
+                return true;
+            }
+            bytes = &bytes[16..];
+        }
+        return matches(bytes) || (bytes.len() > 17 && matches(&bytes[bytes.len() - 17..]));
+    }
+    bytes
+        .windows(2)
+        .any(|w| matches!(w, [0x89, 0xe5] | [0x8b, 0xec] | [0x8d, 0x2c | 0x6c | 0xac]))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Other,
@@ -258,10 +291,18 @@ fn decode(b: &[u8], amd64: bool) -> Option<(usize, Kind)> {
 /// `CFGFast._bp_as_gpr_by_capstone` on the block `bytes` at `addr` whose VEX instruction starts are `insn_addrs`:
 /// Some(verdict), or None when it cannot be sure what capstone answers.
 pub fn bp_as_gpr(bytes: &[u8], addr: u64, insn_addrs: &[u64], amd64: bool) -> Option<bool> {
+    check_frame(bytes, addr, insn_addrs.iter().copied(), amd64)
+}
+
+pub(crate) fn check_frame(
+    bytes: &[u8],
+    addr: u64,
+    mut insn_addrs: impl Iterator<Item = u64>,
+    amd64: bool,
+) -> Option<bool> {
     let mut off = 0usize;
-    let mut k = 0usize;
     while off < bytes.len() {
-        if insn_addrs.get(k) != Some(&(addr + off as u64)) {
+        if insn_addrs.next() != Some(addr + off as u64) {
             return None;
         }
         let (len, kind) = decode(&bytes[off..], amd64)?;
@@ -269,14 +310,41 @@ pub fn bp_as_gpr(bytes: &[u8], addr: u64, insn_addrs: &[u64], amd64: bool) -> Op
             return Some(false);
         }
         off += len;
-        k += 1;
     }
-    (k == insn_addrs.len()).then_some(true)
+    insn_addrs.next().is_none().then_some(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_filter_checks_exact_pairs_across_boundaries() {
+        for (op, rm) in [
+            (0x89, 0xe5),
+            (0x8b, 0xec),
+            (0x8d, 0x2c),
+            (0x8d, 0x6c),
+            (0x8d, 0xac),
+        ] {
+            for len in 2..=97 {
+                let mut bytes = [0x90; 98];
+                for i in 0..len - 1 {
+                    bytes[i] = op;
+                    bytes[i + 1] = rm;
+                    assert!(has_frame_pair(&bytes[..len]));
+                    assert!(!has_frame_pair(&bytes[..i + 1]));
+                    assert!(!has_frame_pair(&bytes[i + 1..len]));
+                    bytes[i..i + 2].fill(0x90);
+                }
+            }
+        }
+        let mut bytes = [0; 33];
+        for pair in 0..=u16::MAX {
+            bytes[15..17].copy_from_slice(&pair.to_be_bytes());
+            assert_eq!(has_frame_pair(&bytes), has_frame_pair(&bytes[15..17]));
+        }
+    }
 
     fn starts(addr: u64, lens: &[u64]) -> Vec<u64> {
         let mut a = addr;

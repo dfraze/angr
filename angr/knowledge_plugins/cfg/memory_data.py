@@ -407,6 +407,21 @@ class MemoryDataDict:
             md = MemoryData._view(store, addr)
         self._views[addr] = md
 
+    def set_sweep_records(self, requests: list[tuple[int, int, str]], loader) -> None:
+        """Store sweep records in order. Most have no Python view and only a size and sort."""
+        views = self._views
+        store = self._store
+        for addr, size, sort in requests:
+            if sort in (MemoryDataSort.String, MemoryDataSort.UnicodeString):
+                md = MemoryData(addr, size, sort)
+                md.fill_content(loader)
+                self[addr] = md
+            elif addr in views:
+                # Existing references must continue to see the old record.
+                self[addr] = MemoryData(addr, size, sort)
+            else:
+                store.set(addr, size, None, sort, None, None, None)
+
     def __delitem__(self, addr: int) -> None:
         if not _is_addr(addr) or addr not in self._store:
             raise KeyError(addr)

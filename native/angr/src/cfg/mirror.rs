@@ -14,6 +14,14 @@ use pyo3::types::{PyDict, PyString};
 use pyo3::{PyTraverseError, PyVisit, intern};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// Hooks and syscall stubs often occupy a few windows outside the
+/// executable code. A single word can rule out all of their lookups.
+/// Windows 64 MiB apart share a bit, so a hit still needs an exact test.
+#[inline]
+pub(crate) fn address_bit(addr: u64) -> u64 {
+    1u64 << ((addr >> 20) & 63)
+}
+
 /// A Python container of addresses.
 #[derive(Default)]
 pub struct IntSetMirror {
@@ -21,6 +29,7 @@ pub struct IntSetMirror {
     len: usize,
     set: FxHashSet<u64>,
     exotic: bool,
+    pub(crate) windows: u64,
 }
 
 impl IntSetMirror {
@@ -31,13 +40,16 @@ impl IntSetMirror {
         }
         self.set.clear();
         self.exotic = false;
+        self.windows = 0;
         for item in obj.try_iter()? {
             match item?.extract::<u64>() {
                 Ok(v) => {
+                    self.windows |= address_bit(v);
                     self.set.insert(v);
                 }
                 Err(_) => {
                     self.exotic = true;
+                    self.windows = u64::MAX;
                     self.set.clear();
                     break;
                 }
@@ -48,10 +60,21 @@ impl IntSetMirror {
         Ok(())
     }
 
+    /// A negative lookup that cannot invoke a user-defined hash or equality
+    /// method while the scan holds the graph and the recovery store.
+    pub(crate) fn excludes(&self, table: &Bound<'_, PyDict>, addr: u64) -> bool {
+        !self.exotic
+            && self
+                .obj
+                .as_ref()
+                .is_some_and(|d| d.bind(table.py()).is(table))
+            && !self.set.contains(&addr)
+    }
+
     pub fn contains(&self, py: Python<'_>, addr: u64) -> PyResult<bool> {
         match &self.obj {
             Some(obj) if self.exotic => obj.bind(py).contains(addr),
-            _ => Ok(self.set.contains(&addr)),
+            _ => Ok(self.windows & address_bit(addr) != 0 && self.set.contains(&addr)),
         }
     }
 
@@ -59,6 +82,7 @@ impl IntSetMirror {
     pub fn add(&mut self, obj: &Bound<'_, PyAny>, addr: u64) -> PyResult<()> {
         obj.call_method1(intern!(obj.py(), "add"), (addr,))?;
         if !self.exotic {
+            self.windows |= address_bit(addr);
             self.set.insert(addr);
         }
         self.len = obj.len()?;
@@ -107,6 +131,7 @@ pub struct HookMirror {
     len: usize,
     table: FxHashMap<u64, HookFacts>,
     exotic: bool,
+    pub(crate) windows: u64,
 }
 
 impl HookMirror {
@@ -124,6 +149,7 @@ impl HookMirror {
         }
         self.table.clear();
         self.exotic = false;
+        self.windows = 0;
         for (addr, hooker) in dict.iter() {
             // a hook whose facts cannot be read raises where the scan uses it
             let facts = addr.extract::<u64>().and_then(|addr| {
@@ -137,10 +163,12 @@ impl HookMirror {
             });
             match facts {
                 Ok((addr, facts)) => {
+                    self.windows |= address_bit(addr);
                     self.table.insert(addr, facts);
                 }
                 Err(_) => {
                     self.exotic = true;
+                    self.windows = u64::MAX;
                     self.table.clear();
                     break;
                 }
@@ -159,11 +187,22 @@ impl HookMirror {
         }
     }
 
+    /// A negative lookup that cannot invoke a user-defined hash or equality
+    /// method while the scan holds the graph and the recovery store.
+    pub(crate) fn excludes(&self, table: &Bound<'_, PyDict>, addr: u64) -> bool {
+        !self.exotic
+            && self
+                .dict
+                .as_ref()
+                .is_some_and(|d| d.bind(table.py()).is(table))
+            && !self.table.contains_key(&addr)
+    }
+
     pub fn contains(&self, py: Python<'_>, addr: u64) -> PyResult<bool> {
         if self.exotic {
             return Ok(self.hooker(py, addr)?.is_some());
         }
-        Ok(self.table.contains_key(&addr))
+        Ok(self.windows & address_bit(addr) != 0 && self.table.contains_key(&addr))
     }
 
     /// The node size of the hook at `addr`, or None if the address is not hooked.

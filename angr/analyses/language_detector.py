@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from angr.analyses.analysis import AnalysesHub, Analysis
+from angr.rustylib.cfg.scan import marker_offsets
 
 if TYPE_CHECKING:
     from cle.backends import Backend
@@ -374,7 +375,7 @@ class LanguageDetector(Analysis):
         go_found = False
 
         for _start, data in memory.backers():
-            if isinstance(data, bytes):
+            if type(data) in (bytes, bytearray):
                 chunk = data
             elif hasattr(data, "read"):
                 continue  # skip stream-backed regions
@@ -387,14 +388,17 @@ class LanguageDetector(Analysis):
             remaining = max_scan - scanned
             if remaining <= 0:
                 break
-            chunk = chunk[:remaining]
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
             scanned += len(chunk)
 
-            if not rustc_found and b"rustc" in chunk:
+            idx, rustc_path, cargo_registry, *go = marker_offsets(
+                chunk, [b"rustc", b"/rustc/", b".cargo/registry", b"go1.", b"Go build", b"go.buildinfo"]
+            )
+            if not rustc_found and idx is not None:
                 rustc_found = True
                 scores["rust"] += 3
                 # Try to extract version
-                idx = chunk.find(b"rustc")
                 snippet = chunk[idx : idx + 40]
                 try:
                     evidence_str = snippet.split(b"\x00")[0].decode("ascii", errors="replace")[:40]
@@ -403,21 +407,23 @@ class LanguageDetector(Analysis):
                 evidence.append(f"string: {evidence_str}")
 
             # /rustc/<commit-hash>/library/... paths baked into panic messages by rustc
-            if not rustc_path_found and b"/rustc/" in chunk:
+            if not rustc_path_found and rustc_path is not None:
                 rustc_path_found = True
                 scores["rust"] += 5
                 evidence.append("string: /rustc/ stdlib path marker")
 
             # .cargo/registry/ paths from dependency sources, embedded in panics
-            if not cargo_registry_found and b".cargo/registry" in chunk:
+            if not cargo_registry_found and cargo_registry is not None:
                 cargo_registry_found = True
                 scores["rust"] += 5
                 evidence.append("string: .cargo/registry marker")
 
-            if not go_found and (b"go1." in chunk or b"Go build" in chunk or b"go.buildinfo" in chunk):
+            if not go_found and any(offset is not None for offset in go):
                 go_found = True
                 scores["go"] += 3
                 evidence.append("string: Go version/build marker")
+            if rustc_found and rustc_path_found and cargo_registry_found and go_found:
+                break
 
     # ------------------------------------------------------------------
     # Aggregation

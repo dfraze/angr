@@ -1,12 +1,14 @@
 # pylint:disable=too-many-boolean-expressions
 from __future__ import annotations
 
+import struct
 from typing import Any
 
 import capstone
 
 from angr.codenode import FuncNode
 from angr.knowledge_plugins.functions import Function
+from angr.rustylib.function_graph import SiteKind
 
 
 def is_function_security_check_cookie(func, project, security_cookie_addr: int) -> bool:
@@ -137,28 +139,46 @@ def is_function_security_check_cookie_strict(func: Function, project) -> tuple[b
 def is_function_security_init_cookie(func: Function, project, security_cookie_addr: int | None) -> bool:
     if func.is_plt or func.is_syscall or func.is_simprocedure:
         return False
-    # the function should have only one return point
-    if len(func.endpoints) == 1 and len(func.ret_sites) == 1:
-        # the function is normalized
-        ret_block = next(iter(func.ret_sites))
-        preds = [(pred.addr, pred.size) for pred in func.graph.predecessors(ret_block)]
-        if len(preds) != 2:
-            return False
-    elif len(func.endpoints) == 2 and len(func.ret_sites) == 2:
-        # the function is not normalized
-        ep0, ep1 = func.endpoints
-        if ep0.addr > ep1.addr:
-            ep0, ep1 = ep1, ep0
-        if ep0.addr + ep0.size == ep1.addr + ep1.size and ep0.addr < ep1.addr:
-            # overlapping block
-            preds = [(ep0.addr, ep1.addr - ep0.addr)]
-        else:
-            return False
-    else:
+    # Most functions simply read the cookie. Check the shape of their
+    # return sites before materializing endpoint sets and CodeNode objects.
+    graph = func._graph
+    if graph is None:
         return False
+    sites = graph.sites(SiteKind.RET)
+    if len(sites) not in (1, 2):
+        return False
+    incoming = graph.local_predecessors(sites[0]) if len(sites) == 1 else None
+    if incoming is not None and len(incoming) != 2:
+        return False
+    # Only the number and extent of endpoints matter. Aliases, hooks
+    # and existing Python node views retain normal CodeNode semantics.
+    endpoints = graph._block_endpoints() if type(func) is Function and func._node_objs is None else None
+    if endpoints is None:
+        endpoints = [(node.addr, node.size) for node in func.endpoints]
+    if len(endpoints) != len(sites):
+        return False
+    if incoming is not None:
+        preds = [graph.node(pred)[1:3] for pred in incoming]
+    else:
+        (a, size_a), (b, size_b) = sorted(endpoints)
+        if a == b or a + size_a != b + size_b:
+            return False
+        preds = [(a, b - a)]
     for node_addr, node_size in preds:
         # lift the block and check the last instruction
         block = project.factory.block(node_addr, size=node_size)
+        # Every RIP-relative mov from a register ends with disp32. Search
+        # the entire slice since disassembly can stop before its end.
+        if (
+            project.arch.name == "AMD64"
+            and (data := block.bytes) is not None
+            and not any(
+                data[i - 1] & 0xC7 == 0x05
+                and struct.unpack_from("<i", data, i)[0] + node_addr + i + 4 == security_cookie_addr
+                for i in range(2, len(data) - 3)
+            )
+        ):
+            continue
         if not block.instructions:
             continue
         if not block.capstone.insns:

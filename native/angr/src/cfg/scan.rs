@@ -18,7 +18,9 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -302,6 +304,12 @@ pub struct Snapshot {
     pub backers: Vec<Backer>,
     /// Backers are sorted by start and do not overlap, so point queries can bisect.
     simple_backers: bool,
+    // Most branches and block starts in a large image lie in one code
+    // section. Empty unless its complete lookup interval is unambiguous.
+    pub(crate) hot_code: std::ops::Range<u64>,
+    // First loader backer for every address in hot_code, if one covers
+    // the whole section. Store the index only. Reads still use live bytes.
+    code_backer: Option<usize>,
     pub arch: ArchInfo,
 }
 
@@ -316,6 +324,8 @@ impl Snapshot {
             loader_max_addr: 0,
             backers: Vec::new(),
             simple_backers: true,
+            hot_code: 0..0,
+            code_backer: None,
             arch: ArchInfo {
                 name: "AMD64".into(),
                 bytes: 8,
@@ -331,8 +341,42 @@ impl Snapshot {
         }
     }
 
+    fn largest_code_section(&self) -> Option<std::ops::Range<u64>> {
+        let (oi, obj) = self.objects[..self.loader_object_count]
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.is_main)?;
+        if matches!(obj.kind, BackendKind::Pseudo | BackendKind::MachO) {
+            return None;
+        }
+        let (si, sec) = obj
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_executable)
+            .max_by_key(|(_, s)| s.memsize)?;
+        let range = sec.vaddr..sec.vaddr.checked_add(sec.memsize)?;
+        // Both queries must reach the very same leaf of the section
+        // bisection. Each comparison partitions addresses at a single
+        // threshold, so that leaf also covers every point in between.
+        if range.is_empty()
+            || obj.sections_sorted.iter().filter(|&&i| i == si).count() != 1
+            || self.find_section_containing(range.start) != Some((oi, si))
+            || self.find_section_containing(range.end - 1) != Some((oi, si))
+        {
+            return None;
+        }
+        Some(range)
+    }
+
     /// The first backer (in order) containing `addr`: `Clemory.__getitem__`.
+    #[inline]
     fn backer_containing(&self, addr: u64) -> Option<&Backer> {
+        if self.hot_code.contains(&addr)
+            && let Some(i) = self.code_backer
+        {
+            return Some(&self.backers[i]);
+        }
         if self.simple_backers {
             let pos = self.backers.partition_point(|b| b.start <= addr);
             let b = &self.backers[pos.checked_sub(1)?];
@@ -342,12 +386,37 @@ impl Snapshot {
     }
 
     /// Index of the first backer (in order) whose end is past `addr`: `next(Clemory.backers(addr))`.
+    #[inline]
     fn backer_ending_after(&self, addr: u64) -> Option<usize> {
+        if self.hot_code.contains(&addr)
+            && let Some(i) = self.code_backer
+        {
+            return Some(i);
+        }
         if self.simple_backers {
             let pos = self.backers.partition_point(|b| b.end() <= addr);
             return (pos < self.backers.len()).then_some(pos);
         }
         self.backers.iter().position(|b| b.end() > addr)
+    }
+
+    /// For a drain over the hot section, resolve the live backer once.
+    /// A missing pair (including a backer boundary) must fall back to
+    /// the full, possibly discontiguous prefix check.
+    pub(crate) fn padding_probe(&self, min_length: u64) -> impl Fn(u64) -> bool + '_ {
+        let backer = self
+            .code_backer
+            .filter(|_| min_length >= 2)
+            .map(|i| &self.backers[i]);
+        move |addr| {
+            debug_assert!(self.hot_code.contains(&addr));
+            if let Some(b) = backer
+                && let Some([a, b, ..]) = b.bytes().get((addr - b.start) as usize..)
+            {
+                return a == b;
+            }
+            true
+        }
     }
 
     /// `loader.memory[addr]`.
@@ -371,6 +440,20 @@ impl Snapshot {
         }
         let off = (addr - b.start) as usize;
         let data = b.bytes().get(off..off + size)?;
+        if let Ok(word) = <[u8; 8]>::try_from(data) {
+            return Some(if big_endian {
+                u64::from_be_bytes(word)
+            } else {
+                u64::from_le_bytes(word)
+            });
+        }
+        if let Ok(word) = <[u8; 4]>::try_from(data) {
+            return Some(u64::from(if big_endian {
+                u32::from_be_bytes(word)
+            } else {
+                u32::from_le_bytes(word)
+            }));
+        }
         Some(if big_endian {
             data.iter().fold(0u64, |acc, &x| (acc << 8) | x as u64)
         } else {
@@ -403,6 +486,21 @@ impl Snapshot {
             idx += 1;
         }
         if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// Avoid allocating a temporary buffer for a byte comparison within
+    /// a backer. Across boundaries, keep the normal partial-read rules.
+    #[inline]
+    pub(crate) fn window(&self, addr: u64, n: usize) -> Option<Cow<'_, [u8]>> {
+        if n == 0 {
+            return None;
+        }
+        let b = &self.backers[self.backer_ending_after(addr)?];
+        let start = usize::try_from(addr.checked_sub(b.start)?).ok()?;
+        if let Some(bytes) = b.bytes().get(start..start.checked_add(n)?) {
+            return Some(Cow::Borrowed(bytes));
+        }
+        self.load_bytes(addr, n).map(Cow::Owned)
     }
 
     /// The lowest mapped address at or after `addr`.
@@ -480,6 +578,9 @@ impl Snapshot {
 
     /// `CFGBase._addrs_belong_to_same_section`.
     pub fn addrs_belong_to_same_section(&self, a: u64, b: u64) -> bool {
+        if self.hot_code.contains(&a) {
+            return self.hot_code.contains(&b);
+        }
         let Some(oi) = self.find_object_containing(a, false) else {
             return self.find_object_containing(b, false).is_none();
         };
@@ -824,32 +925,49 @@ impl LoaderSnapshot {
             .iter()
             .map(|(start, obj)| Backer::new(*start, obj))
             .collect::<PyResult<Vec<_>>>()?;
-        let simple_backers = backers.windows(2).all(|w| w[0].end() <= w[1].start);
+        // A range wrapping past u64::MAX also breaks the ordering of
+        // backer ends required by partition_point and the hot-code hint.
+        let simple_backers = backers.iter().all(|b| b.start <= b.end())
+            && backers.windows(2).all(|w| w[0].end() <= w[1].start);
         let mut function_prologs = arch.function_prologs;
         function_prologs.sort();
         let mut thumb_prologs = arch.thumb_prologs;
         thumb_prologs.sort();
+        let mut snapshot = Snapshot {
+            hot_code: 0..0,
+            code_backer: None,
+            objects,
+            loader_object_count,
+            loader_min_addr,
+            loader_max_addr,
+            backers,
+            simple_backers,
+            arch: ArchInfo {
+                name: arch.name,
+                bytes: arch.bytes,
+                bits: arch.bits,
+                big_endian: arch.big_endian,
+                instruction_alignment: arch.instruction_alignment.unwrap_or(0),
+                nop_instruction: arch.nop_instruction,
+                function_prologs,
+                thumb_prologs,
+                branch_delay_slot: arch.branch_delay_slot,
+                call_pushes_ret: arch.call_pushes_ret,
+            },
+        };
+        snapshot.hot_code = snapshot.largest_code_section().unwrap_or(0..0);
+        // Earlier backers end at or before the first byte. They also
+        // cannot precede this backer on any later point query.
+        let code = &snapshot.hot_code;
+        if !code.is_empty()
+            && let Some(i) = snapshot.backer_ending_after(code.start)
+            && snapshot.backers[i].start <= code.start
+            && code.end <= snapshot.backers[i].end()
+        {
+            snapshot.code_backer = Some(i);
+        }
         Ok(Self {
-            inner: Arc::new(Snapshot {
-                objects,
-                loader_object_count,
-                loader_min_addr,
-                loader_max_addr,
-                backers,
-                simple_backers,
-                arch: ArchInfo {
-                    name: arch.name,
-                    bytes: arch.bytes,
-                    bits: arch.bits,
-                    big_endian: arch.big_endian,
-                    instruction_alignment: arch.instruction_alignment.unwrap_or(0),
-                    nop_instruction: arch.nop_instruction,
-                    function_prologs,
-                    thumb_prologs,
-                    branch_delay_slot: arch.branch_delay_slot,
-                    call_pushes_ret: arch.call_pushes_ret,
-                },
-            }),
+            inner: Arc::new(snapshot),
         })
     }
 
@@ -1180,16 +1298,10 @@ struct GoPreamble {
     regex: Regex,
     anchored: Regex,
     branch: BranchKind,
-    alignment: usize,
-    anchors: &'static [&'static [u8]],
+    anchors: &'static [[u8; 4]],
 }
 
-fn build_preamble(
-    pattern: &str,
-    branch: BranchKind,
-    alignment: usize,
-    anchors: &'static [&'static [u8]],
-) -> GoPreamble {
+fn build_preamble(pattern: &str, branch: BranchKind, anchors: &'static [[u8; 4]]) -> GoPreamble {
     let build = |p: &str| {
         RegexBuilder::new(p)
             .unicode(false)
@@ -1200,27 +1312,26 @@ fn build_preamble(
         regex: build(pattern),
         anchored: build(&format!("^(?:{pattern})")),
         branch,
-        alignment,
         anchors,
     }
 }
 
-static ARM_ANCHORS: [&[u8]; 2] = [b"\x08\x10\x9a\xe5", b"\x0c\x10\x9a\xe5"];
-static A64_ANCHORS: [&[u8]; 4] = [
-    b"\x90\x0b\x40\xf9",
-    b"\x90\x0f\x40\xf9",
-    b"\x81\x0b\x40\xf9",
-    b"\x81\x0f\x40\xf9",
+static ARM_ANCHORS: [[u8; 4]; 2] = [*b"\x08\x10\x9a\xe5", *b"\x0c\x10\x9a\xe5"];
+static A64_ANCHORS: [[u8; 4]; 4] = [
+    *b"\x90\x0b\x40\xf9",
+    *b"\x90\x0f\x40\xf9",
+    *b"\x81\x0b\x40\xf9",
+    *b"\x81\x0f\x40\xf9",
 ];
 
 static GO_AMD64: LazyLock<GoPreamble> =
-    LazyLock::new(|| build_preamble(&amd64_pattern(), BranchKind::X86, 1, &[]));
+    LazyLock::new(|| build_preamble(&amd64_pattern(), BranchKind::X86, &[]));
 static GO_X86: LazyLock<GoPreamble> =
-    LazyLock::new(|| build_preamble(&x86_pattern(), BranchKind::X86, 1, &[]));
+    LazyLock::new(|| build_preamble(&x86_pattern(), BranchKind::X86, &[]));
 static GO_ARM: LazyLock<GoPreamble> =
-    LazyLock::new(|| build_preamble(&arm_pattern(), BranchKind::Arm, 4, &ARM_ANCHORS));
+    LazyLock::new(|| build_preamble(&arm_pattern(), BranchKind::Arm, &ARM_ANCHORS));
 static GO_A64: LazyLock<GoPreamble> =
-    LazyLock::new(|| build_preamble(&a64_pattern(), BranchKind::Aarch64, 4, &A64_ANCHORS));
+    LazyLock::new(|| build_preamble(&a64_pattern(), BranchKind::Aarch64, &A64_ANCHORS));
 
 fn go_preamble(arch_name: &str) -> Option<&'static GoPreamble> {
     match arch_name {
@@ -1284,19 +1395,6 @@ fn branch_target(branch: BranchKind, caps: &regex::bytes::Captures<'_>, end: usi
     }
 }
 
-fn find_all_overlapping(blob: &[u8], needle: &[u8]) -> Vec<usize> {
-    let mut out = Vec::new();
-    if needle.is_empty() || blob.len() < needle.len() {
-        return out;
-    }
-    for pos in 0..=blob.len() - needle.len() {
-        if &blob[pos..pos + needle.len()] == needle {
-            out.push(pos);
-        }
-    }
-    out
-}
-
 /// `find_go_stack_check_preambles(blob, arch_name, base)`: `(start, end, branch_target)` offsets into `blob`
 /// of every preamble whose stack-growth branch goes forward.
 pub fn find_go_stack_check_preambles(
@@ -1307,35 +1405,45 @@ pub fn find_go_stack_check_preambles(
     let Some(pre) = go_preamble(arch_name) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut push = |start: usize, end: usize, caps: &regex::bytes::Captures<'_>| {
-        let target = branch_target(pre.branch, caps, end);
-        if target > end as i64 {
-            out.push((start, end, target as usize));
-        }
+    let hit = |offset: usize, caps: regex::bytes::Captures<'_>| {
+        let m = caps.get(0).expect("whole match");
+        let end = offset + m.end();
+        let target = branch_target(pre.branch, &caps, end);
+        (target > end as i64).then_some((offset + m.start(), end, target as usize))
     };
     if pre.anchors.is_empty() {
-        for caps in pre.regex.captures_iter(blob) {
-            let m = caps.get(0).expect("whole match");
-            push(m.start(), m.end(), &caps);
-        }
-        return out;
+        return pre
+            .regex
+            .captures_iter(blob)
+            .filter_map(|caps| hit(0, caps))
+            .collect();
     }
-    let mut positions: BTreeSet<usize> = BTreeSet::new();
-    for anchor in pre.anchors {
-        for pos in find_all_overlapping(blob, anchor) {
-            if (base.wrapping_add(pos as u64)).is_multiple_of(pre.alignment as u64) {
-                positions.insert(pos);
-            }
+
+    // ARM and AArch64 have four-byte aligned, four-byte anchors. Split only the
+    // possible starts; each match still sees the full suffix across chunk boundaries.
+    let offset = (base.wrapping_neg() & 3) as usize;
+    let (words, _) = blob.get(offset..).unwrap_or_default().as_chunks::<4>();
+    let check = |(i, word): (usize, &[u8; 4])| {
+        if !pre.anchors.contains(word) {
+            return None;
         }
+        let pos = offset + 4 * i;
+        hit(pos, pre.anchored.captures(&blob[pos..])?)
+    };
+    if blob.len() >= PARALLEL_SCAN_BYTES
+        && let Some(pool) = crate::cfg::parallel::pool()
+    {
+        pool.install(|| {
+            words
+                .par_iter()
+                .enumerate()
+                .with_min_len(32768)
+                .filter_map(check)
+                .collect()
+        })
+    } else {
+        words.iter().enumerate().filter_map(check).collect()
     }
-    for pos in positions {
-        if let Some(caps) = pre.anchored.captures(&blob[pos..]) {
-            let m = caps.get(0).expect("whole match");
-            push(pos + m.start(), pos + m.end(), &caps);
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1343,6 +1451,7 @@ pub fn find_go_stack_check_preambles(
 // ---------------------------------------------------------------------------------------------------------------
 
 const PROLOGUE_SCAN_PADDING: usize = 64;
+const PARALLEL_SCAN_BYTES: usize = 512 * 1024;
 
 /// `to - from` as a signed integer, saturated to the range of an i64.
 pub(crate) fn signed_distance(to: u64, from: u64) -> i64 {
@@ -1397,6 +1506,11 @@ fn compile_prologs(patterns: &[Vec<u8>]) -> Vec<Prolog> {
         .collect()
 }
 
+/// Match starts relative to the whole backer.
+fn regex_starts(re: &Regex, blob: &[u8], lo: usize) -> Vec<usize> {
+    re.find_iter(blob).map(|m| m.start() + lo).collect()
+}
+
 /// Match starts (relative to the whole backer) of `prolog` within `backer[lo..endpos]`.
 fn prolog_match_starts(
     prolog: &Prolog,
@@ -1406,10 +1520,7 @@ fn prolog_match_starts(
     fallback: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<usize>> {
     match prolog {
-        Prolog::Native(re) => Ok(re
-            .find_iter(&backer.bytes()[lo..endpos])
-            .map(|m| m.start() + lo)
-            .collect()),
+        Prolog::Native(re) => Ok(regex_starts(re, &backer.bytes()[lo..endpos], lo)),
         Prolog::Python(pattern) => {
             let Some(cb) = fallback else {
                 return Err(PyValueError::new_err(format!(
@@ -1439,6 +1550,15 @@ pub fn func_addrs_from_prologues(
         Vec::new()
     };
     let thumb_regexes = compile_prologs(&arch.thumb_prologs);
+    // A Python fallback may modify the backer. In that case run every pattern in sequence.
+    let native: Option<Vec<_>> = regexes
+        .iter()
+        .chain(&thumb_regexes)
+        .map(|p| match p {
+            Prolog::Native(re) => Some(re),
+            Prolog::Python(_) => None,
+        })
+        .collect();
     let is_arm = arch.is_arm();
     let alignment = arch.instruction_alignment.max(1);
     let binary = &snap.objects[binary_idx];
@@ -1455,10 +1575,35 @@ pub fn func_addrs_from_prologues(
             let blob_rva = start_ + lo as u64;
             let blob_mva = blob_rva.wrapping_add(base);
 
-            let mut covered: HashSet<u64> = HashSet::new();
-            for (p_start, p_end, target) in
-                find_go_stack_check_preambles(blob, &arch.name, blob_mva)
+            // Split by pattern, never by byte range: matches can cross any proposed boundary.
+            // Keep the GIL while workers read the exported buffers. Indexed collection preserves
+            // pattern order, and Go coverage is applied before the ordinary prologues as usual.
+            let go = || find_go_stack_check_preambles(blob, &arch.name, blob_mva);
+            let (preambles, starts) = if blob.len() >= PARALLEL_SCAN_BYTES
+                && let Some(patterns) = &native
+                && patterns.len() > 1
+                && let Some(pool) = crate::cfg::parallel::pool()
             {
+                pool.install(|| {
+                    rayon::join(go, || {
+                        patterns
+                            .par_iter()
+                            .map(|re| regex_starts(re, blob, lo))
+                            .collect()
+                    })
+                })
+            } else {
+                (go(), Vec::new())
+            };
+            let mut starts = starts.into_iter();
+            let mut matches = |prolog: &Prolog| {
+                starts.next().map_or_else(
+                    || prolog_match_starts(prolog, backer, lo, endpos, fallback),
+                    Ok,
+                )
+            };
+            let mut covered: HashSet<u64> = HashSet::new();
+            for (p_start, p_end, target) in preambles {
                 if !addr_in_regions(exec_regions, blob_mva.wrapping_add(target as u64)) {
                     continue;
                 }
@@ -1470,7 +1615,7 @@ pub fn func_addrs_from_prologues(
             }
 
             for regex in &regexes {
-                for m in prolog_match_starts(regex, backer, lo, endpos, fallback)? {
+                for m in matches(regex)? {
                     let position = m as u64 + start_;
                     if covered.contains(&position) {
                         continue;
@@ -1489,7 +1634,7 @@ pub fn func_addrs_from_prologues(
                 }
             }
             for regex in &thumb_regexes {
-                for m in prolog_match_starts(regex, backer, lo, endpos, fallback)? {
+                for m in matches(regex)? {
                     let position = m as u64 + start_;
                     if position.is_multiple_of(alignment) {
                         let mapped = position.wrapping_add(base);
@@ -1562,6 +1707,7 @@ enum Core {
     Continue,
 }
 
+#[derive(Clone)]
 pub struct Sweep {
     pub snap: Arc<Snapshot>,
     /// CFG recovery regions, sorted by start.
@@ -1592,6 +1738,15 @@ impl Sweep {
         (addr < end).then_some(end)
     }
 
+    /// Hoist the region search out of a batch whose addresses all lie
+    /// in the same code section. An intervening start takes precedence
+    /// even if its region is nested entirely within the first.
+    pub(crate) fn covering_end(&self, code: &std::ops::Range<u64>) -> Option<u64> {
+        let pos = self.regions.partition_point(|r| r.0 <= code.start);
+        let (_, end) = self.regions[pos.checked_sub(1)?];
+        (end >= code.end && self.regions.get(pos).is_none_or(|r| r.0 >= code.end)).then_some(end)
+    }
+
     /// `CFGBase._next_address_in_regions`.
     pub fn next_address_in_regions(&self, addr: u64) -> Option<u64> {
         if self.inside_regions(addr) {
@@ -1609,9 +1764,13 @@ impl Sweep {
     pub fn set_next_addr(&mut self, next_addr: Option<i128>) -> PyResult<()> {
         self.resume_from = match next_addr {
             None => None,
-            Some(n) => Some(u64::try_from(n + 1).map_err(|_| {
-                PyValueError::new_err(format!("next_addr {n} is not in -1..2^64-1"))
-            })?),
+            Some(n) => Some(
+                n.checked_add(1)
+                    .and_then(|a| u64::try_from(a).ok())
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!("next_addr {n} is not in -1..2^64-1"))
+                    })?,
+            ),
         };
         Ok(())
     }
@@ -1786,6 +1945,27 @@ impl Sweep {
         Ok(0)
     }
 
+    /// A single backer cannot change under this borrow. The next region
+    /// start can change the answer to inside_regions even before this
+    /// region ends (for example, with nested recovery ranges).
+    fn matching_span(&self, snap: &Snapshot, addr: u64, value: u8) -> usize {
+        let pos = self.regions.partition_point(|r| r.0 <= addr);
+        if pos == 0 {
+            return 0;
+        }
+        let end = self.regions[pos - 1].1;
+        let end = self.regions.get(pos).map_or(end, |r| end.min(r.0));
+        if end <= addr {
+            return 0;
+        }
+        let Some(backer) = snap.backer_containing(addr) else {
+            return 0;
+        };
+        let lo = (addr - backer.start) as usize;
+        let hi = (end.min(backer.end()) - backer.start) as usize;
+        crate::cfg::simd::matching_prefix(&backer.bytes()[lo..hi], value)
+    }
+
     /// `CFGFast._scan_for_repeating_bytes`.
     pub fn scan_for_repeating_bytes(
         &self,
@@ -1807,6 +1987,14 @@ impl Sweep {
                 Some(_) => break,
             }
             addr += 1;
+            // Preserve callback order and point lookups for overlapping
+            // backers. Once a run is established, a contiguous span can
+            // advance directly to a mismatch or the next boundary.
+            if repeating_length >= 2 && bytes.callback.is_none() && bytes.snap.simple_backers {
+                let n = self.matching_span(bytes.snap, addr, val) as u64;
+                addr += n;
+                repeating_length += n;
+            }
         }
         Ok(if repeating_length >= threshold {
             repeating_length
@@ -1825,29 +2013,73 @@ impl Sweep {
         let Some(region_end) = self.region_end(start_addr) else {
             return 0;
         };
+        self.repeating_before(start_addr, region_end, min_length, ignore)
+    }
+
+    /// A predicted block needs only the threshold decision. Leave
+    /// scanning beyond that prefix to the path that consumes the run.
+    #[inline]
+    pub(crate) fn repeated_prefix(
+        &self,
+        start_addr: u64,
+        region_end: u64,
+        min_length: u64,
+        ignore: Option<u8>,
+    ) -> Option<u8> {
+        let threshold = usize::try_from(min_length).ok()?;
         if region_end - start_addr < min_length {
-            return 0;
+            return None;
         }
-        let Some(head) = self.snap.load_bytes(start_addr, min_length as usize) else {
-            return 0;
-        };
+        // Most starts fail on their first few live bytes. Compare 16
+        // adjacent pairs directly in the loader's first backer, before
+        // attempting a potentially discontiguous threshold-length read.
+        if min_length > 16 {
+            let b = &self.snap.backers[self.snap.backer_ending_after(start_addr)?];
+            let offset = usize::try_from(start_addr.checked_sub(b.start)?).ok()?;
+            let bytes = b.bytes().get(offset..)?;
+            if bytes.len() >= 17 {
+                if bytes[..16] != bytes[1..17] || ignore == Some(bytes[0]) {
+                    return None;
+                }
+                if let Some(rest) = bytes.get(17..threshold) {
+                    let filler = bytes[0];
+                    return (crate::cfg::simd::matching_prefix(rest, filler) == rest.len())
+                        .then_some(filler);
+                }
+            }
+        }
+        let head = self.snap.window(start_addr, threshold)?;
         if (head.len() as u64) < min_length {
-            return 0;
+            return None;
         }
         let filler = head[0];
-        if ignore == Some(filler) || head.iter().any(|&b| b != filler) {
-            return 0;
+        if ignore == Some(filler) || crate::cfg::simd::matching_prefix(&head, filler) != head.len()
+        {
+            return None;
         }
+        Some(filler)
+    }
+
+    pub(crate) fn repeating_before(
+        &self,
+        start_addr: u64,
+        region_end: u64,
+        min_length: u64,
+        ignore: Option<u8>,
+    ) -> u64 {
+        let Some(filler) = self.repeated_prefix(start_addr, region_end, min_length, ignore) else {
+            return 0;
+        };
         let mut length = min_length;
         while start_addr + length < region_end {
             let n = 0x1000u64.min(region_end - start_addr - length) as usize;
-            let Some(chunk) = self.snap.load_bytes(start_addr + length, n) else {
+            let Some(chunk) = self.snap.window(start_addr + length, n) else {
                 break;
             };
             if chunk.is_empty() {
                 break;
             }
-            let matched = chunk.iter().take_while(|&&b| b == filler).count();
+            let matched = crate::cfg::simd::matching_prefix(&chunk, filler);
             length += matched as u64;
             if matched < chunk.len() {
                 break;
@@ -2530,6 +2762,25 @@ fn regex_find_all(pattern: &[u8], blob: &[u8]) -> Option<Vec<usize>> {
     Some(re.find_iter(blob).map(|m| m.start()).collect())
 }
 
+/// Find the first occurrence of each marker in a single loader backer.
+/// Keep the buffer export and GIL for the whole search. No worker calls
+/// Python or observes a match spanning two different backers.
+#[pyfunction]
+fn marker_offsets(blob: &Bound<'_, PyAny>, needles: Vec<Vec<u8>>) -> PyResult<Vec<Option<usize>>> {
+    let backer = Backer::new(0, blob)?;
+    let data = backer.bytes();
+    let find = |needle: &Vec<u8>| memchr::memmem::find(data, needle);
+    let hits = if data.len() >= 1024 * 1024
+        && needles.len() > 1
+        && let Some(pool) = crate::cfg::parallel::pool()
+    {
+        pool.install(|| needles.par_iter().map(find).collect())
+    } else {
+        needles.iter().map(find).collect()
+    };
+    Ok(hits)
+}
+
 #[pymodule]
 pub fn import(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LoaderSnapshot>()?;
@@ -2539,12 +2790,99 @@ pub fn import(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_func_addrs_from_prologues, m)?)?;
     m.add_function(wrap_pyfunction!(backer_exec_slices_py, m)?)?;
     m.add_function(wrap_pyfunction!(regex_find_all, m)?)?;
+    m.add_function(wrap_pyfunction!(marker_offsets, m)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_repeated_bytes_across_backers_and_overlapping_regions() {
+        Python::initialize();
+        Python::attach(|py| {
+            use pyo3::types::PyByteArray;
+            let mut snap = Snapshot::empty_for_tests();
+            let a = PyByteArray::new(py, &[0xcc; 13]);
+            let b = PyByteArray::new(py, &[0xcc; 100]);
+            snap.backers.push(Backer::new(100, a.as_any()).unwrap());
+            snap.backers.push(Backer::new(113, b.as_any()).unwrap());
+            snap.hot_code = 100..113;
+            snap.code_backer = Some(0);
+            {
+                let check = snap.padding_probe(2);
+                assert!(check(111));
+                assert!(check(112));
+                a.set_item(12, 1).unwrap();
+                assert!(!check(111));
+                assert!(check(112));
+                assert!(snap.padding_probe(1)(111));
+                a.set_item(12, 0xcc).unwrap();
+            }
+            let snap = LoaderSnapshot {
+                inner: Arc::new(snap),
+            };
+            let sweep =
+                LinearSweepState::new(&snap, vec![(100, 230)], vec![], 0, 0.0, 0, false).inner;
+            let run = |n| sweep.repeating_byte_run_length(101, n, None);
+            for n in [1, 12, 16, 17, 32, 64, 112] {
+                assert_eq!(run(n), 112);
+            }
+            assert_eq!(run(113), 0);
+            assert_eq!(sweep.repeated_prefix(101, 230, 112, None), Some(0xcc));
+            assert_eq!(sweep.repeated_prefix(101, 230, 113, None), None);
+            assert_eq!(sweep.repeated_prefix(101, 230, 112, Some(0xcc)), None);
+            assert_eq!(sweep.repeated_prefix(101, 212, 112, None), None);
+            assert_eq!(sweep.repeating_byte_run_length(101, 64, Some(0xcc)), 0);
+            // Check the in-backer path as the bytes change under the
+            // snapshot, including the boundary of its first comparison.
+            for i in 0..64 {
+                b.set_item(i, 1).unwrap();
+                assert_eq!(sweep.repeated_prefix(113, 230, 64, None), None);
+                assert_eq!(
+                    sweep.repeated_prefix(113, 230, 17, None),
+                    (i >= 17).then_some(0xcc)
+                );
+                b.set_item(i, 0xcc).unwrap();
+            }
+            assert_eq!(sweep.repeated_prefix(113, 230, 64, Some(0xcc)), None);
+            b.set_item(52, 0).unwrap();
+            assert_eq!(run(64), 64);
+            assert_eq!(run(65), 0);
+            for i in 0..64 {
+                let (array, k) = if i < 12 { (&a, i + 1) } else { (&b, i - 12) };
+                array.set_item(k, 0).unwrap();
+                assert_eq!(run(64), 0);
+                assert_eq!(sweep.repeated_prefix(101, 230, 64, None), None);
+                array.set_item(k, 0xcc).unwrap();
+            }
+            let mut nested = sweep.clone();
+            nested.regions.push((117, 150));
+            assert_eq!(sweep.covering_end(&(100..230)), Some(230));
+            assert_eq!(nested.covering_end(&(101..117)), Some(230));
+            assert_eq!(nested.covering_end(&(101..118)), None);
+            assert_eq!(nested.covering_end(&(117..150)), Some(150));
+            assert_eq!(nested.covering_end(&(117..151)), None);
+            assert_eq!(nested.covering_end(&(99..117)), None);
+            let source = ByteSource {
+                snap: &snap.inner,
+                callback: None,
+            };
+            for scan in [&sweep, &nested] {
+                let length = if scan.regions.len() == 1 { 65 } else { 50 };
+                for (value, expected) in [(None, length - 1), (Some(0xcc), length), (Some(0), 0)] {
+                    let count = |min| {
+                        scan.scan_for_repeating_bytes(&source, 100, value, min)
+                            .unwrap()
+                    };
+                    assert_eq!(count(0), expected);
+                    assert_eq!(count(expected), expected);
+                    assert_eq!(count(expected + 1), 0);
+                }
+            }
+        });
+    }
 
     #[test]
     fn python_byte_regex_translation() {
