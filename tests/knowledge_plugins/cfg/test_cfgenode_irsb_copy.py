@@ -97,6 +97,55 @@ class TestCFGENodeIRSBCopy(unittest.TestCase):
         stock = CFGENode(0x401000, irsb.size, None, block_id=bid, vm_vpc=7)
         assert stock == node and node == stock and hash(stock) == hash(node)
 
+    def test_clone_inherited_slots_and_dynamic_fields(self):
+        class DynamicPut(pyvex.stmt.Put):
+            pass
+
+        class TaggedPut(DynamicPut):
+            __slots__ = "tagged_data"  # noqa: PLC0205 - exercise the legal single-slot spelling
+
+        irsb = _lift(STRAIGHT)
+        data = pyvex.expr.Const(pyvex.const.U64(4))
+        stmt = TaggedPut(data, 8)
+        stmt.tagged_data = [data]
+        stmt.dynamic_data = data
+        irsb.statements.append(stmt)
+        cloned = clone_irsb(irsb).statements[-1]
+        assert cloned.offset == stmt.offset
+        assert cloned.data is not data
+        assert cloned.tagged_data is not stmt.tagged_data
+        assert cloned.tagged_data[0] is cloned.data is cloned.dynamic_data
+
+    def test_copy_partial_slots_and_repeated_reads(self):
+        irsb = _lift(STRAIGHT)
+        read = pyvex.expr.RdTmp(3)
+        first = pyvex.stmt.WrTmp(4, read)
+        second = pyvex.stmt.Put(read, 8)
+        partial = pyvex.stmt.WrTmp(5, read)
+        del partial.data
+        irsb.statements.extend((first, second, partial))
+
+        a, b, c = clone_irsb(irsb).statements[-3:]
+        assert a.data is b.data and a.data is not read
+        assert c.tmp == 5 and not hasattr(c, "data")
+        a.tmp = 7
+        assert first.tmp == 4
+
+    def test_copy_propagates_nested_attribute_errors(self):
+        class MarkedRead(pyvex.expr.RdTmp):
+            pass
+
+        class Marker:
+            def __deepcopy__(self, memo):
+                raise AttributeError("failed to copy marker")
+
+        irsb = _lift(STRAIGHT)
+        read = MarkedRead(2)
+        read.marker = Marker()
+        irsb.statements.append(pyvex.stmt.WrTmp(4, read))
+        with self.assertRaisesRegex(AttributeError, "failed to copy marker"):
+            clone_irsb(irsb)
+
     def test_clone_matches_deepcopy(self):
         irsb = _lift(BRANCH)
         assert irsb.exit_statements  # populate the lazy cache so that the clone must remap the cache

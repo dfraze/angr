@@ -3,9 +3,11 @@ from __future__ import annotations
 import copy
 import logging
 import traceback
+from functools import cache
 from typing import TYPE_CHECKING
 
 import archinfo
+import pyvex
 from archinfo.arch_soot import SootAddressDescriptor
 from pyvex.enums import VEXObject
 
@@ -29,44 +31,98 @@ _l = logging.getLogger(__name__)
 
 AddressType = int | SootAddressDescriptor
 
-_IR_SLOTS: dict[type, tuple[str, ...]] = {}
+
+@cache
+def _ir_fields(cls: type) -> tuple[tuple[str, ...], bool]:
+    """Find the fields once per IR class. Most nodes have only slots."""
+    names: list[str] = []
+    has_dict = False
+    for klass in cls.__mro__:
+        fields = vars(klass)
+        has_dict |= "__dict__" in fields
+        slots = fields.get("__slots__", ())
+        for name in (slots,) if isinstance(slots, str) else slots:
+            if name not in ("__dict__", "__weakref__") and name not in names:
+                names.append(name)
+    return tuple(names), has_dict
 
 
-def _ir_slots(cls: type) -> tuple[str, ...]:
-    slots = _IR_SLOTS.get(cls)
-    if slots is None:
-        names: list[str] = []
-        for klass in cls.__mro__:
-            for name in getattr(klass, "__slots__", ()):
-                if name not in ("__dict__", "__weakref__") and name not in names:
-                    names.append(name)
-        slots = _IR_SLOTS[cls] = tuple(names)
-    return slots
+def _ir_layout(cls: type, *names: str) -> type | None:
+    """Use direct field access only for a known, complete slot layout."""
+    return cls if _ir_fields(cls) == (names, False) else None
+
+
+_RD_TMP = _ir_layout(pyvex.expr.RdTmp, "_tmp")
+_WR_TMP = _ir_layout(pyvex.stmt.WrTmp, "data", "tmp")
+_PUT = _ir_layout(pyvex.stmt.Put, "data", "offset")
+_CONST = _ir_layout(pyvex.expr.Const, "_con")
+_GET = _ir_layout(pyvex.expr.Get, "offset", "ty_int")
+_IMARK = _ir_layout(pyvex.stmt.IMark, "addr", "len", "delta")
+_INT_CONSTANTS = frozenset(
+    _ir_layout(cls, "_value")
+    for cls in (pyvex.const.U1, pyvex.const.U8, pyvex.const.U16, pyvex.const.U32, pyvex.const.U64)
+)
 
 
 def _clone_ir(obj, memo: dict):
     t = type(obj)
+    if t is int or t is str or obj is None or t is bool or t is float or t is bytes:
+        return obj
     if t is list:
         return [_clone_ir(x, memo) for x in obj]
     if t is tuple:
         return tuple(_clone_ir(x, memo) for x in obj)
     if isinstance(obj, VEXObject):
-        new = memo.get(id(obj))
+        key = id(obj)
+        new = memo.get(key)
         if new is not None:
             return new
         new = object.__new__(t)
-        memo[id(obj)] = new
-        for name in _ir_slots(t):
+        memo[key] = new
+        # These exact classes are common on a lifted block. Keep the
+        # general copier for subclasses, dynamic fields and unusual values.
+        try:
+            if t is _RD_TMP and type(obj._tmp) is int:
+                new._tmp = obj._tmp
+                return new
+            if t is _WR_TMP and type(obj.tmp) is int:
+                new.tmp = obj.tmp
+                new.data = _clone_ir(obj.data, memo)
+                return new
+            if t is _PUT and type(obj.offset) is int:
+                new.offset = obj.offset
+                new.data = _clone_ir(obj.data, memo)
+                return new
+            if t is _CONST:
+                new._con = _clone_ir(obj._con, memo)
+                return new
+            if t is _GET and type(obj.offset) is int and type(obj.ty_int) is int:
+                new.offset, new.ty_int = obj.offset, obj.ty_int
+                return new
+            if t is _IMARK and type(obj.addr) is int and type(obj.len) is int and type(obj.delta) is int:
+                new.addr, new.len, new.delta = obj.addr, obj.len, obj.delta
+                return new
+            if t in _INT_CONSTANTS and type(obj._value) is int:
+                new._value = obj._value
+                return new
+        except AttributeError as error:
+            # Fall back for an uninitialized slot on this object only.
+            # A child that failed to copy may already be in the memo.
+            if error.obj is not obj:
+                raise
+        slots, has_dict = _ir_fields(t)
+        for name in slots:
             try:
                 value = getattr(obj, name)
             except AttributeError:
                 continue
-            setattr(new, name, _clone_ir(value, memo))
-        attrs = getattr(obj, "__dict__", None)
-        if attrs:
-            new.__dict__.update({k: _clone_ir(v, memo) for k, v in attrs.items()})
+            if type(value) is not int and type(value) is not str and value is not None:
+                value = _clone_ir(value, memo)
+            setattr(new, name, value)
+        if has_dict:
+            new.__dict__.update({k: _clone_ir(v, memo) for k, v in vars(obj).items()})
         return new
-    if t in (int, str, bytes, bool, float, type(None)) or isinstance(obj, archinfo.Arch):
+    if isinstance(obj, archinfo.Arch):
         return obj
     return copy.deepcopy(obj, memo)
 
