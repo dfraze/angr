@@ -16,6 +16,7 @@ from angr.ailment.expression import (
     BinaryOp,
     BinaryOpKind,
     Const,
+    Convert,
     DirtyExpression,
     Insert,
     VirtualVariable,
@@ -108,6 +109,15 @@ class TestRustCodegenHandlers(unittest.TestCase):
         m = self._manager()
         expr = BinaryOp(m.next_atom(), BinaryOpKind.CmpORD, [Const(m.next_atom(), 1, 32), Const(m.next_atom(), 2, 32)])
         self.assertRegex(_render(self.codegen._handle(expr)), r"CmpORD\(1,\s*2\)")
+
+    def test_one_bit_conversions_have_rust_integer_types(self):
+        m = self._manager()
+        for signed, expected in ((True, "i8"), (False, "u8")):
+            with self.subTest(signed=signed):
+                src = Const(m.next_atom(), 1, 32, type=RustSimTypeInt(32, signed=signed))
+                expr = Convert(m.next_atom(), 32, 1, signed, src)
+                out = _render(self.codegen._handle(expr))
+                assert out.endswith(f" as {expected}")
 
     def test_insert(self):
         m = self._manager()
@@ -252,8 +262,16 @@ class TestRustCodegenHandlers(unittest.TestCase):
         text = dec.codegen.text
         assert re.search(r"vvar_\d+\{", text) is None
         assert "& -0x40" not in text
-        # a later dynamic adjustment of the stack pointer still leaves a register variable
-        assert re.search(r"rsp = &v\d+ - v\d+", text) is not None
+        # The stack adjustment feeds the destination register of the byte copy.
+        # The copy's counter and its destination must remain separate variables.
+        init = re.search(r"for \((v\d+) = &v\d+ as &u8 - (v\d+); \2;", text)
+        assert init is not None
+        dest, count = init.groups()
+        assert dest != count
+        assert re.search(rf"let {dest}: \*u8;\s+// rdi\b", text)
+        assert f"{count} -= 1;" in text
+        assert f"*({dest} as &u8) =" in text
+        assert f"{dest} += 1;" in text
 
 
 class TestRustStoreWidth(unittest.TestCase):

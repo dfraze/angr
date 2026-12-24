@@ -146,7 +146,24 @@ type RenderResult = tuple[str, PositionMapping, PositionMapping, InstructionMapp
 INDENT_DELTA = 4
 
 _ORDER_CMP_OPS = frozenset({BinaryOpKind.CmpLT, BinaryOpKind.CmpLE, BinaryOpKind.CmpGT, BinaryOpKind.CmpGE})
-_TRUTH_OPS = frozenset(map(str, _ORDER_CMP_OPS)) | {"CmpEQ", "CmpNE", "LogicalAnd", "LogicalOr"}
+# C comparisons yield the int 0 or 1, including comparisons of floating-point operands.
+_C_COMPARISONS = frozenset(
+    {
+        "CmpEQ",
+        "CmpNE",
+        "CmpLE",
+        "CmpLT",
+        "CmpGT",
+        "CmpGE",
+        "CmpEQF",
+        "CmpNEF",
+        "CmpLEF",
+        "CmpLTF",
+        "CmpGTF",
+        "CmpGEF",
+    }
+)
+_TRUTH_OPS = _C_COMPARISONS | {"LogicalAnd", "LogicalOr"}
 _INT_TYPES = (SimTypeInt, SimTypeChar, SimTypeNum)
 _FP_TYPES_BY_BITS: dict[int, type[SimTypeFloat]] = {
     32: SimTypeFloat,
@@ -2680,30 +2697,7 @@ class CUnaryOp(CExpression, UnaryOpNode):
         yield ")", paren
 
 
-_NON_ASSOCIATIVE_OPS = frozenset(
-    {
-        "Sub",
-        "Div",
-        "Mod",
-        "Shl",
-        "Shr",
-        "Sar",
-        "CmpEQ",
-        "CmpNE",
-        "CmpLE",
-        "CmpLT",
-        "CmpGT",
-        "CmpGE",
-        "SubF",
-        "DivF",
-        "CmpEQF",
-        "CmpNEF",
-        "CmpLEF",
-        "CmpLTF",
-        "CmpGTF",
-        "CmpGEF",
-    }
-)
+_NON_ASSOCIATIVE_OPS = _C_COMPARISONS | {"Sub", "Div", "Mod", "Shl", "Shr", "Sar", "SubF", "DivF"}
 
 
 class CBinaryOp(CExpression, BinaryOpNode):
@@ -7381,7 +7375,7 @@ class MakeTypecastsImplicit(CStructuredCodeWalker):
         # a store does not read the lhs
         self._mark_sign_blind(obj.lhs)
         if isinstance(obj.lhs, CVariable):
-            obj.lhs = self._narrow_occurrence(obj.lhs, lvalue=True)
+            obj.lhs = self._typed_occurrence(obj.lhs, lvalue=True)
         else:
             obj.lhs = self.handle(obj.lhs)
         if (
@@ -7428,19 +7422,41 @@ class MakeTypecastsImplicit(CStructuredCodeWalker):
         return super().handle_CUnaryOp(obj)
 
     def handle_CVariable(self, obj: CVariable):
-        return self._narrow_occurrence(obj, lvalue=False)
+        return self._typed_occurrence(obj, lvalue=False)
 
-    def _narrow_occurrence(self, cvar: CVariable, lvalue: bool) -> CExpression:
+    def _typed_occurrence(self, cvar: CVariable, lvalue: bool) -> CExpression:
         """
-        Make an occurrence that is typed with a narrower integer than the declaration of its variable access the
-        low part only. Unified variables of different sizes share one declaration, and a bare occurrence would use
-        the whole declared variable.
+        Access an integer at its own width when another version of the same variable determines the declaration.
         """
-        occ_ty = self._narrower_occurrence_type(cvar)
-        if occ_ty is None:
+        if cvar.type is None or not cvar.variable.size:
             return cvar
         declared = self._declared_type(cvar)
+        if declared is None:
+            return cvar
+        base = unpack_typeref(declared)
         codegen = cvar.codegen
+        if isinstance(base, SimTypeArray):
+            # The SSA value may be an integer even though the stack slot is declared as an array.
+            # A bare read would decay to its address, and an array cannot be assigned to.
+            var, unified = cvar.variable, cvar.unified_variable
+            access = (getattr(codegen, "cnode2ailexpr", None) or {}).get(cvar)
+            integer = int_width_and_signedness(unpack_typeref(cvar.type))
+            if (
+                isinstance(var, SimStackVariable)
+                and isinstance(unified, SimStackVariable)
+                and var.offset == unified.offset
+                and isinstance(access, Expr.VirtualVariable)
+                and integer is not None
+                and access.bits == integer[0]
+                and codegen._is_leading_bytes_of_composite(access, var, base)
+            ):
+                ptr = SimTypePointer(cvar.type).with_arch(codegen.project.arch)
+                return CUnaryOp("Dereference", CTypeCast(declared, ptr, cvar, codegen=codegen), codegen=codegen)
+            return cvar
+
+        occ_ty = self._narrower_occurrence_type(cvar, base)
+        if occ_ty is None:
+            return cvar
         arch = codegen.project.arch
         if not lvalue and (isinstance(cvar.variable, SimRegisterVariable) or arch.memory_endness == "Iend_LE"):
             low = CTypeCast(declared, occ_ty, cvar, codegen=codegen)
@@ -7450,16 +7466,14 @@ class MakeTypecastsImplicit(CStructuredCodeWalker):
         ptr = CTypeCast(ref.type, SimTypePointer(occ_ty).with_arch(arch), ref, codegen=codegen)
         return CUnaryOp("Dereference", ptr, codegen=codegen)
 
-    def _narrower_occurrence_type(self, cvar: CVariable) -> SimType | None:
+    @staticmethod
+    def _narrower_occurrence_type(cvar: CVariable, declared: SimType) -> SimType | None:
         """
         Get the integer type of an occurrence whose variable and type are narrower than its declaration. Return
         None when the occurrence is as wide as the declaration. The width comes from the variable.
         """
-        if cvar.type is None or not cvar.variable.size:
-            return None
-        declared = self._declared_type(cvar)
         occ = int_width_and_signedness(unpack_typeref(cvar.type))
-        dec = None if declared is None else int_width_and_signedness(unpack_typeref(declared))
+        dec = int_width_and_signedness(declared)
         bits = cvar.variable.size * cvar.codegen.project.arch.byte_width
         if occ is None or dec is None or bits >= dec[0] or occ[0] >= dec[0]:
             return None

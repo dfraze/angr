@@ -155,8 +155,15 @@ class TestStructMemberAccess(unittest.TestCase):
         m = re.search(r"^\s+unsigned int (v\d+)\[2\];", text, re.MULTILINE)
         assert m is not None, text
         var = m.group(1)
-        # the 8 bytes in the array are returned, not its address
-        assert re.search(rf"return \*\(\w+ \*\){var};", text) is not None, text
+        # The first call initializes the array. The eight-byte load must survive the overwrite and the second call.
+        load = re.search(
+            rf"init_int_pair\(&?{var}\);\s+"
+            rf"(v\d+) = \*\(unsigned long long \*\){var};\s+"
+            rf"\*\(uint64_t \*\){var} = [^;]+;\s+"
+            rf"init_int_pair\(&?{var}\);\s+return \1;",
+            text,
+        )
+        assert load is not None and load.group(1) != var, text
 
     def test_write_stack_array_of_the_same_size(self):
         # the function stores an 8-byte zero to a stack array of two 4-byte elements
@@ -272,22 +279,36 @@ class TestStructMemberAccess(unittest.TestCase):
         m = re.search(r"^\s+st_\w+ (v\d+);", text, re.MULTILINE)
         assert m is not None, text
         var = m.group(1)
-        # the low 4 of the leading 8 bytes are read without taking the address of a dereference
-        assert re.search(rf"\(\*\(unsigned int \*\)&?{var}\.padding_0(\[0\])?\)", text) is not None, text
+        # Both loads must precede the second call, which can change the contents of the struct.
+        field = rf"&{var}\.padding_0\[0\]"
+        loads = re.search(
+            rf"init_record_tail\(&{var}\);\s+"
+            rf"(v\d+) = \*\(uint64_t \*\){field};\s+"
+            rf"(v\d+) = \*\(unsigned int \*\){field};\s+"
+            rf"init_record_tail\(&{var}\);",
+            text,
+        )
+        assert loads is not None, text
+        wide, narrow = loads.groups()
+        assert wide != narrow and f"return add_one({narrow}) + {wide};" in text, text
         assert "&*" not in text, text
 
     def test_extract_beyond_leading_array_member(self):
         # the function reads the leading 4 bytes of a stack struct with 2 bytes of padding and returns the third byte
         _, dec = self._decompile_dec("read_byte_past_stack_struct_padding", "init_padded_record")
         text = dec.codegen.text
-        assert re.search(r"^\s+char padding_0\[2\];", text, re.MULTILINE) is not None, text
-        ret = next(
+        assert re.search(r"^\s+unsigned char padding_0\[2\];", text, re.MULTILINE) is not None, text
+        # The shift is saved before the second call. The return now reads the saved byte.
+        saved = next(
             stmt
             for block in dec.clinic.graph.nodes
             for stmt in block.statements
-            if isinstance(stmt, ailment.Stmt.Return)
+            if isinstance(stmt, Assignment) and isinstance(stmt.src, ailment.Expr.Convert)
         )
-        vvar = ret.ret_exprs[0].operands[0].operands[0]
+        shift = saved.src.operand
+        assert isinstance(shift, BinaryOp) and shift.op == BinaryOpKind.Shr
+        assert isinstance(shift.operands[1], Const) and shift.operands[1].value == 16
+        vvar = shift.operands[0]
         assert isinstance(vvar, ailment.Expr.VirtualVariable) and vvar.was_stack and vvar.bits == 32
 
         def byte_at(offset: int) -> str:

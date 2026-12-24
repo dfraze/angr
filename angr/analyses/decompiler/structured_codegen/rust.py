@@ -4420,15 +4420,14 @@ class RustStructuredCodeGenerator(BaseStructuredCodeGenerator, Analysis):
 
         # width of converted type is easy
         if 64 >= expr.to_bits > 32:
-            dst_type: RustSimTypeInt | SimTypeChar = RustSimTypeInt(64)
+            dst_type = RustSimTypeInt(64)
         elif 32 >= expr.to_bits > 16:
             dst_type = RustSimTypeInt(32)
         elif 16 >= expr.to_bits > 8:
             dst_type = RustSimTypeInt(16)
-        elif 8 >= expr.to_bits > 1:
+        elif 8 >= expr.to_bits >= 1:
+            # One-bit conversions use the smallest Rust integer type too.
             dst_type = RustSimTypeInt(8)
-        elif expr.to_bits == 1:
-            dst_type = SimTypeChar()  # FIXME: Add a SimTypeBit?
         else:
             dst_type = RustSimTypeInt(expr.to_bits)
             # raise UnsupportedNodeTypeError("Unsupported conversion bits %s." % expr.to_bits)

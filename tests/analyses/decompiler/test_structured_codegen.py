@@ -268,6 +268,27 @@ class TestConvertRendering(unittest.TestCase):
         # we cast the 8-bit negation to 8 bits because nothing says that only its low bits are used
         assert isinstance(neg, CTypeCast) and isinstance(neg.expr.operand, CTypeCast)
 
+    def test_floating_comparisons_promote_without_a_sign_cast(self):
+        arch = self.codegen.project.arch
+        ty = SimTypeDouble().with_arch(arch)
+        a = CVariable(SimRegisterVariable(16, 8), variable_type=ty, codegen=self.codegen)
+        b = CVariable(SimRegisterVariable(24, 8), variable_type=ty, codegen=self.codegen)
+        one = CConstant(1, SimTypeInt().with_arch(arch), codegen=self.codegen)
+        uchar = SimTypeChar(signed=False).with_arch(arch)
+        for op in (
+            BinaryOpKind.CmpEQF,
+            BinaryOpKind.CmpNEF,
+            BinaryOpKind.CmpLTF,
+            BinaryOpKind.CmpLEF,
+            BinaryOpKind.CmpGTF,
+            BinaryOpKind.CmpGEF,
+        ):
+            with self.subTest(op=op):
+                cmp = CBinaryOp(op, a, b, codegen=self.codegen)
+                cast = CTypeCast(cmp.type, uchar, cmp, codegen=self.codegen)
+                add = CBinaryOp("Add", cast, one, codegen=self.codegen)
+                assert MakeTypecastsImplicit().handle(add).lhs is cmp
+
     def test_widening_cast_stays_where_c_would_compute_narrower(self):
         arch = self.codegen.project.arch
         int_ty, ll_ty = SimTypeInt().with_arch(arch), SimTypeLongLong().with_arch(arch)
@@ -1018,6 +1039,33 @@ class TestStackVVarReference(unittest.TestCase):
     def test_offset_that_is_not_the_slot_is_ignored(self):
         # the variable is declared at another offset, so the offset of the variable says nothing about this slot
         assert self._ref(SimTypeFixedSizeArray(SimTypeChar(), 16), -0xB0, -0xC4, 8) == "v"
+
+    def test_integer_access_when_another_version_declares_a_stack_array(self):
+        cg = self.codegen
+        slot = SimStackVariable(-0xD0, 8, ident="array", name="buf")
+        scalar = SimStackVariable(slot.offset, 4, ident="field")
+        ty = SimTypeInt(signed=False).with_arch(self.proj.arch)
+        access = CVariable(scalar, unified_variable=slot, variable_type=ty, codegen=cg)
+        vvar = Expr.VirtualVariable(
+            next(self.idx), next(self.idx), 32, Expr.VirtualVariableCategory.STACK, oident=slot.offset
+        )
+        cg._variable_map.set_variable(vvar, scalar, 0)
+        cg.cnode2ailexpr[access] = vvar
+        walker = MakeTypecastsImplicit()
+        walker._declared[slot] = SimTypeArray(ty, 2).with_arch(self.proj.arch)
+        try:
+            # An integer read and write access the bytes. An address keeps the original array.
+            assert walker.handle(access).c_repr() == "*(unsigned int *)buf"
+            store = CAssignment(access, CConstant(1, ty, codegen=cg), codegen=cg)
+            assert walker.handle(store).lhs.c_repr() == "*(unsigned int *)buf"
+            ref = CUnaryOp("Reference", access, codegen=cg)
+            assert walker.handle(ref).operand is access
+            # A member at an offset cannot be read from the base of the array.
+            cg._variable_map.set_variable(vvar, scalar, 4)
+            assert walker.handle(access) is access
+        finally:
+            del cg.cnode2ailexpr[access]
+            cg._variable_map.set_variable(vvar, None)
 
 
 class TestGotoRendering(unittest.TestCase):
