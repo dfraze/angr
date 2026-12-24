@@ -72,6 +72,20 @@ class TestMemory(unittest.TestCase):
                 for size in (9, None):
                     assert bv_slice(value, -1, size, rev, 8) is (value[31:24] if rev else value[7:0])
 
+    def test_sparse_word_holes_and_partial_overwrites(self):
+        old, new = [], []
+        for width in (*range(2, 10), 16):
+            end = 5 + width
+            for offset in range(5, end):
+                values = DynamicDictList(max_size=32)
+                values.fill_range(5, offset, old)
+                values.fill_range(offset + 1, end, old)
+                assert values.get_uniform(5, end) is None
+                values[offset] = new  # Equal values from separate writes are not interchangeable.
+                assert values.get_uniform(5, end) is None
+                values[offset] = old
+                assert values.get_uniform(5, end) is old
+
     def test_list_page_ranges_across_density_threshold(self):
         end = LIST2DICT_THRESHOLD
         values = DynamicDictList(max_size=end + 8)

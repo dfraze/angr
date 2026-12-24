@@ -103,6 +103,23 @@ class DynamicDictList[VT]:
             value = sparse.get(start)
             if value is None:
                 return None
+            # Avoid a range for short reads. A partial write can change
+            # any byte of the word, so check them all by identity.
+            if (width := stop - start) <= 8:
+                if width > 4:
+                    if not (value is sparse.get(start + 1) is sparse.get(start + 2) is sparse.get(start + 3)):
+                        return None
+                    start += 4
+                    width -= 4
+                    if sparse.get(start) is not value:
+                        return None
+                if width >= 2 and sparse.get(start + 1) is not value:
+                    return None
+                if width >= 3 and sparse.get(start + 2) is not value:
+                    return None
+                if width == 4 and sparse.get(start + 3) is not value:
+                    return None
+                return value
             for index in range(start + 1, stop):
                 if sparse.get(index) is not value:
                     return None
