@@ -184,8 +184,8 @@ class PagedMemoryMixin[PageType: PageBase](
         ):
             return PagedMemoryMixin.store(self, addr, data, size=size, inspect=inspect, action=None)
         endness = self.endness
-        if type(page) is UltraPage and data.op == "BVV" and not data.annotations:
-            item = data.args[0]
+        if type(page) is UltraPage and (value := data._unannotated_bvv) is not None:
+            item = value
         else:
             item = SimMemoryObject(data, addr, endness, length=size)
         page = page.acquire_unique()
@@ -329,8 +329,8 @@ class PagedMemoryMixin[PageType: PageBase](
         ):
             # Below the Concat splitting threshold, a complete value needs no generator.
             # UltraPage accepts a plain integer for an unannotated concrete value.
-            if self.PAGE_TYPE is UltraPage and data.op == "BVV" and not data.annotations:
-                item = data.args[0]
+            if self.PAGE_TYPE is UltraPage and (value := data._unannotated_bvv) is not None:
+                item = value
             else:
                 item = SimMemoryObject(data, addr, endness, length=size)
             # Go through the normal write path for permissions, page ownership and history.

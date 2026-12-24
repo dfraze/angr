@@ -27,8 +27,8 @@ l = logging.getLogger(name=__name__)
 
 def calc_paritybit(p, msb=7, lsb=0):
     p_part = p[msb:lsb] if len(p) > msb else p
-    if type(p_part) is claripy.ast.BV and p_part.op == "BVV" and not p_part.annotations:
-        return claripy.BVV(1 ^ (p_part.concrete_value.bit_count() & 1), 1)
+    if (value := _literal_integer(p_part)) is not None:
+        return claripy.BVV(1 ^ (value.bit_count() & 1), 1)
 
     b = claripy.BVV(1, 1)
     for i in range(p_part.size()):

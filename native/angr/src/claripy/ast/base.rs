@@ -134,6 +134,26 @@ impl Base {
         )?)
     }
 
+    /// Return the value of an unannotated BVV, without simplifying other terms.
+    #[getter]
+    fn _unannotated_bvv<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> Result<Option<Bound<'py, PyAny>>, ClaripyError> {
+        let AstOp::BVV(value) = self.inner.op() else {
+            return Ok(None);
+        };
+        if !self.annotations.is_empty() {
+            return Ok(None);
+        }
+        // Avoid constructing an args tuple for machine words. For larger
+        // integers reuse the tuple's cached Python value on subsequent reads.
+        Ok(Some(match value.to_u64() {
+            Some(n) => n.into_bound_py_any(py)?,
+            None => self.args(py)?.get_item(0)?,
+        }))
+    }
+
     #[getter]
     pub fn symbolic(&self) -> bool {
         self.inner.symbolic()

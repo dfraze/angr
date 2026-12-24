@@ -5,9 +5,28 @@ import unittest
 from array import array
 
 from angr import claripy
+from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 
 
 class TestBVOperations(unittest.TestCase):
+    def test_unannotated_bvv(self):
+        for value, width in ((0, 0), (0, 8), (255, 8), (2**64 - 1, 64), (42, 128), (2**127 + 3, 128)):
+            with self.subTest(value=value, width=width):
+                x = claripy.BVV(value, width)
+                assert x._unannotated_bvv == value
+                assert x._unannotated_bvv == x.args[0]
+
+        literal = claripy.BVV(1234, 32)
+        for annotation in (UninitializedAnnotation(), SimplificationAvoidanceAnnotation()):
+            annotated = literal.annotate(annotation)
+            assert annotated.op == "BVV" and annotated._unannotated_bvv is None
+            assert literal._unannotated_bvv == 1234
+
+        symbol = claripy.BVS("x", 32)
+        assert symbol._unannotated_bvv is None
+        assert (symbol + literal)._unannotated_bvv is None
+        assert claripy.BoolV(True)._unannotated_bvv is None
+
     def test_bvv_byte_inputs(self):
         for size in (0, 1, 4, 7, 8, 9, 16, 17, 32, 129, 512):
             data = bytes(i % 256 for i in range(size))
@@ -213,8 +232,6 @@ class TestBVOperations(unittest.TestCase):
                         self.assertTrue(result.identical(logical))
 
     def test_shifts_keep_annotated_inputs(self):
-        from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
-
         # A non-relocatable marker must remain on the original operand.
         marker = SimplificationAvoidanceAnnotation()
         left = claripy.BVV(0x9A, 8).annotate(marker)

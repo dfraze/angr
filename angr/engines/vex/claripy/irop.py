@@ -243,9 +243,7 @@ def _wide_shift_count(width, count):
 
 def _literal_integer(arg):
     # Evaluating an annotated constant as a Python int would discard its annotations.
-    if type(arg) is claripy.ast.BV and arg.op == "BVV" and not arg.annotations:
-        return arg.args[0]
-    return None
+    return arg._unannotated_bvv if type(arg) is claripy.ast.BV else None
 
 
 generic_names = set()
