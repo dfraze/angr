@@ -33,6 +33,20 @@ fn test_cancel_add_sub() -> Result<()> {
 }
 
 #[test]
+fn test_cancel_keeps_first_occurrence_order() -> Result<()> {
+    let ctx = Context::new();
+    let x = ctx.bvs("x", 129)?;
+    let y = ctx.bvs("y", 129)?;
+    let z = ctx.bvs("z", 129)?;
+    let sum = ctx.add_many([z.clone(), x.clone(), y.clone()])?;
+    let expected = ctx.add(&z, &y)?;
+    assert_eq!(ctx.sub(&sum, &x)?.simplify()?, expected);
+    assert_eq!(ctx.add(&sum, ctx.neg(&x)?)?.simplify()?, expected);
+    assert_eq!(ctx.neg(ctx.sub(&x, sum)?)?.simplify()?, expected);
+    Ok(())
+}
+
+#[test]
 fn test_partial_cancel_and_coefficients() -> Result<()> {
     let ctx = Context::new();
     let a = ctx.bvs("a", 32)?;

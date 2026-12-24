@@ -465,9 +465,7 @@ pub(crate) fn simplify_bv<'c>(
         }
         AstOp::Neg(..) => {
             let inner = state.get_child_simplified(0)?;
-            let minus_one = BitVec::ones(inner.size());
-            if let Some(result) =
-                super::linear::cancel_terms(ctx, inner.size(), vec![(inner.clone(), minus_one)])?
+            if let Some(result) = super::linear::cancel_terms(ctx, inner.size(), &[], Some(&inner))?
             {
                 return Ok(result);
             }
@@ -483,15 +481,7 @@ pub(crate) fn simplify_bv<'c>(
             let simplified = state.get_all_simplified()?;
 
             let size = simplified[0].size();
-            let one = BitVec::from((1, size));
-            if let Some(result) = super::linear::cancel_terms(
-                ctx,
-                size,
-                simplified
-                    .iter()
-                    .map(|c| (c.clone(), one.clone()))
-                    .collect(),
-            )? {
+            if let Some(result) = super::linear::cancel_terms(ctx, size, &simplified, None)? {
                 return Ok(result);
             }
 
@@ -601,14 +591,9 @@ pub(crate) fn simplify_bv<'c>(
             let lhs = state.get_child_simplified(0)?;
             let rhs = state.get_child_simplified(1)?;
             let size = lhs.size();
-            if let Some(result) = super::linear::cancel_terms(
-                ctx,
-                size,
-                vec![
-                    (lhs.clone(), BitVec::from((1, size))),
-                    (rhs.clone(), BitVec::ones(size)),
-                ],
-            )? {
+            if let Some(result) =
+                super::linear::cancel_terms(ctx, size, std::slice::from_ref(&lhs), Some(&rhs))?
+            {
                 return Ok(result);
             }
             match (lhs.op(), rhs.op()) {

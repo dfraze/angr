@@ -35,31 +35,34 @@ fn sum<'c>(ctx: &'c Context<'c>, mut args: Vec<AstRef<'c>>) -> Result<AstRef<'c>
     }
 }
 
-/// Cancel terms in the sum `sum(coeff_i * roots_i)` of width `size`.
-/// This function returns `None` unless an occurrence of a symbolic term disappears.
+/// Cancel terms in a sum with an optional subtrahend, all of width `size`.
+/// A negation is the case with no positive terms.
 pub(super) fn cancel_terms<'c>(
     ctx: &'c Context<'c>,
     size: u32,
-    roots: Vec<(AstRef<'c>, BitVec)>,
+    positive: &[AstRef<'c>],
+    negative: Option<&AstRef<'c>>,
 ) -> Result<Option<AstRef<'c>>, ClarirsError> {
-    let nested = roots.iter().any(|(r, _)| {
+    // Most sums have no nested arithmetic or repeated symbolic terms. Inspect
+    // borrowed nodes before allocating coefficients and cloning their Arcs.
+    let count = positive.len() + usize::from(negative.is_some());
+    let roots = positive.iter().chain(negative);
+    let nested = roots.clone().any(|r| {
         matches!(
             r.op(),
             AstOp::Add(_) | AstOp::Sub(..) | AstOp::Neg(_) | AstOp::Mul(_)
         )
     });
     if !nested {
-        let mut symbolic = roots
-            .iter()
-            .filter(|(r, _)| !matches!(r.op(), AstOp::BVV(_)));
-        let repeated = match roots.len() {
+        let mut symbolic = roots.filter(|r| !matches!(r.op(), AstOp::BVV(_)));
+        let repeated = match count {
             0..=2 => match (symbolic.next(), symbolic.next()) {
-                (Some((a, _)), Some((b, _))) => a.hash() == b.hash(),
+                (Some(a), Some(b)) => a.hash() == b.hash(),
                 _ => false,
             },
             _ => {
-                let mut seen = ahash::AHashSet::with_capacity(roots.len());
-                !symbolic.all(|(r, _)| seen.insert(r.hash()))
+                let mut seen = ahash::AHashSet::with_capacity(count);
+                !symbolic.all(|r| seen.insert(r.hash()))
             }
         };
         if !repeated {
@@ -67,8 +70,15 @@ pub(super) fn cancel_terms<'c>(
         }
     }
 
-    let mut stack = roots;
-    stack.reverse();
+    // Pop the operands in source order, ending with the negative term.
+    let mut stack = Vec::with_capacity(count);
+    if let Some(r) = negative {
+        stack.push((r.clone(), BitVec::ones(size)));
+    }
+    if !positive.is_empty() {
+        let one = BitVec::from((1, size));
+        stack.extend(positive.iter().rev().map(|r| (r.clone(), one.clone())));
+    }
     let mut terms: Vec<Term<'c>> = Vec::new();
     let mut index: AHashMap<u64, usize> = AHashMap::new();
     let mut constant = BitVec::zeros(size);
