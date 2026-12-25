@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from functools import cache, lru_cache
-from types import FunctionType
+from types import FunctionType, MethodType
 
 import pyvex
 from pyvex.expr import Binop, Const, Get, RdTmp
@@ -19,6 +19,8 @@ from angr.engines.vex.claripy.datalayer import _type_bits
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 from angr.engines.vex.heavy import heavy
 from angr.engines.vex.heavy.actions import TrackActionsMixin
+from angr.engines.vex.heavy.inspect import _idle_inspector
+from angr.engines.vex.light import VEXMixin
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimError, SimValueError
 from angr.sim_state import SimState
@@ -63,6 +65,8 @@ _DISPATCH_HOOKS = frozenset(
         "_perform_vex_expr_Op",
         "_analyze_vex_expr_CCall_arg",
         "_analyze_vex_expr_Load_addr",
+        "_analyze_vex_stmt_Store_address",
+        "_analyze_vex_stmt_Store_data",
     )
 )
 _SLOW_EXIT = frozenset(
@@ -186,6 +190,26 @@ class VMFastpath:
 
     def _native_load(self, expr, addr):
         return self._perform_vex_expr_Load(addr, expr.ty, expr.end)
+
+    def _prepare_native_store(self, stmt):
+        # Keep the normal statement events around both operands and the write.
+        handler = self._vex_stmt_handlers[stmt.tag_int]
+        if (
+            type(handler) is not MethodType
+            or handler.__self__ is not self
+            or handler.__func__ is not VEXMixin._handle_vex_stmt_Store
+        ):
+            return False
+        if self.state.supports_inspect:
+            inspector = _idle_inspector(self.state, "statement")
+            if inspector is None or inspector.action_attrs_set:
+                return False
+            inspector.attrs.statement = self.stmt_idx
+        return True
+
+    def _native_store(self, stmt, addr, data):
+        self._perform_vex_stmt_Store(addr, data, stmt.end)
+        self._ctf_observe_store(addr, data, stmt)
 
     def _call_vex_helper(self, func, args):
         if (

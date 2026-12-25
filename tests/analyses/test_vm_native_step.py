@@ -9,14 +9,14 @@ import pytest
 import pyvex
 from pyvex.enums import IRCallee
 from pyvex.expr import ITE, Binop, CCall, Const, Get, Load, RdTmp, Unop
-from pyvex.stmt import Exit, IMark, Put, WrTmp
+from pyvex.stmt import Exit, IMark, Put, Store, WrTmp
 
 import angr
 from angr import claripy
 from angr import sim_options as o
 from angr.analyses.symbolizer.symbolizer import PropagatorEmulatedEngine
 from angr.analyses.vm_deobfuscation.vm_deobfuscation import InputConcretizeEngine
-from angr.analyses.vm_fastpath import _executor
+from angr.analyses.vm_fastpath import VMInternalBreakpoint, _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.successors import SimSuccessors
 from angr.engines.vex.claripy import ccall
@@ -269,6 +269,66 @@ def _vm(arch="x86", *, inspect=True, sat=True):
     engine = PropagatorEmulatedEngine(project=project)
     engine.private_state = True
     return engine, state
+
+
+def test_store_operands_and_write_callback_follow_statement_order():
+    engine, state = _vm()
+    engine.state = state
+    engine._native_block = True
+    state.scratch.temps = [claripy.BVV(0x2000, 32), claripy.BVV(1, 16)]
+    addr, data = RdTmp(0), RdTmp(1)
+    store = Store(addr, data, "Iend_BE")
+    events = []
+
+    def visit(expr, value):
+        events.append(expr)
+        if expr is addr:
+            state.scratch.temps[1] = claripy.BVV(0xCAFE, 16)
+        return value
+
+    def redirect(s):
+        events.append("write")
+        assert s.inspect.statement == s.scratch.stmt_idx == 0
+        assert s.inspect.mem_write_address is state.scratch.temps[0]
+        assert s.inspect.mem_write_expr is state.scratch.temps[1]
+        s.inspect.mem_write_address = claripy.BVV(0x2004, 32)
+
+    state.inspect.add_breakpoint("mem_write", VMInternalBreakpoint(when=angr.BP_BEFORE, action=redirect))
+    with patch.object(engine, "_ctf_observe_store") as observe:
+        _executor().run(engine, [store], visit, None)
+    assert events == [addr, data, "write"]
+    observe.assert_called_once_with(*state.scratch.temps, store)
+    assert state.memory.load(0x2004, 2, endness="Iend_BE") is claripy.BVV(0xCAFE, 16)
+
+
+def test_store_declines_replaced_dispatch_or_late_statement_breakpoint():
+    engine, state = _vm()
+    engine.state = state
+    store = Store(RdTmp(0), RdTmp(1), "Iend_LE")
+    engine.stmt_idx = 0
+    assert engine._prepare_native_store(store)
+    handlers = list(engine._vex_stmt_handlers)
+    handlers[store.tag_int] = Mock()
+    with patch.object(engine, "_vex_stmt_handlers", handlers):
+        assert not engine._prepare_native_store(store)
+    state.inspect.b("statement", when=angr.BP_AFTER, action=Mock())
+    assert not engine._prepare_native_store(store)
+
+
+def test_store_errors_do_not_evaluate_the_next_operand_or_retry():
+    engine, state = _vm()
+    engine.state = state
+    state.scratch.temps = [claripy.BVV(0x2000, 32)]
+    store = Store(RdTmp(0), RdTmp(0), "Iend_LE")
+    fail = Mock(side_effect=SimMissingTempError("address"))
+    with (
+        patch.object(engine, "_native_store") as write,
+        patch.object(engine, "_check_errored_stmt", return_value=None) as recover,
+    ):
+        _executor().run(engine, [store], fail, None)
+    fail.assert_called_once_with(store.addr, state.scratch.temps[0])
+    recover.assert_called_once_with(store)
+    write.assert_not_called()
 
 
 @pytest.mark.parametrize("arch", ["x86", "amd64"])

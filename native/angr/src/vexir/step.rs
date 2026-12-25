@@ -117,6 +117,8 @@ pub(super) struct Executor {
     register_types: registers::Types,
     wr_tmp: Py<PyAny>,
     put: Py<PyAny>,
+    store: Py<PyAny>,
+    bp_after: Py<PyAny>,
     imark: Py<PyAny>,
     rd_tmp: Py<PyAny>,
     data_tmp: Py<PyAny>,
@@ -147,6 +149,8 @@ impl Executor {
             register_types: registers::Types::new(py)?,
             wr_tmp: m.getattr("WrTmp")?.unbind(),
             put: m.getattr("Put")?.unbind(),
+            store: py.import("pyvex.stmt")?.getattr("Store")?.unbind(),
+            bp_after: m.getattr("SimInspector")?.getattr("BP_AFTER")?.unbind(),
             imark: m.getattr("IMark")?.unbind(),
             rd_tmp: m.getattr("RdTmp")?.unbind(),
             data_tmp: m.getattr("DataSensitiveRdTmp")?.unbind(),
@@ -202,7 +206,11 @@ impl Executor {
             }
             engine.setattr(intern!(py, "stmt_idx"), idx)?;
             let write_tmp = stmt.is_exact_instance(self.wr_tmp.bind(py));
-            if !write_tmp && !stmt.is_exact_instance(self.put.bind(py)) {
+            let store = stmt.is_exact_instance(self.store.bind(py))
+                && engine
+                    .call_method1(intern!(py, "_prepare_native_store"), (&stmt,))?
+                    .is_truthy()?;
+            if !write_tmp && !store && !stmt.is_exact_instance(self.put.bind(py)) {
                 if stmt.is_exact_instance(self.imark.bind(py))
                     && unconditional(&frame.scratch.getattr(intern!(py, "guard"))?)
                 {
@@ -213,13 +221,28 @@ impl Executor {
                 continue;
             }
             frame.scratch.setattr(intern!(py, "stmt_idx"), idx)?;
-            if let Err(err) = frame.assign(&stmt, write_tmp)
+            let result = if store {
+                frame.store(&stmt)
+            } else {
+                frame.assign(&stmt, write_tmp)
+            };
+            if let Err(err) = result
                 && (!err.is_instance(py, self.sim_error.bind(py))
                     || engine
                         .call_method1(intern!(py, "_check_errored_stmt"), (&stmt,))?
                         .is(self.raiseme.bind(py)))
             {
                 return Err(err);
+            }
+            if store
+                && state
+                    .getattr(intern!(py, "supports_inspect"))?
+                    .is_truthy()?
+            {
+                state.call_method1(
+                    intern!(py, "_inspect"),
+                    (intern!(py, "statement"), self.bp_after.bind(py)),
+                )?;
             }
         }
         Ok(())
@@ -387,6 +410,16 @@ impl<'py> Frame<'_, 'py> {
         let history = state.getattr(intern!(py, "history"))?;
         let recent = intern!(py, "recent_instruction_count");
         history.setattr(recent, history.getattr(recent)?.add(1)?)
+    }
+
+    fn store(&self, stmt: &Bound<'py, PyAny>) -> PyResult<()> {
+        let py = stmt.py();
+        // A load in the address can affect evaluation of the stored value.
+        let addr = self.eval(&stmt.getattr(intern!(py, "addr"))?, 0)?;
+        let data = self.eval(&stmt.getattr(intern!(py, "data"))?, 0)?;
+        self.engine
+            .call_method1(intern!(py, "_native_store"), (stmt, addr, data))?;
+        Ok(())
     }
 
     fn assign(&self, stmt: &Bound<'py, PyAny>, temp: bool) -> PyResult<()> {
