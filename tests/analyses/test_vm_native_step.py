@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 import pyvex
 from pyvex.expr import Binop, Const, Get, RdTmp, Unop
-from pyvex.stmt import Put, WrTmp
+from pyvex.stmt import IMark, Put, WrTmp
 
 import angr
 from angr import claripy
@@ -19,6 +19,7 @@ from angr.claripy.annotation import SimplificationAvoidanceAnnotation, Uninitial
 from angr.engines.successors import SimSuccessors
 from angr.engines.vex.claripy.irop import vexop_to_simop
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32
+from angr.engines.vex.heavy.heavy import VEXEarlyExit
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimMissingTempError
 from angr.utils.constants import DEFAULT_STATEMENT
@@ -90,6 +91,16 @@ def test_callbacks_and_block_mutation():
     statements[0] = WrTmp(0, Const(pyvex.const.U32(2)))
     _executor().run(engine, statements, None, None)
     assert scratch.temps[1] is claripy.BVV(6, 32)
+
+
+@pytest.mark.parametrize(("kind", "width"), [("1Uto16", 1), ("8to1", 8), ("16to1", 16)])
+def test_unregistered_conversion_defers_before_reads(kind, width):
+    engine = _engine(claripy.BVV(0, width), None)
+    engine._handle_vex_expr = Mock(return_value=claripy.BVV(5, 32))
+    expr = Unop(f"Iop_{kind}", [RdTmp(0)])
+    _executor().run(engine, [WrTmp(1, expr)], None, None)
+    engine._handle_vex_expr.assert_called_once_with(expr)
+    assert engine.state.scratch.temps[1] is engine._handle_vex_expr.return_value
 
 
 def test_fallback_consumes_operands_once():
@@ -183,6 +194,47 @@ def test_exit_breakpoint_can_redirect():
         result = engine.process(state, irsb=engine.project.factory.block(0x1000).vex)
     assert len(seen) == 1
     assert result.successors[0].addr == 0x2000
+
+
+def test_late_exit_breakpoint_can_redirect():
+    engine, state = _vm()
+    engine.state = state
+    engine.successors = SimSuccessors(0x1000, state)
+    engine.stmt_idx = DEFAULT_STATEMENT
+    engine._native_block = True
+    # A memory callback can register a breakpoint after dispatch was chosen.
+    state.inspect.b(
+        "exit", when=angr.BP_BEFORE, action=lambda s: setattr(s.inspect, "exit_target", claripy.BVV(0x2000, 32))
+    )
+    engine._perform_vex_defaultexit(claripy.BVV(0x1003, 32), "Ijk_Boring")
+    assert engine.successors.successors[0].addr == 0x2000
+
+
+def test_false_guard_stops_at_instruction_boundary():
+    engine, state = _vm()
+    engine.state = state
+    engine.successors = SimSuccessors(0x1000, state)
+    engine._fast_block = True
+    state.scratch.guard = claripy.false()
+    state.scratch.temps = [None]
+    statements = [IMark(0x1000, 2, 0), WrTmp(0, Const(pyvex.const.U8(1)))]
+    with pytest.raises(VEXEarlyExit):
+        _executor().run(engine, statements, None, None)
+    assert state.scratch.temps == [None]
+    assert state.scratch.ins_addr == 0x1000
+    assert engine.successors.unsat_successors == [state]
+
+
+@pytest.mark.parametrize("hook", ["_handle_vex_stmt", "_handle_vex_expr", "_fast_expr"])
+def test_instance_dispatch_hooks(hook):
+    engine, state = _vm()
+    with (
+        patch.object(engine, hook, wraps=getattr(engine, hook)) as callback,
+        patch("angr.analyses.vm_fastpath._executor", side_effect=AssertionError("should honor hook")),
+    ):
+        result = engine.process(state, irsb=engine.project.factory.block(0x1000).vex)
+    assert callback.called
+    assert result.successors[0].regs.eax is claripy.BVV(123, 32)
 
 
 def test_transition_rejects_before_mutating():

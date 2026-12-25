@@ -4,10 +4,10 @@
 
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyList, PyString};
+use pyo3::types::{PyDict, PyInt, PyList, PyString};
 
 use super::registers;
-use crate::claripy::prelude::{BV, Bool, CoerceBV};
+use crate::claripy::prelude::{BV, Bool, ClaripyError, CoerceBV};
 
 fn unconditional(guard: &Bound<'_, PyAny>) -> bool {
     guard.cast_exact::<Bool>().is_ok_and(|b| {
@@ -16,14 +16,23 @@ fn unconditional(guard: &Bound<'_, PyAny>) -> bool {
     })
 }
 
+type Scalar<'py> = Option<Result<Bound<'py, BV>, ClaripyError>>;
+
+/// A rejected fast path and an ordinary Claripy failure both need the
+/// operation-specific coercion and error policy of SimIROp. Don't suppress
+/// Python exceptions raised by an allocation or a callback.
+fn checked(value: Scalar<'_>) -> PyResult<Option<Bound<'_, BV>>> {
+    match value {
+        Some(Ok(bv)) => Ok(Some(bv)),
+        Some(Err(err @ ClaripyError::PythonError(_))) => Err(err.into()),
+        _ => Ok(None),
+    }
+}
+
 /// The same scalar BV methods as SimIROp, including folding, annotations and
 /// hash consing. If an operation needs coercion or resilience handling, give
 /// the *values* to SimIROp instead of evaluating the operands a second time.
-fn binary<'py>(
-    name: &str,
-    left: &Bound<'py, PyAny>,
-    right: &Bound<'py, PyAny>,
-) -> Option<Bound<'py, BV>> {
+fn binary<'py>(name: &str, left: &Bound<'py, PyAny>, right: &Bound<'py, PyAny>) -> Scalar<'py> {
     let py = left.py();
     let x = left.cast_exact::<BV>().ok()?.get();
     let y = right.cast_exact::<BV>().ok()?.get();
@@ -43,20 +52,17 @@ fn binary<'py>(
         if width == 8 {
             CoerceBV::BV(y.inner.clone())
         } else {
-            CoerceBV::BV(
-                y.zero_extend(py, width as u32 - 8)
-                    .ok()?
-                    .get()
-                    .inner
-                    .clone(),
-            )
+            match y.zero_extend(py, width as u32 - 8) {
+                Ok(wide) => CoerceBV::BV(wide.get().inner.clone()),
+                Err(err) => return Some(Err(err)),
+            }
         }
     } else if y.size() == width {
         CoerceBV::BV(y.inner.clone())
     } else {
         return None;
     };
-    match kind {
+    Some(match kind {
         "Add" => x.__add__(py, rhs),
         "Sub" => x.__sub__(py, rhs),
         "Mul" => x.__mul__(py, rhs),
@@ -67,11 +73,10 @@ fn binary<'py>(
         "Shr" => x.LShR(py, rhs),
         "Sar" => x.__rshift__(py, rhs),
         _ => return None,
-    }
-    .ok()
+    })
 }
 
-fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Option<Bound<'py, BV>> {
+fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Scalar<'py> {
     let py = arg.py();
     let x = arg.cast_exact::<BV>().ok()?.get();
     let width = x.size();
@@ -85,7 +90,7 @@ fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Option<Bound<'py, BV>> {
         _ => return None,
     };
     if op.strip_prefix("Not") == Some(bits) {
-        return x.__invert__(py).ok();
+        return Some(x.__invert__(py));
     }
     let (kind, size) = op.strip_prefix(bits)?.split_once("to")?;
     let out = match size {
@@ -97,13 +102,12 @@ fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Option<Bound<'py, BV>> {
         _ => return None,
     };
     let width = width as u32;
-    match kind {
+    Some(match kind {
         "" if out < width => x.Extract(py, out - 1, 0),
         "U" if out > width => x.zero_extend(py, out - width),
         "S" if out > width => x.sign_extend(py, out - width),
         _ => return None,
-    }
-    .ok()
+    })
 }
 
 /// One immutable dispatch table. In particular, it never retains a project,
@@ -120,6 +124,7 @@ pub(super) struct Executor {
     get: Py<PyAny>,
     binop: Py<PyAny>,
     unop: Py<PyAny>,
+    operations: Py<PyDict>,
     constant: Py<PyAny>,
     reg_size: Py<PyAny>,
     read: Py<PyAny>,
@@ -145,6 +150,11 @@ impl Executor {
             get: m.getattr("Get")?.unbind(),
             binop: m.getattr("Binop")?.unbind(),
             unop: py.import("pyvex.expr")?.getattr("Unop")?.unbind(),
+            operations: m
+                .getattr("irop")?
+                .getattr("operations")?
+                .cast_into::<PyDict>()?
+                .unbind(),
             constant: m.getattr("_constant")?.unbind(),
             reg_size: m.getattr("_register_bytes")?.unbind(),
             read: pages.getattr("_read_register")?.unbind(),
@@ -447,11 +457,16 @@ impl<'py> Frame<'_, 'py> {
             let Ok(name) = op.cast_exact::<PyString>() else {
                 return fallback();
             };
+            // A syntactically plausible integer conversion need not exist
+            // in this version of VEX. Let the engine decide before any reads.
+            if !t.operations.bind(py).contains(name)? {
+                return fallback();
+            }
             let name = name.to_str()?;
             let a = self.eval(&args.get_item(0)?, depth + 1)?;
             if bin {
                 let b = self.eval(&args.get_item(1)?, depth + 1)?;
-                if let Some(value) = binary(name, &a, &b) {
+                if let Some(value) = checked(binary(name, &a, &b))? {
                     value.into_any()
                 } else {
                     self.engine.call_method1(
@@ -459,7 +474,7 @@ impl<'py> Frame<'_, 'py> {
                         (op, PyList::new(py, [a, b])?),
                     )?
                 }
-            } else if let Some(value) = unary(name, &a) {
+            } else if let Some(value) = checked(unary(name, &a))? {
                 value.into_any()
             } else {
                 self.engine.call_method1(

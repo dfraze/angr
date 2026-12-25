@@ -161,6 +161,7 @@ class VMFastpath:
             and not getattr(self.project, "enable_rep_movsb_shortcut", False)
             and getattr(self.project, "vm_deob_native_step", True)
             and not heavy.l.isEnabledFor(logging.DEBUG)
+            and not ("_handle_vex_stmt" in vars(self) or "_handle_vex_expr" in vars(self) or "_fast_expr" in vars(self))
             and type(irsb.statements) is list
             and type(self.state.scratch.temps) is list
             and (after_expr := self._native_expr_callback()) is not NotImplemented
@@ -182,6 +183,7 @@ class VMFastpath:
             and type(self.successors) is SimSuccessors
             and self.successors.initial_state is not None
             and not self.successors.successors
+            and "add_successor" not in vars(self.successors)
             and type(state) is SimState
             and type(state.history) is SimStateHistory
             and type(state.regs) is SimRegNameView
@@ -190,6 +192,7 @@ class VMFastpath:
             and _SLOW_EXIT.isdisjoint(state.options._options)
             and not state._is_java_project
             and not (getattr(state.project, "manage_callstack", True) and state.has_plugin("callstack"))
+            and not has_external_breakpoints(state)
             and (ip := state.arch.registers.get("ip")) is not None
             and _executor().finish(self, expr, jumpkind, ip)
         ):
