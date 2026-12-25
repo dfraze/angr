@@ -16,6 +16,7 @@ import time
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable
 from functools import reduce, wraps
+from itertools import batched
 from typing import Literal
 
 import networkx
@@ -60,6 +61,7 @@ from angr.knowledge_plugins.cfg.cfg_node import _clone_ir
 from angr.knowledge_plugins.key_definitions.atoms import Tmp
 from angr.knowledge_plugins.key_definitions.constants import OP_AFTER
 from angr.procedures.definitions import msvcr as msvcr_defs
+from angr.rustylib.vexir import syntactically_dead_batch
 from angr.state_plugins.inspect import BP, BP_AFTER, BP_BEFORE
 from angr.utils.graph import as_networkx
 from angr.utils.pushan_artifacts import store_for as artifact_store_for
@@ -6297,6 +6299,45 @@ class VMDeobfuscation(Analysis):
                         cfg.graph.remove_node(node)
         return cfg
 
+    def _dae_prepass(self, nodes, proj):
+        """Read independent blocks in batches. Apply every rewrite in the original node order."""
+        enabled = (
+            _project_bool_attr(self.project, "vm_deob_dae_native_prepass", True)
+            and _project_bool_attr(self.project, "vm_deob_dae_block_fixpoint", True)
+            and _project_bool_attr(self.project, "vm_deob_dae_syntactic_prepass", True)
+            and isinstance(proj.arch.sp_offset, int)
+            and 0 <= proj.arch.sp_offset <= 0xFFFFFFFF
+        )
+        for batch in batched(nodes, 512):
+            epoch, counter = self._coarse_epoch, self._change_counter
+            ready = {}
+            if enabled and len(batch) >= 2:
+                candidates = [
+                    n
+                    for n in batch
+                    if not n.is_simprocedure and not self._node_is_clean("_eliminate_dead_assignments", n)
+                ]
+                if len(candidates) >= 2:
+                    blocks = [n.irsb for n in candidates]
+                    results = syntactically_dead_batch(blocks, proj.arch.sp_offset, proj.arch.bytes)
+                    ready = {
+                        n: (b, b.statements, b.next, result)
+                        for n, b, result in zip(candidates, blocks, results, strict=True)
+                        if result is not None
+                    }
+            for node in batch:
+                # Removing an empty block can change a predecessor that is still
+                # ahead of us. Recheck cleanliness and invalidate its snapshot.
+                if node.is_simprocedure or self._node_is_clean("_eliminate_dead_assignments", node):
+                    continue
+                snapshot = ready.get(node)
+                if snapshot is not None and epoch == self._coarse_epoch and self._node_dirty.get(node, -1) <= counter:
+                    block, statements, nxt, dead = snapshot
+                    if block is node.irsb and statements is block.statements and nxt is block.next:
+                        yield node, set(dead)
+                        continue
+                yield node, None
+
     # Eliminates dead memdefs, tmpdefs and regdefs in a single basic block
     @logtime
     @skip_if_unchanged
@@ -6315,18 +6356,15 @@ class VMDeobfuscation(Analysis):
                 break
 
         nodes_to_remove = set()
-        for node in list(dsa_new_model.nodes()):
-            if node.is_simprocedure:
-                continue
-            if self._node_is_clean("_eliminate_dead_assignments", node):
-                continue
+        for node, pre_dead in self._dae_prepass(list(dsa_new_model.nodes()), proj):
             _clean_epoch, _clean_counter = self._coarse_epoch, self._change_counter
 
             block_fixpoint = _project_bool_attr(self.project, "vm_deob_dae_block_fixpoint", True)
             first_overwrite = _project_bool_attr(self.project, "vm_deob_dae_first_overwrite", True)
             cur_irsb = node.irsb
             if block_fixpoint and _project_bool_attr(self.project, "vm_deob_dae_syntactic_prepass", True):
-                pre_dead = syntactically_dead_statements(node.irsb, proj.arch.sp_offset, proj.arch.bytes)
+                if pre_dead is None:
+                    pre_dead = syntactically_dead_statements(node.irsb, proj.arch.sp_offset, proj.arch.bytes)
                 if pre_dead:
                     cur_irsb = pyvex.IRSB.empty_block(
                         node.irsb.arch,

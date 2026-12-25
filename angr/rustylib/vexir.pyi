@@ -1,5 +1,8 @@
 from typing import Any
 
+def syntactically_dead_batch(blocks: list[Any], sp_offset: int, sp_size: int) -> list[list[int] | None]:
+    """Return dead statement indices per block in input order. None requests the Python fallback for one block."""
+
 class IrBlock:
     """
     An owned, statement-level copy of a lifted VEX IRSB: statements 1:1 with ``pyvex.IRSB.statements``.

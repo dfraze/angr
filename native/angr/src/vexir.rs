@@ -18,6 +18,8 @@ use crate::vexlift::{
     Fallback, IJK_NODECODE, LiftOptions, LifterCore, VEXLiftResult, jumpkind_name,
 };
 
+mod liveness;
+
 pub type ExprId = u32;
 /// No expression (a NULL `IRExpr*`).
 pub const NO_EXPR: ExprId = u32::MAX;
@@ -1041,5 +1043,6 @@ impl PyIrBlock {
 
 pub fn vexir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIrBlock>()?;
+    m.add_function(wrap_pyfunction!(liveness::syntactically_dead_batch, m)?)?;
     Ok(())
 }
