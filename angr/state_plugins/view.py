@@ -6,11 +6,18 @@ from typing import TYPE_CHECKING, ClassVar
 from archinfo.arch_arm import is_arm_arch
 from archinfo.arch_soot import ArchSoot, SootAddressDescriptor
 
-import angr.storage
 from angr import claripy
+from angr import sim_options as o
 from angr.sim_state import SimState
 from angr.sim_type import ALL_TYPES, SimTypeFixedSizeArray, SimTypePointer
-from angr.storage.memory_mixins.fast_register_store import NO_FAST_LOAD, fast_register_load, fast_register_store
+from angr.storage.memory_mixins import DefaultMemory, FastMemory, TopListPagesMemory
+from angr.storage.memory_mixins.fast_register_store import (
+    NO_FAST_LOAD,
+    _register_chain,
+    fast_register_load,
+    fast_register_store,
+)
+from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
 
 from .plugin import SimStatePlugin, SupportsMerge
 
@@ -23,6 +30,29 @@ l = logging.getLogger(name=__name__)
 
 # Resolve the common pointer aliases without slicing a name on every read.
 _POINTER_READS = {"ip": ("ip", True), "sp": ("sp", True), "_ip": ("ip", False), "_sp": ("sp", False)}
+
+
+def _quiet_ip(state, offset, size):
+    """Read the instruction pointer for history and stepping, with actions and inspection disabled."""
+    mem = state.registers
+    if type(mem) is DefaultMemory:
+        ip = mem._concrete_register(offset, size)
+        return NO_FAST_LOAD if ip is None else ip
+    if (
+        type(mem) is TopListPagesMemory
+        and mem.id == "reg"
+        and type(offset) is int
+        and type(size) is int
+        and offset >= 0
+        and _register_chain(type(mem), "load")[0]
+        and o.AUTO_REFS not in state.options
+        and o.AST_DEPS not in state.options
+    ):
+        return PagedMemoryMixin._read_register(mem, offset, size, False, False)
+    if type(mem) is FastMemory:
+        # The slotted register file always needs its own load.
+        return mem.load("ip", inspect=False, disable_actions=True, events=False)
+    return NO_FAST_LOAD
 
 
 class SimRegNameView(SimStatePlugin, SupportsMerge):
@@ -44,10 +74,8 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
                 k, inspect = pointer
                 if (reg := state.arch.registers.get(k)) is not None:
                     offset, size = reg
-                    if not inspect and k == "ip" and type(state.registers) is angr.storage.DefaultMemory:
-                        ip = state.registers._concrete_register(offset, size)
-                        if ip is not None:
-                            return ip
+                    if not inspect and k == "ip" and (ip := _quiet_ip(state, offset, size)) is not NO_FAST_LOAD:
+                        return ip
                     value = fast_register_load(state, offset, size, inspect, events=inspect)
                     if value is not NO_FAST_LOAD:
                         return value

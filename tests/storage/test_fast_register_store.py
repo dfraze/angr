@@ -10,7 +10,7 @@ from unittest.mock import patch
 import angr
 from angr import claripy
 from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE
-from angr.storage.memory_mixins import DefaultListPagesMemory, DefaultMemory
+from angr.storage.memory_mixins import DefaultListPagesMemory, DefaultMemory, FastMemory, TopListPagesMemory
 from angr.storage.memory_mixins.fast_register_store import NO_FAST_LOAD, fast_register_load, fast_register_store
 
 
@@ -112,7 +112,7 @@ class TestFastRegisterStore(unittest.TestCase):
                     load.assert_called_with(name, inspect=inspect, disable_actions=not inspect, events=inspect)
 
     def test_pointer_views_preserve_inspection(self):
-        for memory_type in (DefaultListPagesMemory, DefaultMemory):
+        for memory_type in (DefaultListPagesMemory, DefaultMemory, FastMemory, TopListPagesMemory):
             with self.subTest(memory_type=memory_type):
                 state = _state(memory_type)
                 state.ip = 0x401000
@@ -134,6 +134,33 @@ class TestFastRegisterStore(unittest.TestCase):
                 assert state.ip.concrete_value == 42
                 assert state.regs.sp.concrete_value == 42
                 assert hits == [state.arch.ip_offset, state.arch.sp_offset]
+
+    def test_private_ip_read_preserves_instrumented_loads(self):
+        state = _state(FastMemory)
+        with patch.object(state.registers, "load", return_value=None) as load:
+            assert state._ip is None
+            load.assert_called_once_with("ip", inspect=False, disable_actions=True, events=False)
+
+        for option in (angr.options.AST_DEPS, angr.options.AUTO_REFS):
+            with self.subTest(option=option):
+                state = _state(TopListPagesMemory)
+                state.options.add(option)
+                result = claripy.BVS("ip", 64)
+                with patch.object(state.registers, "load", return_value=result) as load:
+                    assert state._ip is result
+                    load.assert_called_once_with("ip", inspect=False, disable_actions=True, events=False)
+
+    def test_private_ip_read_sees_overlapping_writes(self):
+        state = _state(TopListPagesMemory)
+        original = claripy.BVS("ip", 64)
+        state._ip = original
+        clone = state.copy()
+        clone.registers.store(clone.arch.ip_offset + 1, claripy.BVV(7, 8))
+        expected = clone.registers.load("ip", inspect=False, disable_actions=True, events=False)
+        with patch.object(clone.registers, "_get_page", wraps=clone.registers._get_page) as get_page:
+            assert clone._ip is expected and expected is not original
+        get_page.assert_called_once()
+        assert state._ip is original
 
     def test_page_hits_detach_on_the_first_write_after_a_fork(self):
         for memory_type in (DefaultListPagesMemory, DefaultMemory):
