@@ -142,9 +142,11 @@ class VMFastpath(heavy.HeavyVEXMixin):
     """
     Hoist the dispatch checks for temporary and register accesses out of the statement loop.
 
-    Only the VM engines opt in. Memory operations, condition codes, forks
-    and error handling still use the VEX engine. The analysis's own memory
-    callbacks still fire. Any other breakpoint requires ordinary dispatch.
+    Only the VM engines opt into the Rust statement loop. Keep temporaries
+    and registers visible to Python as the block executes. The VEX engine
+    handles memory, helper dispatch, forks and error recovery.
+    Internal memory callbacks still fire. Other breakpoints require ordinary
+    dispatch.
     """
 
     private_state = False

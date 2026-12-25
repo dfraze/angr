@@ -492,3 +492,28 @@ For comparison with the original Python implementations, set
 ``project.vm_deob_dae_native_prepass = False`` before starting the analysis.
 Custom graphs, unsupported IR and invalidated block snapshots retain
 their existing fallback paths.
+
+Native stepping of private VM states
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The explorer and symbolizer can also run a VEX block's statement loop in
+Rust. The executor reads the current statements on each visit, so edits to
+a block take effect the next time it runs. It evaluates common integer
+expressions with Claripy's bitvector operations, updates temporaries and
+registers, records instruction progress and commits simple concrete default
+exits. A write to a shared register page still makes a private copy.
+
+Rust evaluates load and store operands in order. The engine handles
+memory accesses, architecture helpers, branches and unsupported operations.
+Expression callbacks still run during constant propagation. Custom engines,
+action tracking and user breakpoints can require the ordinary Python loop.
+
+Each engine can reuse up to 1,024 results of pure x86 flag helpers. A hit
+requires identical unannotated inputs and concrete selectors. A collision
+causes the engine to recompute the result.
+
+Live state updates run on the calling thread with the Python interpreter
+lock held. The worker pool still handles graph and liveness work. Set
+``project.vm_deob_native_step = False`` before starting the analysis to
+use the Python statement loop and disable the per-engine cache. This keeps
+the same worker count and the shared Claripy and flag operations.

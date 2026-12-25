@@ -1074,7 +1074,9 @@ class VMDeobfuscation(Analysis):
     dead assignments. Simulation, merges and graph edits remain ordered.
     A limit of one keeps both native passes on the caller. Set the project attributes
     ``vm_deob_symbolizer_native_graph`` and ``vm_deob_dae_native_prepass`` to
-    False to use the Python implementations.
+    False to use the Python implementations. Private VM states can also
+    execute VEX statements in Rust on the calling thread. Set
+    ``project.vm_deob_native_step = False`` to use the Python statement loop.
 
     :ivar function:         The devirtualized function, or None when the analysis did not build the function.
     :ivar decompilation:    The Decompiler analysis of the devirtualized function, or None when the decompiler did
