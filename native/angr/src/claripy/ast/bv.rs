@@ -233,6 +233,18 @@ impl BV {
             .simplify_ext(true, true)?)
     }
 
+    /// Shared with native VEX partial-register reads. Like __getitem__,
+    /// apply the final slice simplification before constructing a wrapper.
+    pub(crate) fn slice_bits<'py>(
+        &self,
+        py: Python<'py>,
+        high: u32,
+        low: u32,
+    ) -> Result<Bound<'py, BV>, ClaripyError> {
+        let part = self.extract_bits(high, low)?;
+        BV::new(py, &part.simplify_ext(true, false)?)
+    }
+
     #[inline]
     fn extend_bits(&self, amount: u32, signed: bool) -> Result<AstRef<'static>, ClaripyError> {
         if let AstOp::BVV(value) = self.inner.op()
@@ -425,8 +437,7 @@ impl BV {
                 });
             }
 
-            let part = self_.get().extract_bits(start as u32, stop as u32)?;
-            BV::new(py, &part.simplify_ext(true, false)?)
+            self_.get().slice_bits(py, start as u32, stop as u32)
         } else if let Ok(int_val) = range.extract::<u32>() {
             let size = self_.get().size() as u32;
             if int_val >= size {

@@ -23,6 +23,7 @@ from angr.engines.vex.heavy.heavy import VEXEarlyExit
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimMissingTempError
 from angr.utils.constants import DEFAULT_STATEMENT
+from angr.utils.dynamic_dictlist import LIST2DICT_THRESHOLD
 
 
 def _engine(*temps):
@@ -308,3 +309,35 @@ def test_midpoint_fork_revokes_write_access():
     assert copies[0].regs.eax is claripy.BVV(12, 32)
     assert state.regs.eax is claripy.BVV(34, 32)
     assert copies[0].registers._pages[0] is not state.registers._pages[0]
+
+
+def test_register_page_custom_hooks():
+    engine, state = _vm()
+    engine.state = state
+    state.scratch.temps = [None]
+    offset = state.arch.registers["ebx"][0]
+    page = state.registers._pages[0]
+    with (
+        patch.object(page, "load_single", wraps=page.load_single) as load,
+        patch.object(page, "store", wraps=page.store) as store,
+    ):
+        statements = [WrTmp(0, Get(offset, "Ity_I32")), Put(Const(pyvex.const.U32(23)), offset)]
+        _executor().run(engine, statements, None, None)
+        load.assert_called_once()
+        store.assert_called_once()
+    assert state.scratch.temps[0] is claripy.BVV(123, 32)
+    assert state.regs.ebx is claripy.BVV(23, 32)
+
+
+def test_sparse_to_dense_transition():
+    engine, state = _vm()
+    engine.state = state
+    state.scratch.temps = [None]
+    page = state.registers._pages[0]
+    offset = LIST2DICT_THRESHOLD
+    page.content.fill_range(0, offset - 2, None)
+    assert page.content.dict_content is not None
+    statements = [Put(Const(pyvex.const.U32(45)), offset), WrTmp(0, Get(offset, "Ity_I32"))]
+    _executor().run(engine, statements, None, None)
+    assert page.content.dict_content is None and page.content.list_content is not None
+    assert state.scratch.temps[0] is claripy.BVV(45, 32)

@@ -52,6 +52,9 @@ impl Types {
                 .getattr(intern!(py, "PAGE_TYPE"))?
                 .is(self.page.bind(py))
             || !memory.getattr(intern!(py, "_page_owner"))?.is_none()
+            || memory
+                .getattr(intern!(py, "__dict__"))?
+                .contains(intern!(py, "_acquire_page"))?
             || !memory
                 .call_method1(intern!(py, "_resident_register_page"), (0, 1))?
                 .is_exact_instance(self.page.bind(py))
@@ -82,6 +85,23 @@ impl<'py> Registers<'_, 'py> {
             .filter(|p| p.is_exact_instance(self.types.page.bind(py))))
     }
 
+    fn sparse(&self, page: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = page.py();
+        let content = page.getattr(intern!(py, "content"))?;
+        if !content.is_exact_instance(self.types.content.bind(py))
+            || content
+                .getattr(intern!(py, "max_size"))?
+                .extract::<usize>()?
+                != self.page_size
+        {
+            return Ok(None);
+        }
+        Ok(content
+            .getattr(intern!(py, "dict_content"))?
+            .cast_into_exact::<PyDict>()
+            .ok())
+    }
+
     pub(super) fn read(
         &self,
         offset: &Bound<'py, PyAny>,
@@ -94,11 +114,61 @@ impl<'py> Registers<'_, 'py> {
         let Some(page) = self.page(addr, size)? else {
             return Ok(None);
         };
-        // Reuse ListPage's partial-register extraction and uniformity checks.
-        // A hole or split value needs the full memory stack.
-        let value =
-            page.call_method1(intern!(py, "load_single"), (offset, size, 0, &self.endness))?;
-        Ok((!value.is_none()).then_some(value))
+        if page
+            .getattr(intern!(py, "__dict__"))?
+            .contains(intern!(py, "load_single"))?
+        {
+            return Ok(None);
+        }
+        let Some(bytes) = self.sparse(&page)? else {
+            return Ok(None);
+        };
+        let Some(obj) = bytes.get_item(offset)? else {
+            return Ok(None);
+        };
+        // Check every byte. A later narrow write can split the middle of a
+        // word even when both ends are backed by the same object.
+        if !obj.is_exact_instance(self.types.object.bind(py)) {
+            return Ok(None);
+        }
+        for i in addr + 1..addr + size {
+            if !bytes.get_item(i)?.is_some_and(|other| other.is(&obj)) {
+                return Ok(None);
+            }
+        }
+        let data = obj.getattr(intern!(py, "object"))?;
+        let Ok(value) = data.cast_exact::<BV>() else {
+            return Ok(None);
+        };
+        if !obj.getattr(intern!(py, "endness"))?.eq(&self.endness)?
+            || !obj.getattr(intern!(py, "_byte_width"))?.eq(8)?
+        {
+            return Ok(None);
+        }
+        let Some(base) = word_offset(&obj.getattr(intern!(py, "base"))?) else {
+            return Ok(None);
+        };
+        let width = value.get().size();
+        if base == addr && width == size * 8 {
+            return Ok(Some(data));
+        }
+        // Restrict slicing to a normal, wholly contained byte range.
+        // Wrapped addresses and non-byte values use SimMemoryObject.bytes_at.
+        if width % 8 != 0 || addr < base || addr + size - base > width / 8 {
+            return Ok(None);
+        }
+        let low = if self.endness.eq(intern!(py, "Iend_LE"))? {
+            (addr - base) * 8
+        } else {
+            width - (addr + size - base) * 8
+        };
+        let high = low + size * 8 - 1;
+        Ok(Some(
+            value
+                .get()
+                .slice_bits(py, high as u32, low as u32)?
+                .into_any(),
+        ))
     }
 
     pub(super) fn write(
@@ -121,20 +191,19 @@ impl<'py> Registers<'_, 'py> {
         if !owners.get().is_private() || size * 8 > self.page_size {
             return Ok(false);
         }
-        let content = page.getattr(intern!(py, "content"))?;
-        if !content.is_exact_instance(self.types.content.bind(py))
-            || content
-                .getattr(intern!(py, "max_size"))?
-                .extract::<usize>()?
-                != self.page_size
+        let attrs = page.getattr(intern!(py, "__dict__"))?;
+        if attrs.contains(intern!(py, "acquire_unique"))?
+            || attrs.contains(intern!(py, "store"))?
+            || attrs.contains(intern!(py, "_record_store"))?
         {
             return Ok(false);
         }
-        let sparse = content.getattr(intern!(py, "dict_content"))?;
+        let Some(bytes) = self.sparse(&page)? else {
+            return Ok(false);
+        };
         let stored = page.getattr(intern!(py, "stored_offset"))?;
         let history = page.getattr(intern!(py, "_changed_offsets"))?;
-        let (Ok(bytes), Ok(stored), Ok(history)) = (
-            sparse.cast_exact::<PyDict>(),
+        let (Ok(stored), Ok(history)) = (
             stored.cast_exact::<PySet>(),
             history.cast_exact::<SegmentList>(),
         ) else {
