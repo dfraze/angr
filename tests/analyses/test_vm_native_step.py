@@ -19,7 +19,7 @@ from angr.analyses.vm_deobfuscation.vm_deobfuscation import InputConcretizeEngin
 from angr.analyses.vm_fastpath import VMInternalBreakpoint, _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.successors import SimSuccessors
-from angr.engines.vex.claripy import ccall
+from angr.engines.vex.claripy import ccall, irop
 from angr.engines.vex.claripy.datalayer import ClaripyDataMixin
 from angr.engines.vex.claripy.irop import operations, vexop_to_simop
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32
@@ -125,6 +125,26 @@ def test_unregistered_conversion_defers_before_reads(kind, width):
     _executor().run(engine, [WrTmp(1, expr)], None, None)
     engine._handle_vex_expr.assert_called_once_with(expr)
     assert engine.state.scratch.temps[1] is engine._handle_vex_expr.return_value
+
+
+@pytest.mark.parametrize("replace_mapping", [False, True])
+@pytest.mark.parametrize("binary", [False, True])
+def test_respect_replaced_operations(binary, replace_mapping):
+    engine, state = _vm()
+    engine.state = state
+    engine._fast_block = True
+    state.scratch.temps = [claripy.BVV(42, 32), None]
+    expr = Binop("Iop_Add32", [RdTmp(0), RdTmp(0)]) if binary else Unop("Iop_32to8", [RdTmp(0)])
+    custom = Mock(_float=False)
+    expected = custom.calculate.return_value = claripy.BVV(77, 32 if binary else 8)
+    changes = {expr.op: custom}
+    swap = (
+        patch.object(irop, "operations", operations | changes) if replace_mapping else patch.dict(operations, changes)
+    )
+    with swap:
+        _executor().run(engine, [WrTmp(1, expr)], None, None)
+    custom.calculate.assert_called_once_with(*([state.scratch.temps[0]] * len(expr.args)))
+    assert state.scratch.temps[1] is expected
 
 
 def test_fallback_consumes_operands_once():

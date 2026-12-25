@@ -1665,3 +1665,7 @@ def vexop_to_simop(op, extended=True, fp=True):
 
 
 make_operations()
+
+# Fast evaluators may only substitute the operators installed at import.
+# Keep their identities even if an application later changes the registry.
+_builtin_operations = operations.copy()

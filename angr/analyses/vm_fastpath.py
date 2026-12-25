@@ -354,7 +354,13 @@ class VMFastpath:
             size = _register_bytes(expr.ty)
             if size is not None:
                 return PagedMemoryMixin._read_register(self.state.registers, expr.offset, size)
-        elif kind is Binop and len(expr.args) == 2 and (operation := _BINARY.get(expr.op)) is not None:
+        elif (
+            kind is Binop
+            and len(expr.args) == 2
+            and (operation := _BINARY.get(expr.op)) is not None
+            and (builtin := irop._builtin_operations.get(expr.op)) is not None
+            and irop.operations.get(expr.op) is builtin
+        ):
             width, method = operation
             # Keep the per-expression callbacks, including constant propagation.
             a = self._handle_vex_expr(expr.args[0])

@@ -130,7 +130,8 @@ pub(super) struct Executor {
     load: Py<PyAny>,
     ccall: Py<PyAny>,
     ite: Py<PyAny>,
-    operations: Py<PyDict>,
+    irop: Py<PyAny>,
+    builtin_operations: Py<PyDict>,
     constant: Py<PyAny>,
     reg_size: Py<PyAny>,
     read: Py<PyAny>,
@@ -162,9 +163,10 @@ impl Executor {
             load: exprs.getattr("Load")?.unbind(),
             ccall: exprs.getattr("CCall")?.unbind(),
             ite: exprs.getattr("ITE")?.unbind(),
-            operations: m
+            irop: m.getattr("irop")?.unbind(),
+            builtin_operations: m
                 .getattr("irop")?
-                .getattr("operations")?
+                .getattr("_builtin_operations")?
                 .cast_into::<PyDict>()?
                 .unbind(),
             constant: m.getattr("_constant")?.unbind(),
@@ -520,9 +522,17 @@ impl<'py> Frame<'_, 'py> {
             let Ok(name) = op.cast_exact::<PyString>() else {
                 return fallback();
             };
-            // A syntactically plausible integer conversion need not exist
-            // in this version of VEX. Let the engine decide before any reads.
-            if !t.operations.bind(py).contains(name)? {
+            // Registration alone is insufficient. An application can replace
+            // an operator or the entire mapping, even between block visits.
+            // Defer before any reads so the handler sees the original operands.
+            let Some(builtin) = t.builtin_operations.bind(py).get_item(name)? else {
+                return fallback();
+            };
+            let operations = t.irop.bind(py).getattr(intern!(py, "operations"))?;
+            let Ok(operations) = operations.cast_exact::<PyDict>() else {
+                return fallback();
+            };
+            if !operations.get_item(name)?.is_some_and(|op| op.is(&builtin)) {
                 return fallback();
             }
             let name = name.to_str()?;
