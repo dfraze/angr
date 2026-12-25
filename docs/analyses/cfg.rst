@@ -461,3 +461,34 @@ sensitivity of 0, the CFG simply shows that ``puts`` returns to ``alpha``,
 ``beta``, and ``error``. This, specifically, is the context sensitivity level
 used in IDA. The downside of increasing the context sensitivity level is that it
 exponentially increases the analysis time.
+
+
+Pushan and the shared worker pool
+---------------------------------
+
+Pushan uses the same per-process Rayon pool for two parts of a single
+``VMDeobfuscation`` analysis. The symbolizer snapshots the graph once.
+Workers find back edges in successor order and determine which nodes a
+cycle can reach while the calling thread orders the nodes for traversal.
+During dead-assignment elimination, workers compute temporary and register
+liveness independently for each supported block in a batch. Only numeric
+graph and block data reach the workers. The caller applies the results in
+order and rechecks blocks affected by an earlier edit.
+
+Both passes are enabled by default. Graphs with fewer than 2,048 nodes
+stay on the calling thread. The block pass batches up to 512 nodes and
+keeps batches with fewer than 2,048 rows (including default exits) on
+the caller. The pool is created on demand.
+
+Set ``RAYON_NUM_THREADS=4`` before starting Python to allow four workers,
+or ``RAYON_NUM_THREADS=1`` for the serial Rust path. These passes do not
+require a threaded VEX lifter. The worker count caps the pool, and the
+calling thread can also do work. The symbolizer's state changes, path
+exploration and graph rewrites stay ordered. Workloads dominated by those
+steps can see little change in elapsed time.
+
+For comparison with the original Python implementations, set
+``project.vm_deob_symbolizer_native_graph = False`` or
+``project.vm_deob_dae_native_prepass = False`` before starting the analysis.
+Custom graphs, unsupported IR and invalidated block snapshots retain
+their existing fallback paths.

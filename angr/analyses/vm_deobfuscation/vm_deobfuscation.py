@@ -1062,6 +1062,13 @@ class VMDeobfuscation(Analysis):
     """
     Devirtualize a virtualized function and decompile the devirtualized function.
 
+    Set ``RAYON_NUM_THREADS`` before Python starts to limit the shared Rust pool.
+    Workers prepare the symbolizer graph and analyze independent blocks for
+    dead assignments. Simulation, merges and graph edits remain ordered.
+    A limit of one keeps both native passes on the caller. Set the project attributes
+    ``vm_deob_symbolizer_native_graph`` and ``vm_deob_dae_native_prepass`` to
+    False to use the Python implementations.
+
     :ivar function:         The devirtualized function, or None when the analysis did not build the function.
     :ivar decompilation:    The Decompiler analysis of the devirtualized function, or None when the decompiler did
                             not run.
