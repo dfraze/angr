@@ -52,9 +52,13 @@ impl Types {
                 .getattr(intern!(py, "PAGE_TYPE"))?
                 .is(self.page.bind(py))
             || !memory.getattr(intern!(py, "_page_owner"))?.is_none()
-            || memory
-                .getattr(intern!(py, "__dict__"))?
-                .contains(intern!(py, "_acquire_page"))?
+        {
+            return Ok(None);
+        }
+        let attrs = memory.getattr(intern!(py, "__dict__"))?;
+        if attrs.contains(intern!(py, "_acquire_page"))?
+            || attrs.contains(intern!(py, "_resident_register_page"))?
+            || attrs.contains(intern!(py, "_store_register_page"))?
             || !memory
                 .call_method1(intern!(py, "_resident_register_page"), (0, 1))?
                 .is_exact_instance(self.page.bind(py))
@@ -184,11 +188,38 @@ impl<'py> Registers<'_, 'py> {
         let Some(page) = self.page(addr, size)? else {
             return Ok(false);
         };
+        if size * 8 > self.page_size {
+            return Ok(false);
+        }
+        let object = self
+            .types
+            .object
+            .bind(py)
+            .call1((data, offset, &self.endness, size))?;
+        // Allocating the object can run Python, including a state copy.
+        // Resolve ownership and the current history only after that call.
+        if !self.store_private(&page, addr, size, &object)? {
+            self.memory.call_method1(
+                intern!(py, "_store_register_page"),
+                (&page, offset, object, size, &self.endness),
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn store_private(
+        &self,
+        page: &Bound<'py, PyAny>,
+        addr: usize,
+        size: usize,
+        object: &Bound<'py, PyAny>,
+    ) -> PyResult<bool> {
+        let py = self.memory.py();
         let owners = page.getattr(intern!(py, "_owners"))?;
         let Ok(owners) = owners.cast_exact::<PageOwners>() else {
             return Ok(false);
         };
-        if !owners.get().is_private() || size * 8 > self.page_size {
+        if !owners.get().is_private() {
             return Ok(false);
         }
         let attrs = page.getattr(intern!(py, "__dict__"))?;
@@ -198,7 +229,7 @@ impl<'py> Registers<'_, 'py> {
         {
             return Ok(false);
         }
-        let Some(bytes) = self.sparse(&page)? else {
+        let Some(bytes) = self.sparse(page)? else {
             return Ok(false);
         };
         let stored = page.getattr(intern!(py, "stored_offset"))?;
@@ -212,18 +243,13 @@ impl<'py> Registers<'_, 'py> {
         if bytes.len() + size >= self.types.threshold {
             return Ok(false);
         }
-        let object = self
-            .types
-            .object
-            .bind(py)
-            .call1((data, offset, &self.endness, size))?;
         // As in ListPage.store, write history and all occupied bytes, including
         // overlaps. Keep the same object at every byte for load_single.
         history
             .try_borrow_mut()?
             .occupy_borrowed(addr as u64, size as u64, Some(""));
         for i in addr..addr + size {
-            bytes.set_item(i, &object)?;
+            bytes.set_item(i, object)?;
             stored.add(i)?;
         }
         Ok(true)

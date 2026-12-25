@@ -9,7 +9,7 @@ import pytest
 import pyvex
 from pyvex.enums import IRCallee
 from pyvex.expr import ITE, Binop, CCall, Const, Get, RdTmp, Unop
-from pyvex.stmt import IMark, Put, WrTmp
+from pyvex.stmt import Exit, IMark, Put, WrTmp
 
 import angr
 from angr import claripy
@@ -18,11 +18,12 @@ from angr.analyses.symbolizer.symbolizer import PropagatorEmulatedEngine
 from angr.analyses.vm_fastpath import _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.successors import SimSuccessors
-from angr.engines.vex.claripy.irop import vexop_to_simop
+from angr.engines.vex.claripy.irop import operations, vexop_to_simop
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32
 from angr.engines.vex.heavy.heavy import VEXEarlyExit
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimMissingTempError
+from angr.storage.memory_object import SimMemoryObject
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.dynamic_dictlist import LIST2DICT_THRESHOLD
 
@@ -58,13 +59,30 @@ def test_binary(width, kind):
         _compare(f"Iop_{kind}{width}", a, b)
 
 
-@pytest.mark.parametrize(
-    ("kind", "width"),
-    [("Not1", 1), ("Not32", 32), ("1Uto32", 1), ("8Uto32", 8), ("16Sto64", 16), ("32to8", 32), ("64to32", 64)],
-)
+def _unary_operations():
+    widths = (1, 8, 16, 32, 64)
+    for width in widths:
+        yield f"Not{width}", width
+        for out in widths:
+            for suffix in ("S", "U") if width < out else ("",):
+                name = f"{width}{suffix}to{out}"
+                if width != out and f"Iop_{name}" in operations:
+                    yield name, width
+
+
+@pytest.mark.parametrize(("kind", "width"), list(_unary_operations()))
 def test_conversion(kind, width):
     x = claripy.BVV(-1, width)
-    for a in (x, x.annotate(SimplificationAvoidanceAnnotation()), claripy.BVS("operand", width)):
+    y = claripy.BVS("operand", width)
+    for a in (
+        x,
+        claripy.BVV(0, width),
+        claripy.BVV(1 << (width - 1), width),
+        x.annotate(SimplificationAvoidanceAnnotation()),
+        y,
+        y.annotate(UninitializedAnnotation()),
+        y.annotate(SimplificationAvoidanceAnnotation()),
+    ):
         _compare(f"Iop_{kind}", a)
 
 
@@ -217,6 +235,46 @@ def test_default_transition(arch, inspect, sat):
     assert all(a is b for a, b in zip(left.scratch.temps, right.scratch.temps, strict=True))
 
 
+@pytest.mark.parametrize("condition", [0, 1, None])
+def test_exit_shares_registers_until_the_next_write(condition):
+    engine, state = _vm()
+    state.options.add(o.COPY_STATES)
+    state.regs.ecx = claripy.BVS("condition", 32) if condition is None else condition
+    arch = state.arch
+    dst = arch.registers["ebx"][0]
+    predicate = Binop("Iop_CmpEQ32", [Get(arch.registers["ecx"][0], "Ity_I32"), Const(pyvex.const.U32(1))])
+    irsb = pyvex.IRSB.empty_block(
+        arch,
+        0x1000,
+        statements=[
+            IMark(0x1000, 2, 0),
+            Put(Const(pyvex.const.U32(10)), dst),
+            WrTmp(0, predicate),
+            Exit(RdTmp(0), pyvex.const.U32(0x2000), "Ijk_Boring", arch.ip_offset),
+            Put(Const(pyvex.const.U32(11)), dst),
+        ],
+        tyenv=pyvex.block.IRTypeEnv(arch, types=["Ity_I1"]),
+        nxt=Const(pyvex.const.U32(0x1002)),
+        jumpkind="Ijk_Boring",
+        size=2,
+    )
+    engine.project.vm_deob_native_step = False
+    expected = engine.process(state, irsb=irsb)
+    engine.project.vm_deob_native_step = True
+    with patch("angr.analyses.vm_fastpath._executor", wraps=_executor) as executor:
+        actual = engine.process(state, irsb=irsb)
+    assert executor.called
+    for attr in ("all_successors", "flat_successors", "successors", "unsat_successors", "unconstrained_successors"):
+        for a, b in zip(getattr(actual, attr), getattr(expected, attr), strict=True):
+            assert a.regs.ip is b.regs.ip and a.regs.ebx is b.regs.ebx
+            assert a.history.jump_guard is b.history.jump_guard
+            assert a.scratch.exit_stmt_idx == b.scratch.exit_stmt_idx
+    branch, fallthrough = actual.all_successors
+    assert branch.regs.ebx is claripy.BVV(10, 32)
+    assert fallthrough.regs.ebx is claripy.BVV(11, 32)
+    assert state.regs.ebx is claripy.BVV(123, 32)
+
+
 def test_exit_breakpoint_can_redirect():
     engine, state = _vm()
     seen = []
@@ -346,6 +404,40 @@ def test_midpoint_fork_revokes_write_access():
     assert copies[0].registers._pages[0] is not state.registers._pages[0]
 
 
+def test_fork_during_memory_object_creation():
+    engine, state = _vm()
+    engine.state = state
+    offset = state.arch.registers["ebx"][0]
+    original = SimMemoryObject.__init__
+    copies = []
+
+    def fork(obj, data, base, *args, **kwargs):
+        original(obj, data, base, *args, **kwargs)
+        if base == offset:
+            copies.append(state.copy())
+
+    with patch.object(SimMemoryObject, "__init__", fork):
+        _executor().run(engine, [Put(Const(pyvex.const.U32(99)), offset)], None, None)
+    assert len(copies) == 1
+    assert copies[0].regs.ebx is claripy.BVV(123, 32)
+    assert state.regs.ebx is claripy.BVV(99, 32)
+    assert copies[0].registers._pages[0] is not state.registers._pages[0]
+
+
+def test_external_page_lock_still_guards_writes():
+    engine, state = _vm()
+    engine.state = state
+    page = state.registers._pages[0]
+    lock = page.lock = Mock()
+    lock.__enter__ = Mock(return_value=lock)
+    lock.__exit__ = Mock(return_value=False)
+    offset = state.arch.registers["ebx"][0]
+    _executor().run(engine, [Put(Const(pyvex.const.U32(4)), offset)], None, None)
+    lock.__enter__.assert_called_once()
+    lock.__exit__.assert_called_once()
+    assert state.regs.ebx is claripy.BVV(4, 32)
+
+
 def test_register_page_custom_hooks():
     engine, state = _vm()
     engine.state = state
@@ -362,6 +454,18 @@ def test_register_page_custom_hooks():
         store.assert_called_once()
     assert state.scratch.temps[0] is claripy.BVV(123, 32)
     assert state.regs.ebx is claripy.BVV(23, 32)
+
+
+def test_custom_register_lookup_receives_only_the_requested_range():
+    engine, state = _vm()
+    engine.state = state
+    state.scratch.temps = [None]
+    offset = state.arch.registers["ebx"][0]
+    registers = state.registers
+    with patch.object(registers, "_resident_register_page", wraps=registers._resident_register_page) as lookup:
+        _executor().run(engine, [WrTmp(0, Get(offset, "Ity_I32"))], None, None)
+    lookup.assert_called_once_with(offset, 4)
+    assert state.scratch.temps[0] is claripy.BVV(123, 32)
 
 
 def test_sparse_to_dense_transition():

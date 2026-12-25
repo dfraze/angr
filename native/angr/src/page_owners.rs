@@ -116,7 +116,9 @@ mod tests {
     #[test]
     fn switching_to_an_external_lock_stops_native_updates() {
         let owners = PageOwners::new(1);
+        assert!(owners.is_private());
         assert!(owners.try_share().unwrap());
+        assert!(!owners.is_private());
         owners.use_external_lock();
         assert!(!owners.try_share().unwrap());
         assert!(!owners.try_release().unwrap());
@@ -124,6 +126,7 @@ mod tests {
         assert_eq!(owners.value(), 2);
         owners.set_value(1);
         assert_eq!(owners.value(), 1);
+        assert!(!owners.is_private());
         assert_eq!(owners.try_unique().unwrap(), None);
     }
 }

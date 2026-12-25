@@ -243,10 +243,13 @@ class PagedMemoryMixin[PageType: PageBase](
             item = value
         else:
             item = SimMemoryObject(data, addr, endness, length=size)
+        return self._store_register_page(page, addr, item, size, endness)
+
+    def _store_register_page(self, page, addr, item, size, endness):
+        """Commit a prepared item. Allocation may have shared the page since lookup."""
         page = self._acquire_page(page)
         self._page_table[0] = page
         page.store(addr, item, size, endness, self, page_addr=0, cooperate=True)
-        return None
 
     def _initialize_default_page(self, pageno: int, permissions=None, **kwargs) -> PageType:
         # the difference between _initialize_default_page and _initialize_page with force_default=True
