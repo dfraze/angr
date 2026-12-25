@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import pyvex
 from pyvex.expr import Binop, Const, RdTmp, Unop
 from pyvex.stmt import WrTmp
 
+import angr
 from angr import claripy
+from angr import sim_options as o
+from angr.analyses.symbolizer.symbolizer import PropagatorEmulatedEngine
 from angr.analyses.vm_fastpath import _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
+from angr.engines.successors import SimSuccessors
 from angr.engines.vex.claripy.irop import vexop_to_simop
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimMissingTempError
+from angr.utils.constants import DEFAULT_STATEMENT
 
 
 def _engine(*temps):
@@ -114,3 +119,93 @@ def test_statement_resilience():
     _executor().run(engine, statements, None, None)
     assert engine.stmt_idx == 1
     assert engine.state.scratch.temps[1] is claripy.BVV(8, 8)
+
+
+def _vm(arch="x86", *, inspect=True, sat=True):
+    project = angr.load_shellcode(bytes.fromhex("89 d8 90"), arch, load_address=0x1000)
+    project.manage_callstack = False
+    state = project.factory.blank_state(
+        addr=0x1000,
+        mode="fastpath",
+        add_options={o.TOP_LIST_MEMORY_SYMBOLIZER, o.TOP_LIST_REGISTERS_SYMBOLIZER, o.DO_CCALLS},
+    )
+    if inspect:
+        _ = state.inspect  # lazy plugin registration
+    state.globals["is_symbolizer"] = True
+    state._satisfiable = sat
+    state.regs.ebx = 123
+    engine = PropagatorEmulatedEngine(project=project)
+    engine.private_state = True
+    return engine, state
+
+
+@pytest.mark.parametrize("arch", ["x86", "amd64"])
+@pytest.mark.parametrize("inspect", [True, False])
+@pytest.mark.parametrize("sat", [True, False])
+def test_default_transition(arch, inspect, sat):
+    engine, state = _vm(arch, sat=sat, inspect=inspect)
+    block = engine.project.factory.block(0x1000, opt_level=0).vex
+    engine.project.vm_deob_native_step = False
+    expected = engine.process(state, irsb=block)
+    engine.project.vm_deob_native_step = True
+    with patch.object(SimSuccessors, "add_successor", side_effect=AssertionError("unexpected fallback")):
+        actual = engine.process(state, irsb=block)
+    assert not engine._fast_block and not engine._native_block
+    assert actual.artifacts["insn_addrs"] == expected.artifacts["insn_addrs"] == [0x1000, 0x1002]
+    assert len(actual.all_successors) == len(expected.all_successors) == 1
+    assert len(actual.flat_successors) == len(expected.flat_successors) == int(sat)
+    assert len(actual.unsat_successors) == len(expected.unsat_successors) == int(not sat)
+    left, right = actual.all_successors[0], expected.all_successors[0]
+    assert left.regs.eax is right.regs.eax
+    assert left.regs.ip is right.regs.ip
+    assert state.addr == 0x1000
+    assert left.scratch.exit_stmt_idx == DEFAULT_STATEMENT
+    assert left.scratch.ins_addr == right.scratch.ins_addr == 0x1002
+    assert left.scratch.num_insns == right.scratch.num_insns
+    assert left.history.recent_instruction_count == right.history.recent_instruction_count
+    assert left.history.jumpkind == right.history.jumpkind
+    assert left.history.jump_target is right.history.jump_target
+    assert left.history.jump_guard is right.history.jump_guard
+    assert left.history.jump_source == right.history.jump_source
+    assert all(a is b for a, b in zip(left.scratch.temps, right.scratch.temps, strict=True))
+
+
+def test_exit_breakpoint_can_redirect():
+    engine, state = _vm()
+    seen = []
+
+    def redirect(s):
+        seen.append(s.inspect.exit_target)
+        s.inspect.exit_target = claripy.BVV(0x2000, 32)
+
+    state.inspect.b("exit", when=angr.BP_BEFORE, action=redirect)
+    with patch("angr.analyses.vm_fastpath._executor", side_effect=AssertionError("should inspect")):
+        result = engine.process(state, irsb=engine.project.factory.block(0x1000).vex)
+    assert len(seen) == 1
+    assert result.successors[0].addr == 0x2000
+
+
+def test_transition_rejects_before_mutating():
+    engine, state = _vm()
+    engine.state = state
+    engine.successors = SimSuccessors(0x1000, state)
+    engine.stmt_idx = DEFAULT_STATEMENT
+    ip = state.arch.registers["ip"]
+    literal = claripy.BVV(0x1010, 32)
+    attrs = state.inspect.attrs
+    for target, guard in (
+        (literal, claripy.false()),
+        (literal, claripy.BoolS("branch")),
+        (claripy.BVS("target", 32), claripy.true()),
+        (claripy.BVV(1, 8), claripy.true()),
+    ):
+        state.scratch.guard = guard
+        assert not _executor().finish(engine, target, "Ijk_Boring", ip)
+        assert state.addr == 0x1000 and state.scratch.target is None
+        assert attrs.exit_target is None
+        assert not engine.successors.all_successors
+    assert _executor().finish(engine, literal, "Ijk_Boring", ip)
+    assert state.inspect.attrs is not attrs
+    assert attrs.exit_target is literal and attrs.exit_guard is state.scratch.guard
+    assert (attrs.reg_write_offset, attrs.reg_write_length) == ip
+    assert attrs.reg_write_expr is literal and state.addr == 0x1010

@@ -6,7 +6,14 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString};
 
-use crate::claripy::prelude::{BV, CoerceBV};
+use crate::claripy::prelude::{BV, Bool, CoerceBV};
+
+fn unconditional(guard: &Bound<'_, PyAny>) -> bool {
+    guard.cast_exact::<Bool>().is_ok_and(|b| {
+        let ast = &b.get().inner;
+        ast.is_true() && ast.annotations().is_empty()
+    })
+}
 
 /// The same scalar BV methods as SimIROp, including folding, annotations and
 /// hash consing. If an operation needs coercion or resilience handling, give
@@ -104,6 +111,7 @@ fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Option<Bound<'py, BV>> {
 pub(super) struct Executor {
     wr_tmp: Py<PyAny>,
     put: Py<PyAny>,
+    imark: Py<PyAny>,
     rd_tmp: Py<PyAny>,
     data_tmp: Py<PyAny>,
     literal: Py<PyAny>,
@@ -127,6 +135,7 @@ impl Executor {
         Ok(Self {
             wr_tmp: m.getattr("WrTmp")?.unbind(),
             put: m.getattr("Put")?.unbind(),
+            imark: m.getattr("IMark")?.unbind(),
             rd_tmp: m.getattr("RdTmp")?.unbind(),
             data_tmp: m.getattr("DataSensitiveRdTmp")?.unbind(),
             literal: m.getattr("Const")?.unbind(),
@@ -172,6 +181,12 @@ impl Executor {
             engine.setattr(intern!(py, "stmt_idx"), idx)?;
             let write_tmp = stmt.is_exact_instance(self.wr_tmp.bind(py));
             if !write_tmp && !stmt.is_exact_instance(self.put.bind(py)) {
+                if stmt.is_exact_instance(self.imark.bind(py))
+                    && unconditional(&frame.scratch.getattr(intern!(py, "guard"))?)
+                {
+                    frame.mark(&stmt, idx, &state)?;
+                    continue;
+                }
                 engine.call_method1(intern!(py, "_handle_vex_stmt"), (&stmt,))?;
                 continue;
             }
@@ -187,6 +202,106 @@ impl Executor {
         }
         Ok(())
     }
+
+    /// Commit the one concrete, unguarded default exit. The caller rules out
+    /// actions, breakpoints, simplification, callstack and fork processing.
+    /// All rejection checks precede the first change to the state.
+    fn finish<'py>(
+        &self,
+        engine: &Bound<'py, PyAny>,
+        target: &Bound<'py, PyAny>,
+        jumpkind: &Bound<'py, PyAny>,
+        ip: (usize, usize),
+    ) -> PyResult<bool> {
+        let py = engine.py();
+        let (offset, size) = ip;
+        let Ok(value) = target.cast_exact::<BV>() else {
+            return Ok(false);
+        };
+        if value.get().inner.symbolic()
+            || size == 0
+            || size.checked_mul(8) != Some(value.get().size())
+        {
+            return Ok(false);
+        }
+        let state = engine.getattr(intern!(py, "state"))?;
+        let scratch = state.getattr(intern!(py, "scratch"))?;
+        let guard = scratch.getattr(intern!(py, "guard"))?;
+        if !unconditional(&guard) {
+            return Ok(false);
+        }
+        let out = engine.getattr(intern!(py, "successors"))?;
+        let history = state.getattr(intern!(py, "history"))?;
+        let addr = scratch.getattr(intern!(py, "ins_addr"))?;
+        let inspect = state
+            .getattr(intern!(py, "supports_inspect"))?
+            .is_truthy()?;
+        let inspector = if inspect {
+            let inspector = state.getattr(intern!(py, "inspect"))?;
+            if inspector
+                .getattr(intern!(py, "action_attrs_set"))?
+                .is_truthy()?
+            {
+                return Ok(false);
+            }
+            let attrs = inspector.getattr(intern!(py, "attrs"))?;
+            // No callback can override these events. Publish the same fields
+            // for anyone retaining the old InspectAttrs across downsize().
+            attrs.setattr(intern!(py, "exit_target"), target)?;
+            attrs.setattr(intern!(py, "exit_guard"), &guard)?;
+            attrs.setattr(intern!(py, "exit_jumpkind"), jumpkind)?;
+            Some((inspector, attrs))
+        } else {
+            None
+        };
+        scratch.setattr(intern!(py, "target"), target)?;
+        history.setattr(intern!(py, "jumpkind"), jumpkind)?;
+        history.setattr(intern!(py, "jump_target"), target)?;
+        history.setattr(intern!(py, "jump_guard"), guard)?;
+        scratch.setattr(intern!(py, "source"), out.getattr(intern!(py, "addr"))?)?;
+        scratch.setattr(
+            intern!(py, "exit_stmt_idx"),
+            engine.getattr(intern!(py, "stmt_idx"))?,
+        )?;
+        scratch.setattr(intern!(py, "exit_ins_addr"), &addr)?;
+        history.setattr(intern!(py, "jump_source"), addr)?;
+        if let Some((_, attrs)) = &inspector {
+            attrs.setattr(intern!(py, "reg_write_offset"), offset)?;
+            attrs.setattr(intern!(py, "reg_write_length"), size)?;
+            attrs.setattr(intern!(py, "reg_write_expr"), target)?;
+            attrs.setattr(intern!(py, "reg_write_condition"), py.None())?;
+            attrs.setattr(intern!(py, "reg_write_endness"), py.None())?;
+        }
+        self.write.bind(py).call1((
+            state.getattr(intern!(py, "registers"))?,
+            offset,
+            target,
+            size,
+        ))?;
+        out.getattr(intern!(py, "all_successors"))?
+            .cast::<PyList>()?
+            .append(&state)?;
+        // A concrete, true guard can still have an unsatisfiable input state.
+        if state
+            .call_method0(intern!(py, "satisfiable"))?
+            .is_truthy()?
+        {
+            out.getattr(intern!(py, "successors"))?
+                .cast::<PyList>()?
+                .append(&state)?;
+            out.getattr(intern!(py, "flat_successors"))?
+                .cast::<PyList>()?
+                .append(&state)?;
+        } else {
+            out.getattr(intern!(py, "unsat_successors"))?
+                .cast::<PyList>()?
+                .append(&state)?;
+        }
+        if let Some((inspector, _)) = inspector {
+            inspector.call_method0(intern!(py, "downsize"))?;
+        }
+        Ok(true)
+    }
 }
 
 struct Frame<'a, 'py> {
@@ -199,6 +314,33 @@ struct Frame<'a, 'py> {
 }
 
 impl<'py> Frame<'_, 'py> {
+    /// The guard is known true. Delay-slot early exits still use HeavyVEXMixin.
+    fn mark(
+        &self,
+        stmt: &Bound<'py, PyAny>,
+        idx: usize,
+        state: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let py = stmt.py();
+        self.scratch.setattr(intern!(py, "stmt_idx"), idx)?;
+        let addr = stmt
+            .getattr(intern!(py, "addr"))?
+            .add(stmt.getattr(intern!(py, "delta"))?)?;
+        self.scratch.setattr(intern!(py, "ins_addr"), &addr)?;
+        let count = intern!(py, "num_insns");
+        self.scratch
+            .setattr(count, self.scratch.getattr(count)?.add(1)?)?;
+        self.engine
+            .getattr(intern!(py, "successors"))?
+            .getattr(intern!(py, "artifacts"))?
+            .get_item(intern!(py, "insn_addrs"))?
+            .cast::<PyList>()?
+            .append(addr)?;
+        let history = state.getattr(intern!(py, "history"))?;
+        let recent = intern!(py, "recent_instruction_count");
+        history.setattr(recent, history.getattr(recent)?.add(1)?)
+    }
+
     fn assign(&self, stmt: &Bound<'py, PyAny>, temp: bool) -> PyResult<()> {
         let py = stmt.py();
         let data = self.eval(&stmt.getattr(intern!(py, "data"))?, 0)?;

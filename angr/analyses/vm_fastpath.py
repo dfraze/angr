@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from functools import cache, lru_cache
 
 import pyvex
@@ -11,6 +12,7 @@ from pyvex.stmt import IMark, Put, WrTmp
 from angr import claripy
 from angr import sim_options as o
 from angr.claripy.ast import BV
+from angr.engines.successors import SimSuccessors
 from angr.engines.vex.claripy import irop
 from angr.engines.vex.claripy.datalayer import _type_bits
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
@@ -18,8 +20,13 @@ from angr.engines.vex.heavy import heavy
 from angr.engines.vex.heavy.actions import TrackActionsMixin
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimError, SimValueError
+from angr.sim_state import SimState
+from angr.sim_state_options import SimStateOptions
+from angr.state_plugins.history import SimStateHistory
 from angr.state_plugins.inspect import BP, SimInspector
 from angr.state_plugins.scratch import SimStateScratch
+from angr.state_plugins.solver import SimSolver
+from angr.state_plugins.view import SimRegNameView
 from angr.storage.memory_mixins import DefaultMemory, TopListPagesMemory
 from angr.storage.memory_mixins.fast_register_store import _LOAD_OPTIONS_READ, _OPTIONS_READ, _register_chain
 from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
@@ -44,6 +51,18 @@ _BINARY = {
     for width in (8, 16, 32, 64)
 }
 _FAST_STATEMENTS = (WrTmp, Put, IMark)
+_SLOW_EXIT = frozenset(
+    (
+        o.SIMPLIFY_EXIT_STATE,
+        o.SIMPLIFY_EXIT_GUARD,
+        o.SIMPLIFY_EXIT_TARGET,
+        o.APPROXIMATE_GUARDS,
+        o.APPROXIMATE_SATISFIABILITY,
+        o.LAZY_SOLVES,
+        o.AST_DEPS,
+        o.AUTO_REFS,
+    )
+)
 
 
 @cache
@@ -88,13 +107,14 @@ class VMFastpath:
     """
     Hoist the dispatch checks for temporary and register accesses out of the statement loop.
 
-    Only the VM engines opt in. Memory operations, condition codes, exits
+    Only the VM engines opt in. Memory operations, condition codes, forks
     and error handling still use the VEX engine. The analysis's own memory
     callbacks still fire. Any other breakpoint requires ordinary dispatch.
     """
 
     private_state = False
     _fast_block = False
+    _native_block = False
 
     def _use_fast_dispatch(self):
         return self.private_state
@@ -128,6 +148,7 @@ class VMFastpath:
             return super().handle_vex_block(irsb)
         finally:
             self._fast_block = False
+            self._native_block = False
 
     def _native_expr_callback(self):
         """Opt in only when native expression evaluation preserves the engine's hooks."""
@@ -139,6 +160,7 @@ class VMFastpath:
             and not ins_skip
             and not getattr(self.project, "enable_rep_movsb_shortcut", False)
             and getattr(self.project, "vm_deob_native_step", True)
+            and not heavy.l.isEnabledFor(logging.DEBUG)
             and type(irsb.statements) is list
             and type(self.state.scratch.temps) is list
             and (after_expr := self._native_expr_callback()) is not NotImplemented
@@ -146,8 +168,33 @@ class VMFastpath:
             # Probe before the middle statement, as in the regular VEX loop.
             midpoint = self._probe_block_midpoint if bbl is not None else None
             _executor().run(self, irsb.statements, after_expr, midpoint)
+            self._native_block = True
             return None
         return super()._handle_vex_statements(irsb, ins_skip, bbl)
+
+    def _perform_vex_defaultexit(self, expr, jumpkind):
+        # The VM engine has already added any exit constraints. Only use
+        # the native transition when the default exit needs no extra hooks.
+        state = self.state
+        if (
+            self._native_block
+            and jumpkind in ("Ijk_Boring", "Ijk_Ret", "Ijk_Call")
+            and type(self.successors) is SimSuccessors
+            and self.successors.initial_state is not None
+            and not self.successors.successors
+            and type(state) is SimState
+            and type(state.history) is SimStateHistory
+            and type(state.regs) is SimRegNameView
+            and type(state.solver) is SimSolver
+            and type(state.options) is SimStateOptions
+            and _SLOW_EXIT.isdisjoint(state.options._options)
+            and not state._is_java_project
+            and not (getattr(state.project, "manage_callstack", True) and state.has_plugin("callstack"))
+            and (ip := state.arch.registers.get("ip")) is not None
+            and _executor().finish(self, expr, jumpkind, ip)
+        ):
+            return None
+        return super()._perform_vex_defaultexit(expr, jumpkind)
 
     def _put_slow(self, offset, data):
         self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(offset)), data)
