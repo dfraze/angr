@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from functools import cache, lru_cache
+from types import FunctionType
 
 import pyvex
 from pyvex.expr import Binop, Const, Get, RdTmp
@@ -13,7 +14,7 @@ from angr import claripy
 from angr import sim_options as o
 from angr.claripy.ast import BV
 from angr.engines.successors import SimSuccessors
-from angr.engines.vex.claripy import irop
+from angr.engines.vex.claripy import ccall, irop
 from angr.engines.vex.claripy.datalayer import _type_bits
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 from angr.engines.vex.heavy import heavy
@@ -76,6 +77,21 @@ _SLOW_EXIT = frozenset(
     )
 )
 _SUCCESSOR_HOOKS = frozenset(("add_successor", "_preprocess_successor", "_categorize_successor"))
+# With concrete selectors and the ordinary condition model, only the input
+# BVs affect these helpers. Match the function itself so replacements still run.
+_FLAG_HELPERS = {
+    helper: index
+    for index, helper in enumerate(
+        (
+            ccall.x86g_calculate_condition,
+            ccall.x86g_calculate_eflags_all,
+            ccall.x86g_calculate_eflags_c,
+            ccall.amd64g_calculate_condition,
+            ccall.amd64g_calculate_rflags_all,
+            ccall.amd64g_calculate_rflags_c,
+        )
+    )
+}
 
 
 @cache
@@ -128,6 +144,7 @@ class VMFastpath:
     private_state = False
     _fast_block = False
     _native_block = False
+    _flag_cache = None
 
     def _use_fast_dispatch(self):
         return self.private_state
@@ -169,6 +186,27 @@ class VMFastpath:
 
     def _native_load(self, expr, addr):
         return self._perform_vex_expr_Load(addr, expr.ty, expr.end)
+
+    def _call_vex_helper(self, func, args):
+        if (
+            not self._native_block
+            or type(func) is not FunctionType
+            or type(args) is not list
+            or (helper := _FLAG_HELPERS.get(func)) is None
+            or o.USE_SIMPLIFIED_CCALLS in self.state.options
+            or ccall.l.isEnabledFor(logging.DEBUG)
+        ):
+            return super()._call_vex_helper(func, args)
+
+        if self._flag_cache is None:
+            from angr.rustylib.vexir import _VMFlagCache
+
+            self._flag_cache = _VMFlagCache()
+        result = self._flag_cache.get(helper, args)
+        if result is None:
+            result = super()._call_vex_helper(func, args)
+            self._flag_cache.insert(helper, args, result)
+        return result
 
     def _handle_vex_statements(self, irsb, ins_skip, bbl):
         if (

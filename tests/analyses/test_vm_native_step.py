@@ -19,11 +19,14 @@ from angr.analyses.vm_deobfuscation.vm_deobfuscation import InputConcretizeEngin
 from angr.analyses.vm_fastpath import _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.successors import SimSuccessors
+from angr.engines.vex.claripy import ccall
+from angr.engines.vex.claripy.datalayer import ClaripyDataMixin
 from angr.engines.vex.claripy.irop import operations, vexop_to_simop
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32
 from angr.engines.vex.heavy.heavy import VEXEarlyExit
 from angr.engines.vex.light.resilience import raiseme
 from angr.errors import SimMissingTempError
+from angr.rustylib.vexir import _VMFlagCache
 from angr.storage.memory_object import SimMemoryObject
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.dynamic_dictlist import LIST2DICT_THRESHOLD
@@ -192,6 +195,48 @@ def test_helper_exception_stops_evaluation():
     assert engine.state.scratch.temps == [None]
 
 
+def test_flag_cache_requires_identical_inputs():
+    cache = _VMFlagCache()
+    literal = claripy.BVV(3, 32)
+    variable = claripy.BVS("operand", 32)
+    args = [literal, variable, literal, literal]
+    cache.insert(1, args, variable)
+    assert cache.get(1, args.copy()) is variable
+    assert cache.get(2, args) is None
+    for i in range(len(args)):
+        other = args.copy()
+        other[i] = claripy.BVV(4, 32)
+        assert cache.get(1, other) is None
+    assert _VMFlagCache().get(1, args) is None
+    # Dynamic operation selectors can generate fresh state-dependent symbols.
+    for inputs in (
+        [variable, *args[1:]],
+        [variable, *args],
+        [literal, variable, *args[1:]],
+        [literal, variable.annotate(UninitializedAnnotation()), *args[2:]],
+        [literal, 2, *args[2:]],
+        args[:-1],
+    ):
+        cache.insert(1, inputs, variable)
+        assert cache.get(1, inputs) is None
+    cache.insert(2, args, variable.annotate(SimplificationAvoidanceAnnotation()))
+    assert cache.get(2, args) is None
+
+
+def test_flag_cache_collisions_only_evict():
+    cache = _VMFlagCache()
+    words = [claripy.BVV(i, 32) for i in range(1500)]
+    for word in words:
+        cache.insert(1, [words[3], word, words[4], words[0]], word)
+    found = 0
+    for word in words:
+        actual = cache.get(1, [words[3], word, words[4], words[0]])
+        if actual is not None:
+            assert actual is word
+            found += 1
+    assert 0 < found <= 1024
+
+
 def test_statement_resilience():
     engine = _engine(None, None)
     engine._handle_vex_expr = Mock(side_effect=SimMissingTempError("missing"))
@@ -224,6 +269,39 @@ def _vm(arch="x86", *, inspect=True, sat=True):
     engine = PropagatorEmulatedEngine(project=project)
     engine.private_state = True
     return engine, state
+
+
+@pytest.mark.parametrize("arch", ["x86", "amd64"])
+def test_cached_flag_helpers(arch):
+    engine, state = _vm(arch)
+    engine.state = state
+    engine._native_block = True
+    width = state.arch.bits
+    ty = f"Ity_I{width}"
+    op = ccall.data[arch.upper()]["OpTypes"]["G_CC_OP_SUBL"]
+    args = [claripy.BVV(op, width), claripy.BVS("operand", width), claripy.BVV(7, width), claripy.BVV(0, width)]
+    stem = "x86g_calculate_" if arch == "x86" else "amd64g_calculate_"
+    flags = "eflags" if arch == "x86" else "rflags"
+    for name in (stem + flags + "_all", stem + flags + "_c", stem + "condition"):
+        values = [claripy.BVV(4, width), *args] if name.endswith("condition") else args
+        expected = getattr(ccall, name)(state, *values)
+        with (
+            patch.object(ccall.l, "isEnabledFor", return_value=False),
+            patch.object(
+                ClaripyDataMixin, "_call_vex_helper", autospec=True, side_effect=ClaripyDataMixin._call_vex_helper
+            ) as original,
+        ):
+            for _ in range(2):
+                assert engine._perform_vex_expr_CCall(name, ty, values) is expected
+            original.assert_called_once()
+            state.options.add(o.USE_SIMPLIFIED_CCALLS)
+            engine._perform_vex_expr_CCall(name, ty, values)
+            state.options.discard(o.USE_SIMPLIFIED_CCALLS)
+            assert original.call_count == 2
+        # A helper installed under the same name is still a different function.
+        replacement = claripy.BVV(0x123, width)
+        with patch.object(ccall, name, lambda *a, value=replacement: value):
+            assert engine._perform_vex_expr_CCall(name, ty, values) is replacement
 
 
 @pytest.mark.parametrize("arch", ["x86", "amd64"])

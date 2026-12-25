@@ -1,6 +1,10 @@
 from collections.abc import Callable
 from typing import Any
 
+class _VMFlagCache:
+    def get(self, helper: int, args: list[Any]) -> Any | None: ...
+    def insert(self, helper: int, args: list[Any], result: Any) -> None: ...
+
 class _VMExecutor:
     def finish(self, engine: Any, target: Any, jumpkind: str, ip: tuple[int, int]) -> bool:
         """Commit an unconditional concrete default exit or return False before changing state."""

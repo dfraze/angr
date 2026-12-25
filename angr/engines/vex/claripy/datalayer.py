@@ -142,6 +142,9 @@ class ClaripyDataMixin(VEXMixin):
 
     # ccall support
 
+    def _call_vex_helper(self, func, args):
+        return func(self.state, *args)
+
     def _perform_vex_expr_CCall(self, func_name, ty, args, func=None):
         if func is None:
             try:
@@ -151,7 +154,7 @@ class ClaripyDataMixin(VEXMixin):
 
         try:
             try:
-                return func(self.state, *args)
+                return self._call_vex_helper(func, args)
             except ccall.CCallMultivaluedException as e:
                 cases, to_replace = e.args
                 for i, arg in enumerate(args):

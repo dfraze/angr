@@ -18,6 +18,7 @@ use crate::vexlift::{
     Fallback, IJK_NODECODE, LiftOptions, LifterCore, VEXLiftResult, jumpkind_name,
 };
 
+mod flags;
 mod liveness;
 mod registers;
 mod step;
@@ -1047,5 +1048,6 @@ pub fn vexir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIrBlock>()?;
     m.add_function(wrap_pyfunction!(liveness::syntactically_dead_batch, m)?)?;
     m.add_class::<step::Executor>()?;
+    m.add_class::<flags::FlagCache>()?;
     Ok(())
 }
