@@ -8,9 +8,8 @@ from typing import Literal, TypedDict
 from archinfo.arch_arm import is_arm_arch
 
 from angr import claripy, errors
-from angr.engines.vex.claripy.irop import _literal_integer
 from angr.errors import SimCCallError, SimError
-from angr.rustylib.vexir import _literal_flag_word, _vex_flag_word
+from angr.rustylib.vexir import _flag_parity, _literal_flag_word, _pack_flags, _vex_flag_word
 from angr.sim_options import USE_SIMPLIFIED_CCALLS
 from angr.state_plugins.sim_action_object import SimActionObject, _raw_ast
 
@@ -28,8 +27,8 @@ l = logging.getLogger(name=__name__)
 
 def calc_paritybit(p, msb=7, lsb=0):
     p_part = p[msb:lsb] if len(p) > msb else p
-    if (value := _literal_integer(p_part)) is not None:
-        return claripy.BVV(1 ^ (value.bit_count() & 1), 1)
+    if (parity := _flag_parity(p_part)) is not None:
+        return parity
 
     b = claripy.BVV(1, 1)
     for i in range(p_part.size()):
@@ -2262,24 +2261,14 @@ def _concat_flags(nbits, flags_vec):
     :rtype          : claripy.BVV
     """
 
-    # Build a literal flags word once. Retain the original concatenation
-    # order for symbolic or annotated bits and for action-tracking wrappers.
-    if type(flags_vec) in (tuple, list):
-        word = 0
-        cursor = nbits
-        for offset, bit in flags_vec:
-            if (
-                type(bit) is not claripy.ast.BV
-                or bit.op != "BVV"
-                or len(bit) != 1
-                or bit.annotations
-                or not 0 <= offset < cursor
-            ):
-                break
-            word |= bit.concrete_value << offset
-            cursor = offset
-        else:
-            return claripy.BVV(word, nbits)
+    # Keep action wrappers, annotated bits and arbitrary iterators on the generic path.
+    if (
+        type(flags_vec) is list
+        and type(nbits) is int
+        and 0 < nbits <= 64
+        and (packed := _pack_flags(nbits, flags_vec)) is not None
+    ):
+        return packed
 
     result = claripy.BVV(0, 0)
     for offset, bit in flags_vec:

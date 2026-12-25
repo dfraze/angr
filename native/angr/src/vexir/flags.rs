@@ -4,12 +4,102 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyInt, PyList, PyTuple};
 use smallvec::SmallVec;
 
-use crate::claripy::prelude::{AstOp, AstRef, BV};
+use crate::claripy::prelude::{
+    AstFactory, AstOp, AstRef, BV, BitVec, ClaripyError, GLOBAL_CONTEXT,
+};
 
 const SLOTS: usize = 1024;
+
+/// Match the low-to-high sequence of Extract and XOR operations in
+/// calc_paritybit, keeping each intermediate in the native AST arena.
+#[pyfunction]
+pub(super) fn _flag_parity<'py>(
+    value: &Bound<'py, PyAny>,
+) -> Result<Option<Bound<'py, BV>>, ClaripyError> {
+    let Ok(bits) = value.cast_exact::<BV>() else {
+        return Ok(None);
+    };
+    let arg = bits.get();
+    if !(1..=64).contains(&arg.size()) || !arg.inner.annotations().is_empty() {
+        return Ok(None);
+    }
+    let ctx = &GLOBAL_CONTEXT;
+    let result = if let AstOp::BVV(n) = arg.inner.op() {
+        let Some(n) = n.to_u64() else {
+            return Ok(None);
+        };
+        let even = n.count_ones().is_multiple_of(2);
+        ctx.bvv(BitVec::from((u64::from(even), 1)))?
+    } else {
+        let mut parity = ctx.bvv(BitVec::from((1, 1)))?;
+        for i in 0..arg.size() as u32 {
+            let bit = ctx.extract(&arg.inner, i, i)?.simplify_ext(true, true)?;
+            parity = ctx.xor2(&parity, &bit)?.simplify_ext(true, true)?;
+        }
+        parity
+    };
+    Ok(Some(BV::new(value.py(), &result)?))
+}
+
+/// Keep the exact grouping of symbolic Concat operations. Combining the
+/// operands into a single Concat can change the shape of the simplified AST.
+#[pyfunction]
+pub(super) fn _pack_flags<'py>(
+    width: u32,
+    flags: &Bound<'py, PyList>,
+) -> Result<Option<Bound<'py, BV>>, ClaripyError> {
+    if !(1..=64).contains(&width) || flags.len() > width as usize {
+        return Ok(None);
+    }
+    let mut fields = SmallVec::<[(u32, AstRef<'static>); 6]>::new();
+    let mut word = Some(0_u64);
+    let mut cursor = width;
+    for pair in flags {
+        let Ok(pair) = pair.cast_exact::<PyTuple>() else {
+            return Ok(None);
+        };
+        if pair.len() != 2 {
+            return Ok(None);
+        }
+        let index = pair.get_item(0)?;
+        let bit = pair.get_item(1)?;
+        let (Ok(index), Ok(bit)) = (index.cast_exact::<PyInt>(), bit.cast_exact::<BV>()) else {
+            return Ok(None);
+        };
+        let Ok(offset) = index.extract::<u32>() else {
+            return Ok(None);
+        };
+        let bit = bit.get();
+        if offset >= cursor || bit.size() != 1 || !bit.inner.annotations().is_empty() {
+            return Ok(None);
+        }
+        if let AstOp::BVV(n) = bit.inner.op() {
+            word = word.zip(n.to_u64()).map(|(v, x)| v | (x << offset));
+        } else {
+            word = None;
+        }
+        fields.push((cursor - 1 - offset, bit.inner.clone()));
+        cursor = offset;
+    }
+    let ctx = &GLOBAL_CONTEXT;
+    let result = if let Some(n) = word {
+        ctx.bvv(BitVec::from((n, width)))?
+    } else {
+        let zero = |bits| ctx.bvv(BitVec::from((0, bits)));
+        let mut result = zero(0)?;
+        for (gap, bit) in fields {
+            result = ctx
+                .concat([result, zero(gap)?, bit])?
+                .simplify_ext(true, true)?;
+        }
+        ctx.concat([result, zero(cursor)?])?
+            .simplify_ext(true, true)?
+    };
+    Ok(Some(BV::new(flags.py(), &result)?))
+}
 
 fn literal(value: &Bound<'_, PyAny>) -> Option<(u64, u32)> {
     let ast = &value.cast_exact::<BV>().ok()?.get().inner;

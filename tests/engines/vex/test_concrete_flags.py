@@ -59,6 +59,49 @@ def test_symbolic_and_annotated_flags_retain_the_original_expressions():
         assert _concat_flags(32, flags) is _concat_flags(32, iter(flags))
 
 
+def test_symbolic_parity_keeps_the_original_xor_order():
+    x = claripy.BVS("left", 64)
+    y = claripy.BVS("right", 64)
+    for value in (x, x ^ y, x + 1, (x & 0x55) | (y << 8), claripy.Concat(x[7:0], y[7:0])):
+        for high, low in ((0, 0), (3, 1), (7, 0), (15, 8), (31, 0), (63, 0)):
+            part = value[high:low] if len(value) > high else value
+            parity = claripy.BVV(1, 1)
+            for i in range(len(part)):
+                parity ^= part[i]
+            assert ccall._flag_parity(part) is parity
+            assert calc_paritybit(value, high, low) is parity
+
+
+def test_packed_symbolic_flags_match_incremental_concat():
+    value = claripy.BVS("flags", 32)
+    for offsets in ((11, 7, 6, 4, 2, 0), (31, 30, 29, 28), (16,), ()):
+        for width in (32, 64):
+            for mask in range(1 << len(offsets)):
+                flags = [
+                    (off, value[off] if mask & (1 << i) else claripy.BVV(i & 1, 1)) for i, off in enumerate(offsets)
+                ]
+                reference = _concat_flags(width, iter(flags))
+                assert ccall._pack_flags(width, flags) is reference
+                assert _concat_flags(width, flags) is reference
+                assert _concat_flags(width, tuple(flags)) is reference
+
+
+def test_packed_flags_decline_wrappers_annotations_and_invalid_layouts():
+    bit = claripy.BVV(1, 1)
+    annotated = bit.annotate(SimplificationAvoidanceAnnotation())
+    assert ccall._flag_parity(annotated) is None
+    for flags in (
+        [(1, annotated)],
+        [(1, claripy.BVV(1, 2))],
+        [(1, 1)],
+        [(1, bit), (2, bit)],
+        [(1, bit), (1, bit)],
+        [(32, bit)],
+        [(-1, bit)],
+    ):
+        assert ccall._pack_flags(32, flags) is None
+
+
 def test_literal_arithmetic_flags():
     def signed(n, width):
         return n - (1 << width) if n >> (width - 1) else n

@@ -1051,5 +1051,7 @@ pub fn vexir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<flags::FlagCache>()?;
     m.add_function(wrap_pyfunction!(flags::_literal_flag_word, m)?)?;
     m.add_function(wrap_pyfunction!(flags::_vex_flag_word, m)?)?;
+    m.add_function(wrap_pyfunction!(flags::_flag_parity, m)?)?;
+    m.add_function(wrap_pyfunction!(flags::_pack_flags, m)?)?;
     Ok(())
 }
