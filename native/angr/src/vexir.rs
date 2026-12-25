@@ -19,6 +19,7 @@ use crate::vexlift::{
 };
 
 mod liveness;
+mod registers;
 mod step;
 
 pub type ExprId = u32;

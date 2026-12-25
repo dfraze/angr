@@ -6,6 +6,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString};
 
+use super::registers;
 use crate::claripy::prelude::{BV, Bool, CoerceBV};
 
 fn unconditional(guard: &Bound<'_, PyAny>) -> bool {
@@ -109,6 +110,7 @@ fn unary<'py>(name: &str, arg: &Bound<'py, PyAny>) -> Option<Bound<'py, BV>> {
 /// a block, an engine or its state between calls.
 #[pyclass(frozen, module = "angr.rustylib.vexir", name = "_VMExecutor")]
 pub(super) struct Executor {
+    register_types: registers::Types,
     wr_tmp: Py<PyAny>,
     put: Py<PyAny>,
     imark: Py<PyAny>,
@@ -133,6 +135,7 @@ impl Executor {
         let m = py.import("angr.analyses.vm_fastpath")?;
         let pages = m.getattr("PagedMemoryMixin")?;
         Ok(Self {
+            register_types: registers::Types::new(py)?,
             wr_tmp: m.getattr("WrTmp")?.unbind(),
             put: m.getattr("Put")?.unbind(),
             imark: m.getattr("IMark")?.unbind(),
@@ -161,6 +164,7 @@ impl Executor {
         let py = engine.py();
         let state = engine.getattr(intern!(py, "state"))?;
         let scratch = state.getattr(intern!(py, "scratch"))?;
+        let registers = state.getattr(intern!(py, "registers"))?;
         let frame = Frame {
             table: self,
             engine,
@@ -168,7 +172,8 @@ impl Executor {
             temps: scratch
                 .getattr(intern!(py, "temps"))?
                 .cast_into::<PyList>()?,
-            registers: state.getattr(intern!(py, "registers"))?,
+            file: self.register_types.open(&registers)?,
+            registers,
             scratch,
         };
         let mid = statements.len() / 2;
@@ -311,6 +316,7 @@ struct Frame<'a, 'py> {
     scratch: Bound<'py, PyAny>,
     temps: Bound<'py, PyList>,
     registers: Bound<'py, PyAny>,
+    file: Option<registers::Registers<'a, 'py>>,
 }
 
 impl<'py> Frame<'_, 'py> {
@@ -354,6 +360,11 @@ impl<'py> Frame<'_, 'py> {
         {
             let bits = value.get().size();
             if bits != 0 && bits % 8 == 0 {
+                if let Some(file) = &self.file
+                    && file.write(&offset, value, bits / 8)?
+                {
+                    return Ok(());
+                }
                 self.table
                     .write
                     .bind(py)
@@ -414,7 +425,13 @@ impl<'py> Frame<'_, 'py> {
             if size.is_none() {
                 return fallback();
             }
-            t.read.bind(py).call1((&self.registers, offset, size))?
+            if let Some(file) = &self.file
+                && let Some(value) = file.read(&offset, size.extract()?)?
+            {
+                value
+            } else {
+                t.read.bind(py).call1((&self.registers, offset, size))?
+            }
         } else if depth < 32
             && (expr.is_exact_instance(t.binop.bind(py)) || expr.is_exact_instance(t.unop.bind(py)))
         {

@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 import pyvex
-from pyvex.expr import Binop, Const, RdTmp, Unop
-from pyvex.stmt import WrTmp
+from pyvex.expr import Binop, Const, Get, RdTmp, Unop
+from pyvex.stmt import Put, WrTmp
 
 import angr
 from angr import claripy
@@ -209,3 +209,50 @@ def test_transition_rejects_before_mutating():
     assert attrs.exit_target is literal and attrs.exit_guard is state.scratch.guard
     assert (attrs.reg_write_offset, attrs.reg_write_length) == ip
     assert attrs.reg_write_expr is literal and state.addr == 0x1010
+
+
+@pytest.mark.parametrize("endness", ["Iend_LE", "Iend_BE"])
+def test_overlapping_registers_and_history(endness):
+    engine, state = _vm()
+    offset = state.arch.registers["eax"][0]
+    state.registers.endness = endness
+    source = claripy.BVS("register", 32).annotate(UninitializedAnnotation())
+    statements = [
+        Put(RdTmp(0), offset),
+        WrTmp(1, Get(offset + 1, "Ity_I8")),
+        Put(Const(pyvex.const.U8(0xBE)), offset + 1),
+        WrTmp(2, Get(offset, "Ity_I32")),
+        Put(Const(pyvex.const.U16(0x1234)), offset + 2),
+        WrTmp(3, Get(offset, "Ity_I32")),
+        WrTmp(4, Get(offset + 2, "Ity_I16")),
+    ]
+    expected = state.copy()
+    engine.state = expected
+    engine._fast_block = True
+    expected.scratch.temps = [source, None, None, None, None]
+    for i, stmt in enumerate(statements):
+        engine.stmt_idx = i
+        engine._handle_vex_stmt(stmt)
+    engine.state = state
+    state.scratch.temps = [source, None, None, None, None]
+    _executor().run(engine, statements, None, None)
+    assert all(a is b for a, b in zip(state.scratch.temps, expected.scratch.temps, strict=True))
+    assert state.regs.eax is expected.regs.eax
+    left, right = state.registers._pages[0], expected.registers._pages[0]
+    assert left.stored_offset == right.stored_offset
+    assert all(left._changed_offsets.is_occupied(offset + i) for i in range(4))
+    assert left.content[offset + 2] is left.content[offset + 3]
+    assert left.content[offset + 1] is not left.content[offset + 2]
+
+
+def test_midpoint_fork_revokes_write_access():
+    engine, state = _vm()
+    offset = state.arch.registers["eax"][0]
+    engine.state = state
+    copies = []
+    statements = [Put(Const(pyvex.const.U32(n)), offset) for n in (12, 34)]
+    _executor().run(engine, statements, None, lambda _: copies.append(state.copy()))
+    assert len(copies) == 1
+    assert copies[0].regs.eax is claripy.BVV(12, 32)
+    assert state.regs.eax is claripy.BVV(34, 32)
+    assert copies[0].registers._pages[0] is not state.registers._pages[0]

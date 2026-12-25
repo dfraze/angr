@@ -17,6 +17,13 @@ pub struct PageOwners {
 }
 
 impl PageOwners {
+    /// Peek without releasing a reference. The normal acquire path handles
+    /// a shared page or a custom lock, including its copy and history hooks.
+    pub(crate) fn is_private(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.external && state.value == 1
+    }
+
     fn adjust(&self, delta: isize) -> PyResult<bool> {
         let mut state = self.state.lock().unwrap();
         if state.external {
