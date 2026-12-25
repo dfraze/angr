@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from archinfo.arch_arm import is_arm_arch
 from archinfo.arch_soot import ArchSoot, SootAddressDescriptor
@@ -75,7 +75,7 @@ class SimRegNameView(SimStatePlugin, SupportsMerge):
                 if (reg := state.arch.registers.get(k)) is not None:
                     offset, size = reg
                     if not inspect and k == "ip" and (ip := _quiet_ip(state, offset, size)) is not NO_FAST_LOAD:
-                        return ip
+                        return cast("claripy.ast.base.Base", ip)
                     value = fast_register_load(state, offset, size, inspect, events=inspect)
                     if value is not NO_FAST_LOAD:
                         return value

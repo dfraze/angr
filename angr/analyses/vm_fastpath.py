@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from functools import cache, lru_cache
-from types import FunctionType, MethodType
+from types import FunctionType, MethodType, NotImplementedType
+from typing import Any
 
 import pyvex
 from pyvex.expr import Binop, Const, Get, RdTmp
@@ -136,7 +138,7 @@ def has_external_breakpoints(state):
     )
 
 
-class VMFastpath:
+class VMFastpath(heavy.HeavyVEXMixin):
     """
     Hoist the dispatch checks for temporary and register accesses out of the statement loop.
 
@@ -184,7 +186,7 @@ class VMFastpath:
             self._fast_block = False
             self._native_block = False
 
-    def _native_expr_callback(self):
+    def _native_expr_callback(self) -> Callable[[pyvex.expr.IRExpr, Any], Any] | NotImplementedType | None:
         """Opt in only when native expression evaluation preserves the engine's hooks."""
         return NotImplemented
 
