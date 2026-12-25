@@ -7,19 +7,21 @@ import random
 import networkx
 import pytest
 
-from angr.analyses.symbolizer.symbolizer import Symbolizer
-from angr.rustylib.graph_utils import symbolizer_regions
+from angr.analyses.symbolizer.symbolizer import EmulatedCFGVisitor, Symbolizer
+from angr.rustylib.graph_utils import symbolizer_schedule
+from angr.utils.graph import GraphUtils
 
 
 def _compare(graph, start):
     analysis = Symbolizer.__new__(Symbolizer)
     expected_edges = analysis.back_edges_from_start(graph, start)
     expected_once = analysis._nodes_visited_once(graph)
-    edges, once = symbolizer_regions(graph._succ, start, True)
+    order, edges, once = symbolizer_schedule(graph._succ, start, True)
+    assert order == GraphUtils.quasi_topological_sort_nodes(graph)
     assert edges == expected_edges
     assert set(once) == expected_once
     assert len(once) == len(expected_once)
-    assert symbolizer_regions(graph._succ, start, False) == (expected_edges, [])
+    assert symbolizer_schedule(graph._succ, start, False) == (order, expected_edges, [])
 
 
 def test_loop_entries():
@@ -28,7 +30,8 @@ def test_loop_entries():
     graph = networkx.DiGraph()
     graph.add_edges_from([(0, 3), (0, 1), (1, 3), (3, 1), (3, 5), (9, 9), (9, 10)])
     graph.add_node(8)
-    edges, once = symbolizer_regions(graph._succ, 0, True)
+    order, edges, once = symbolizer_schedule(graph._succ, 0, True)
+    assert order == GraphUtils.quasi_topological_sort_nodes(graph)
     assert edges == [(1, 3)]
     assert set(once) == {0, 8}
     for start in graph:
@@ -55,6 +58,23 @@ def test_large_regions():
 
 def test_invalid_region_inputs():
     with pytest.raises(KeyError):
-        symbolizer_regions({0: {}}, 1, True)
+        symbolizer_schedule({0: {}}, 1, True)
     with pytest.raises(KeyError):
-        symbolizer_regions({0: {1: None}}, 0, True)
+        symbolizer_schedule({0: {1: None}}, 0, True)
+
+
+def test_worklist_and_revisits():
+    graph = networkx.DiGraph([(0, 4), (4, 5), (4, 1), (1, 2), (2, 3), (3, 4)])
+    order, _, _ = symbolizer_schedule(graph._succ, 0, True)
+    visitor = EmulatedCFGVisitor(graph, 0, order)
+    reference = EmulatedCFGVisitor(graph, 0)
+    for _ in range(3):
+        assert visitor.next_node() == reference.next_node()
+    for instance in (visitor, reference):
+        instance.revisit_node(0)
+        instance.revisit_successors(4, include_self=True)
+    assert list(iter(visitor.next_node, None)) == list(iter(reference.next_node, None))
+    graph.add_edge(5, 99)
+    visitor.reset()
+    assert 99 not in order and len(order) == 6
+    assert list(iter(visitor.next_node, None)) == GraphUtils.quasi_topological_sort_nodes(graph)

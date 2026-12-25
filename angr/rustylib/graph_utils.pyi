@@ -23,10 +23,10 @@ def quasi_topological_sort_nodes(
     :raises TypeError: If a node does not have an integer address.
     """
 
-def symbolizer_regions[T](
+def symbolizer_schedule[T](
     successors: Mapping[T, Iterable[T]], start: T, skip_once_only_inputs: bool
-) -> tuple[list[tuple[T, T]], list[T]]:
-    """Return entry DFS back edges in adjacency order and, optionally, all nodes no cycle reaches."""
+) -> tuple[list[T], list[tuple[T, T]], list[T]]:
+    """Return the traversal order, entry DFS back edges in adjacency order and optionally all nodes no cycle reaches."""
 
 def dfs_postorder_nodes_deterministic(successors: Mapping[Any, Mapping[Any, Any]], sources: Sequence[Any]) -> list[Any]:
     """

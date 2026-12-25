@@ -1051,35 +1051,56 @@ fn once_only(g: &Csr) -> Vec<u32> {
 }
 
 type Node<'py> = Bound<'py, PyAny>;
-type SymbolizerRegions<'py> = (Vec<(Node<'py>, Node<'py>)>, Vec<Node<'py>>);
+type SymbolizerSchedule<'py> = (Vec<Node<'py>>, Vec<(Node<'py>, Node<'py>)>, Vec<Node<'py>>);
 
-/// The two traversals have different roots but use the same immutable graph.
-/// No Python objects, simulator states or callbacks cross the worker boundary.
+/// Order and analyze one adjacency snapshot. Only the two iterative scans
+/// run on workers. The recursive sort stays on the caller's stack, and no
+/// Python objects, simulator states or callbacks cross the worker boundary.
 #[pyfunction]
-fn symbolizer_regions<'py>(
+fn symbolizer_schedule<'py>(
     successors: &Node<'py>,
     start: &Node<'py>,
     skip_once_only_inputs: bool,
-) -> PyResult<SymbolizerRegions<'py>> {
+) -> PyResult<SymbolizerSchedule<'py>> {
     let enc = Encoded::from_successors(successors)?;
     let start_id = enc.require(start)?;
+    let mut keys = Keys::extract(&enc.nodes)?;
     let graph = &enc.csr;
-    let (backs, once) = successors.py().detach(|| {
-        let entry = || entry_back_edges(graph, start_id);
-        if !skip_once_only_inputs {
-            return (entry(), Vec::new());
-        }
-        let all = || once_only(graph);
+    let mut backs = Vec::new();
+    let mut once = Vec::new();
+    let order = successors.py().detach(|| {
+        let mut sort = || {
+            let ids: Vec<_> = (0..graph.len() as u32).collect();
+            quasi_topological_sort(
+                graph,
+                &mut keys,
+                &ids,
+                None,
+                DEFAULT_PANIC_MODE_THRESHOLD,
+                None,
+            )
+        };
         if graph.len() >= 2048
             && let Some(pool) = crate::cfg::parallel::pool()
         {
-            pool.install(|| rayon::join(entry, all))
+            pool.in_place_scope(|scope| {
+                scope.spawn(|_| backs = entry_back_edges(graph, start_id));
+                if skip_once_only_inputs {
+                    scope.spawn(|_| once = once_only(graph));
+                }
+                sort()
+            })
         } else {
-            (entry(), all())
+            backs = entry_back_edges(graph, start_id);
+            if skip_once_only_inputs {
+                once = once_only(graph);
+            }
+            sort()
         }
-    });
+    })?;
     let node = |idx: u32| enc.nodes[idx as usize].clone();
     Ok((
+        order.into_iter().map(node).collect(),
         backs.into_iter().map(|(u, v)| (node(u), node(v))).collect(),
         once.into_iter().map(node).collect(),
     ))
@@ -1092,6 +1113,6 @@ pub fn graph_utils(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dfs_back_edges, m)?)?;
     m.add_function(wrap_pyfunction!(immediate_dominators, m)?)?;
     m.add_function(wrap_pyfunction!(select_loop_head, m)?)?;
-    m.add_function(wrap_pyfunction!(symbolizer_regions, m)?)?;
+    m.add_function(wrap_pyfunction!(symbolizer_schedule, m)?)?;
     Ok(())
 }
