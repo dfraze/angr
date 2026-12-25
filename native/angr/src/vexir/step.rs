@@ -124,6 +124,7 @@ pub(super) struct Executor {
     get: Py<PyAny>,
     binop: Py<PyAny>,
     unop: Py<PyAny>,
+    load: Py<PyAny>,
     ccall: Py<PyAny>,
     ite: Py<PyAny>,
     operations: Py<PyDict>,
@@ -153,6 +154,7 @@ impl Executor {
             get: m.getattr("Get")?.unbind(),
             binop: m.getattr("Binop")?.unbind(),
             unop: exprs.getattr("Unop")?.unbind(),
+            load: exprs.getattr("Load")?.unbind(),
             ccall: exprs.getattr("CCall")?.unbind(),
             ite: exprs.getattr("ITE")?.unbind(),
             operations: m
@@ -509,6 +511,12 @@ impl<'py> Frame<'_, 'py> {
                     (op, PyList::new(py, [a])?),
                 )?
             }
+        } else if depth < 32 && expr.is_exact_instance(t.load.bind(py)) {
+            // Evaluate the address here. The engine still owns address
+            // resolution, inspection, memory and per-load postprocessing.
+            let addr = self.eval(&expr.getattr(intern!(py, "addr"))?, depth + 1)?;
+            self.engine
+                .call_method1(intern!(py, "_native_load"), (expr, addr))?
         } else if depth < 32 && expr.is_exact_instance(t.ccall.bind(py)) {
             // Preserve Python's evaluation order. The architecture helper,
             // option checks and error policy stay in the engine.

@@ -261,7 +261,10 @@ class InputConcretizeEngine(
         return self._handle_vex_expr_RdTmp(expr)
 
     def _handle_vex_expr_Load(self, expr: pyvex.expr.Load):
-        return self._perform_vex_expr_Load(self._analyze_vex_expr_Load_addr(expr.addr), expr.ty, expr.end, expr=expr)
+        return self._native_load(expr, self._analyze_vex_expr_Load_addr(expr.addr))
+
+    def _native_load(self, expr, addr):
+        return self._perform_vex_expr_Load(addr, expr.ty, expr.end, expr=expr)
 
     def _note_select_load(self, addr, values, size):
         """

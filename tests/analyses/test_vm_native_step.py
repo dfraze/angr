@@ -8,13 +8,14 @@ from unittest.mock import Mock, patch
 import pytest
 import pyvex
 from pyvex.enums import IRCallee
-from pyvex.expr import ITE, Binop, CCall, Const, Get, RdTmp, Unop
+from pyvex.expr import ITE, Binop, CCall, Const, Get, Load, RdTmp, Unop
 from pyvex.stmt import Exit, IMark, Put, WrTmp
 
 import angr
 from angr import claripy
 from angr import sim_options as o
 from angr.analyses.symbolizer.symbolizer import PropagatorEmulatedEngine
+from angr.analyses.vm_deobfuscation.vm_deobfuscation import InputConcretizeEngine
 from angr.analyses.vm_fastpath import _executor
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
 from angr.engines.successors import SimSuccessors
@@ -134,6 +135,27 @@ def test_fallback_consumes_operands_once():
     engine._handle_vex_expr.assert_called_once_with(read)
     engine._perform_vex_expr_Op.assert_called_once_with("Iop_Add32", [small, claripy.BVV(4, 32)])
     assert engine.state.scratch.temps[1] is engine._perform_vex_expr_Op.return_value
+
+
+@pytest.mark.parametrize("engine_cls", [PropagatorEmulatedEngine, InputConcretizeEngine])
+def test_native_load_preserves_address_callbacks(engine_cls):
+    engine = _engine(claripy.BVV(0x1000, 32), None)
+    engine._native_load = engine_cls._native_load.__get__(engine)
+    engine._perform_vex_expr_Load = Mock(return_value=claripy.BVV(7, 16))
+    source, literal = RdTmp(0), Const(pyvex.const.U32(4))
+    addr = Binop("Iop_Add32", [source, literal])
+    expr = Load("Iend_BE", "Ity_I16", addr)
+    seen = []
+
+    def visit(node, value):
+        seen.append(node)
+        return value + 1 if node is source or node is expr else value
+
+    _executor().run(engine, [WrTmp(1, expr)], visit, None)
+    assert seen == [source, literal, addr, expr]
+    kwargs = {"expr": expr} if engine_cls is InputConcretizeEngine else {}
+    engine._perform_vex_expr_Load.assert_called_once_with(claripy.BVV(0x1005, 32), "Ity_I16", "Iend_BE", **kwargs)
+    assert engine.state.scratch.temps[1] is claripy.BVV(8, 16)
 
 
 def test_nested_helper_and_conditional_order():

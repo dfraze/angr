@@ -75,6 +75,9 @@ class SimStateStorageMixin(VEXMixin):
             if not self.state.project.loader.main_object.contains_addr(conc_addr) and self.project.is_hooked(conc_addr):
                 if self.state.solver.symbolic(self.state.memory.load(conc_addr, 1)):
                     self.state.memory.store(conc_addr, b"\x48")
+        return self._load_vex_memory(addr, ty, endness, action, inspect, condition)
+
+    def _load_vex_memory(self, addr, ty, endness, action, inspect, condition):
         return self.state.memory.load(
             addr, self._ty_to_bytes(ty), endness=endness, action=action, inspect=inspect, condition=condition
         )
@@ -110,6 +113,9 @@ class SimStateStorageMixin(VEXMixin):
                 addr, concrete_data, endness=endness, action=None, inspect=False, condition=condition
             )
 
+        self._store_vex_memory(addr, data, endness, action, inspect, condition)
+
+    def _store_vex_memory(self, addr, data, endness, action, inspect, condition):
         self.state.memory.store(
             addr, data, size=data.size() // 8, endness=endness, action=action, inspect=inspect, condition=condition
         )

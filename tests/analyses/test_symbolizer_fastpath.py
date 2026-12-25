@@ -13,6 +13,7 @@ from angr.analyses.vm_deobfuscation.vm_deobfuscation import AndingSimSolver
 from angr.analyses.vm_fastpath import _BINARY, VMInternalBreakpoint
 from angr.engines.vex.claripy.irop import vexop_to_simop
 from angr.engines.vex.heavy.heavy import HeavyVEXMixin
+from angr.storage.memory_mixins.unwrapper_mixin import UnwrapperMixin
 
 
 class TestSymbolizerFastpath(unittest.TestCase):
@@ -65,6 +66,62 @@ class TestSymbolizerFastpath(unittest.TestCase):
             load(mixed, unknown)
             choices.assert_called_once_with(mixed, 3)
             assert self.project.symbolic_reads[unknown.args[0]] is stack
+
+    def test_typed_memory_keeps_callbacks_and_replacements(self):
+        state, engine = self.state, self.engine
+        engine.state = state
+        addr = claripy.BVV(0x2000, 32)
+        data = claripy.BVS("stored", 32)
+        events = []
+
+        def change_write(s):
+            events.append(("store", s.inspect.mem_write_length, s.inspect.mem_write_endness))
+            assert s.inspect.mem_write_expr is data and s.inspect.mem_write_address is addr
+            s.inspect.mem_write_expr = data + 1
+
+        def change_read(s):
+            events.append(("load", s.inspect.mem_read_length, s.inspect.mem_read_endness))
+            assert s.inspect.mem_read_expr is data + 1 and s.inspect.mem_read_address is addr
+            s.inspect.mem_read_expr = data + 2
+
+        state.inspect.add_breakpoint("mem_write", VMInternalBreakpoint(when=angr.BP_BEFORE, action=change_write))
+        state.inspect.add_breakpoint("mem_read", VMInternalBreakpoint(when=angr.BP_AFTER, action=change_read))
+        for native in (False, True):
+            engine._native_block = native
+            with (
+                mock.patch.object(UnwrapperMixin, "load", autospec=True, side_effect=UnwrapperMixin.load) as load,
+                mock.patch.object(UnwrapperMixin, "store", autospec=True, side_effect=UnwrapperMixin.store) as store,
+            ):
+                engine._store_vex_memory(addr, data, "Iend_LE", None, True, None)
+                assert engine._load_vex_memory(addr, "Ity_I32", "Iend_LE", None, True, None) is data + 2
+                assert load.called is not native and store.called is not native
+        assert events == [("store", 4, "Iend_LE"), ("load", 4, "Iend_LE")] * 2
+
+    def test_typed_memory_respects_customization(self):
+        state, engine = self.state, self.engine
+        engine.state = state
+        engine._native_block = True
+        value = claripy.BVV(7, 32)
+        mem = state.memory
+        with mock.patch.object(mem, "store") as store, mock.patch.object(mem, "load", return_value=value) as load:
+            engine._store_vex_memory(0, value, "Iend_BE", None, True, None)
+            assert engine._load_vex_memory(0, "Ity_I32", "Iend_BE", None, True, None) is value
+            load.assert_called_once()
+            store.assert_called_once()
+        state.options.add(o.SIMPLIFY_MEMORY_WRITES)
+        with mock.patch.object(state.solver, "simplify", return_value=value) as simplify:
+            engine._store_vex_memory(0x2000, value + 1, "Iend_BE", None, True, None)
+            simplify.assert_called_once()
+        assert mem.load(0x2000, 4, endness="Iend_BE") is value
+        with mock.patch.object(engine, "_ty_to_bytes", return_value=2) as convert:
+            assert engine._load_vex_memory(0x2000, "Ity_I32", "Iend_BE", None, True, None) is claripy.BVV(0, 16)
+            convert.assert_called_once_with("Ity_I32")
+        assert engine._typed_memory(0, None, claripy.false(), "load") is None
+        assert engine._typed_memory(0, object(), None, "load") is None
+        for option in (o.UNDER_CONSTRAINED_SYMEXEC, o.AUTO_REFS):
+            state.options.add(option)
+            assert engine._typed_memory(0, None, None, "load") is None
+            state.options.discard(option)
 
     def test_match_every_temporary_and_exit(self):
         ordinary = self._run(False)

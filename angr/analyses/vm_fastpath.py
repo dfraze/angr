@@ -29,7 +29,9 @@ from angr.state_plugins.solver import SimSolver
 from angr.state_plugins.view import SimRegNameView
 from angr.storage.memory_mixins import DefaultMemory, TopListPagesMemory
 from angr.storage.memory_mixins.fast_register_store import _LOAD_OPTIONS_READ, _OPTIONS_READ, _register_chain
+from angr.storage.memory_mixins.inspect_mixin import InspectMixin
 from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
+from angr.utils.constants import DEFAULT_STATEMENT
 
 _INSTRUMENTED = (
     o.SYMBOLIC_TEMPS,
@@ -51,7 +53,17 @@ _BINARY = {
     for width in (8, 16, 32, 64)
 }
 _FAST_STATEMENTS = (WrTmp, Put, IMark)
-_DISPATCH_HOOKS = frozenset(("_handle_vex_stmt", "_handle_vex_expr", "_fast_expr", "_analyze_vex_expr_CCall_arg"))
+_DISPATCH_HOOKS = frozenset(
+    (
+        "_handle_vex_stmt",
+        "_handle_vex_expr",
+        "_fast_expr",
+        "_handle_vex_expr_Op",
+        "_perform_vex_expr_Op",
+        "_analyze_vex_expr_CCall_arg",
+        "_analyze_vex_expr_Load_addr",
+    )
+)
 _SLOW_EXIT = frozenset(
     (
         *_INSTRUMENTED,
@@ -155,6 +167,9 @@ class VMFastpath:
         """Opt in only when native expression evaluation preserves the engine's hooks."""
         return NotImplemented
 
+    def _native_load(self, expr, addr):
+        return self._perform_vex_expr_Load(addr, expr.ty, expr.end)
+
     def _handle_vex_statements(self, irsb, ins_skip, bbl):
         if (
             self._fast_block
@@ -163,14 +178,16 @@ class VMFastpath:
             and getattr(self.project, "vm_deob_native_step", True)
             and not heavy.l.isEnabledFor(logging.DEBUG)
             and _DISPATCH_HOOKS.isdisjoint(vars(self))
+            and type(self.state) is SimState
+            and type(self.state.history) is SimStateHistory
             and type(irsb.statements) is list
             and type(self.state.scratch.temps) is list
             and (after_expr := self._native_expr_callback()) is not NotImplemented
         ):
             # Probe before the middle statement, as in the regular VEX loop.
             midpoint = self._probe_block_midpoint if bbl is not None else None
-            _executor().run(self, irsb.statements, after_expr, midpoint)
             self._native_block = True
+            _executor().run(self, irsb.statements, after_expr, midpoint)
             return None
         return super()._handle_vex_statements(irsb, ins_skip, bbl)
 
@@ -180,6 +197,7 @@ class VMFastpath:
         state = self.state
         if (
             self._native_block
+            and self.stmt_idx == DEFAULT_STATEMENT
             and jumpkind in ("Ijk_Boring", "Ijk_Ret", "Ijk_Call")
             and type(self.successors) is SimSuccessors
             and self.successors.initial_state is not None
@@ -203,6 +221,56 @@ class VMFastpath:
         ):
             return None
         return super()._perform_vex_defaultexit(expr, jumpkind)
+
+    def _typed_memory(self, addr, action, condition, op):
+        # The ListPage stack calls InspectMixin immediately after normalizing
+        # data, actions and sizes. Keep inspection and everything below it:
+        # a memory callback can still replace the address, size or value.
+        if not self._native_block or action is not None or condition is not None or type(addr) not in (int, BV):
+            return None
+        mem = self.state.memory
+        if (
+            type(mem) is not TopListPagesMemory
+            or mem.id != "mem"
+            or not _register_chain(type(mem), op)[0]
+            or op in vars(mem)
+            or "_constrain_underconstrained_index" in vars(mem)
+            or o.AUTO_REFS in self.state.options
+            or o.UNDER_CONSTRAINED_SYMEXEC in self.state.options
+        ):
+            return None
+        return mem
+
+    def _load_vex_memory(self, addr, ty, endness, action, inspect, condition):
+        if (
+            "_ty_to_bytes" not in vars(self)
+            and (mem := self._typed_memory(addr, action, condition, "load")) is not None
+        ):
+            return InspectMixin.load(
+                mem,
+                addr,
+                _type_bits(ty) // 8,
+                endness=endness,
+                action=None,
+                inspect=inspect,
+                condition=None,
+                fallback=None,
+            )
+        return super()._load_vex_memory(addr, ty, endness, action, inspect, condition)
+
+    def _store_vex_memory(self, addr, data, endness, action, inspect, condition):
+        if (
+            type(data) is BV
+            and (bits := len(data)) > 0
+            and bits % 8 == 0
+            and (mem := self._typed_memory(addr, action, condition, "store")) is not None
+            and "_convert_to_ast" not in vars(mem)
+            and o.SIMPLIFY_MEMORY_WRITES not in self.state.options
+        ):
+            return InspectMixin.store(
+                mem, addr, data, bits // 8, endness=endness, action=None, inspect=inspect, condition=None
+            )
+        return super()._store_vex_memory(addr, data, endness, action, inspect, condition)
 
     def _put_slow(self, offset, data):
         self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(offset)), data)
