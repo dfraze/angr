@@ -1,4 +1,15 @@
+from collections.abc import Callable
 from typing import Any
+
+class _VMExecutor:
+    def run(
+        self,
+        engine: Any,
+        statements: list[Any],
+        after_expr: Callable[[Any, Any], Any] | None,
+        midpoint: Callable[[int], None] | None,
+    ) -> None:
+        """Step the statement list of a private VM engine with optional expression postprocessing."""
 
 def syntactically_dead_batch(blocks: list[Any], sp_offset: int, sp_size: int) -> list[tuple[list[int], bool] | None]:
     """Return dead indices and the live-out proof for each reduced body. None requests Python for one block."""

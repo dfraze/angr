@@ -131,11 +131,21 @@ class PropagatorEmulatedEngine(
             return True
         return False
 
+    def _native_expr_callback(self):
+        if type(self) is not PropagatorEmulatedEngine or "is_symbolizer" not in self.state.globals:
+            return NotImplemented
+        return None if self.state.globals["is_symbolizer"] else self._propagate_vex_expr
+
     def _handle_vex_expr(self, expr: pyvex.expr.IRExpr):
         result = self._fast_expr(expr) if self._fast_block else super()._handle_vex_expr(expr)
+        if self.state.globals["is_symbolizer"]:
+            return result
+        return self._propagate_vex_expr(expr, result)
+
+    def _propagate_vex_expr(self, expr, result):
         # Literal constants never contribute a replacement. Their VEX hash
         # recursively serializes the underlying constant, even for a lookup.
-        if self.state.globals["is_symbolizer"] or (self._fast_block and isinstance(expr, pyvex.expr.Const)):
+        if self._fast_block and isinstance(expr, pyvex.expr.Const):
             return result
 
         simp_result = result

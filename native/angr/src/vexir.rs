@@ -19,6 +19,7 @@ use crate::vexlift::{
 };
 
 mod liveness;
+mod step;
 
 pub type ExprId = u32;
 /// No expression (a NULL `IRExpr*`).
@@ -1044,5 +1045,6 @@ impl PyIrBlock {
 pub fn vexir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIrBlock>()?;
     m.add_function(wrap_pyfunction!(liveness::syntactically_dead_batch, m)?)?;
+    m.add_class::<step::Executor>()?;
     Ok(())
 }

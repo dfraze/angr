@@ -250,6 +250,10 @@ class InputConcretizeEngine(
             and _project_bool_attr(self.project, "vm_deob_exploration_fastpath", True)
         )
 
+    def _native_expr_callback(self):
+        # _use_fast_dispatch excludes subclasses. No per-expression postprocessing.
+        return None
+
     def _handle_vex_expr(self, expr):
         return self._fast_expr(expr) if self._fast_block else super()._handle_vex_expr(expr)
 

@@ -4115,7 +4115,7 @@ class VEXMixin(SimEngine):
     def handle_vex_block(self, irsb: pyvex.IRSB):
         self.irsb = irsb
         self.tmps = [None] * self.irsb.tyenv.types_used
-        curr_ins_addr = None
+        bbl = None
         ins_skip = []
 
         if self.state.globals.get("vm_graph_exploration"):
@@ -4135,22 +4135,45 @@ class VEXMixin(SimEngine):
                 if ins.mnemonic in ["rdtsc"]:
                     self.project.rdtsc_ins_addrs.add(ins.address)
 
+        rep_movsb_target = self._handle_vex_statements(irsb, ins_skip, bbl)
+        if (
+            "vm_graph_exploration" in self.state.globals
+            and self.state.globals["vm_graph_exploration"]
+            and "use_vip_finder" in self.state.globals
+            and self.state.globals["use_vip_finder"]
+            and (self.state.globals["start_deobfuscation"] == True or self.project.start_deobfuscation_immediately)
+        ):
+            self.find_vip()
+            self.state.globals["vip_popped_regs"] = frozenset(self._vip_popped_regs())
+        if self._ctf_finder_enabled():
+            self.find_ctf_vpc()
+        self.stmt_idx = DEFAULT_STATEMENT
+        next_expr = irsb.next
+        if rep_movsb_target is not None:
+            next_expr = pyvex.expr.Const(pyvex.const.vex_int_class(self.project.arch.bits)(rep_movsb_target))
+        self._handle_vex_defaultexit(next_expr, irsb.jumpkind)
+
+    def _probe_block_midpoint(self, stmt_idx):
+        if (
+            self.state.globals.get("vm_graph_exploration")
+            and self.state.globals.get("use_vip_finder")
+            and (
+                self.state.globals["start_deobfuscation"] == True
+                or self.project.start_deobfuscation_immediately == True
+            )
+        ):
+            self.find_vip(probe_stmt_idx=stmt_idx)
+        if self._ctf_finder_enabled() and getattr(self.project, "ctf_vpc_find_mid_block", False):
+            self.find_ctf_vpc()
+
+    def _handle_vex_statements(self, irsb, ins_skip, bbl):
+        curr_ins_addr = None
         ins_addr = -1
         curr_imark = None
         rep_movsb_target = None
         for stmt_idx, stmt in enumerate(irsb.statements):
             if stmt_idx == len(irsb.statements) // 2:
-                if (
-                    self.state.globals.get("vm_graph_exploration")
-                    and self.state.globals.get("use_vip_finder")
-                    and (
-                        self.state.globals["start_deobfuscation"] == True
-                        or self.project.start_deobfuscation_immediately == True
-                    )
-                ):
-                    self.find_vip(probe_stmt_idx=stmt_idx)
-                if self._ctf_finder_enabled() and getattr(self.project, "ctf_vpc_find_mid_block", False):
-                    self.find_ctf_vpc()
+                self._probe_block_midpoint(stmt_idx)
             if isinstance(stmt, pyvex.stmt.IMark):
                 ins_addr += 1
                 curr_ins_addr = stmt.addr
@@ -4220,22 +4243,7 @@ class VEXMixin(SimEngine):
 
             else:
                 self._handle_vex_stmt(stmt)
-        if (
-            "vm_graph_exploration" in self.state.globals
-            and self.state.globals["vm_graph_exploration"]
-            and "use_vip_finder" in self.state.globals
-            and self.state.globals["use_vip_finder"]
-            and (self.state.globals["start_deobfuscation"] == True or self.project.start_deobfuscation_immediately)
-        ):
-            self.find_vip()
-            self.state.globals["vip_popped_regs"] = frozenset(self._vip_popped_regs())
-        if self._ctf_finder_enabled():
-            self.find_ctf_vpc()
-        self.stmt_idx = DEFAULT_STATEMENT
-        next_expr = irsb.next
-        if rep_movsb_target is not None:
-            next_expr = pyvex.expr.Const(pyvex.const.vex_int_class(self.project.arch.bits)(rep_movsb_target))
-        self._handle_vex_defaultexit(next_expr, irsb.jumpkind)
+        return rep_movsb_target
 
     def _handle_vex_defaultexit(self, expr: pyvex.expr.IRExpr | None, jumpkind: str):
         self._perform_vex_defaultexit(self._analyze_vex_defaultexit(expr) if expr is not None else None, jumpkind)

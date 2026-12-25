@@ -46,6 +46,13 @@ _BINARY = {
 _FAST_STATEMENTS = (WrTmp, Put, IMark)
 
 
+@cache
+def _executor():
+    from angr.rustylib.vexir import _VMExecutor
+
+    return _VMExecutor()
+
+
 @lru_cache(maxsize=4096)
 def _constant(ty: str, n: int) -> BV | None:
     # F32i and F64i store integer bits but still require floating-point dispatch.
@@ -122,6 +129,29 @@ class VMFastpath:
         finally:
             self._fast_block = False
 
+    def _native_expr_callback(self):
+        """Opt in only when native expression evaluation preserves the engine's hooks."""
+        return NotImplemented
+
+    def _handle_vex_statements(self, irsb, ins_skip, bbl):
+        if (
+            self._fast_block
+            and not ins_skip
+            and not getattr(self.project, "enable_rep_movsb_shortcut", False)
+            and getattr(self.project, "vm_deob_native_step", True)
+            and type(irsb.statements) is list
+            and type(self.state.scratch.temps) is list
+            and (after_expr := self._native_expr_callback()) is not NotImplemented
+        ):
+            # Probe before the middle statement, as in the regular VEX loop.
+            midpoint = self._probe_block_midpoint if bbl is not None else None
+            _executor().run(self, irsb.statements, after_expr, midpoint)
+            return None
+        return super()._handle_vex_statements(irsb, ins_skip, bbl)
+
+    def _put_slow(self, offset, data):
+        self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(offset)), data)
+
     def _fast_expr(self, expr):
         kind = type(expr)
         if kind is RdTmp or kind is DataSensitiveRdTmp:
@@ -169,7 +199,7 @@ class VMFastpath:
             elif type(data) is BV and stmt.offset >= 0 and (bits := len(data)) and bits % 8 == 0:
                 PagedMemoryMixin._write_register(self.state.registers, stmt.offset, data, bits // 8)
             else:
-                self._perform_vex_stmt_Put(self._handle_vex_const(pyvex.const.U32(stmt.offset)), data)
+                self._put_slow(stmt.offset, data)
         except SimError:
             if self._check_errored_stmt(stmt) is raiseme:
                 raise
