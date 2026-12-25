@@ -51,6 +51,7 @@ _BINARY = {
     for width in (8, 16, 32, 64)
 }
 _FAST_STATEMENTS = (WrTmp, Put, IMark)
+_DISPATCH_HOOKS = frozenset(("_handle_vex_stmt", "_handle_vex_expr", "_fast_expr", "_analyze_vex_expr_CCall_arg"))
 _SLOW_EXIT = frozenset(
     (
         o.SIMPLIFY_EXIT_STATE,
@@ -161,7 +162,7 @@ class VMFastpath:
             and not getattr(self.project, "enable_rep_movsb_shortcut", False)
             and getattr(self.project, "vm_deob_native_step", True)
             and not heavy.l.isEnabledFor(logging.DEBUG)
-            and not ("_handle_vex_stmt" in vars(self) or "_handle_vex_expr" in vars(self) or "_fast_expr" in vars(self))
+            and _DISPATCH_HOOKS.isdisjoint(vars(self))
             and type(irsb.statements) is list
             and type(self.state.scratch.temps) is list
             and (after_expr := self._native_expr_callback()) is not NotImplemented

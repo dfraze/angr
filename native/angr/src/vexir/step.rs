@@ -4,7 +4,7 @@
 
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyList, PyString};
+use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::registers;
 use crate::claripy::prelude::{BV, Bool, ClaripyError, CoerceBV};
@@ -124,6 +124,8 @@ pub(super) struct Executor {
     get: Py<PyAny>,
     binop: Py<PyAny>,
     unop: Py<PyAny>,
+    ccall: Py<PyAny>,
+    ite: Py<PyAny>,
     operations: Py<PyDict>,
     constant: Py<PyAny>,
     reg_size: Py<PyAny>,
@@ -139,6 +141,7 @@ impl Executor {
     fn new(py: Python<'_>) -> PyResult<Self> {
         let m = py.import("angr.analyses.vm_fastpath")?;
         let pages = m.getattr("PagedMemoryMixin")?;
+        let exprs = py.import("pyvex.expr")?;
         Ok(Self {
             register_types: registers::Types::new(py)?,
             wr_tmp: m.getattr("WrTmp")?.unbind(),
@@ -149,7 +152,9 @@ impl Executor {
             literal: m.getattr("Const")?.unbind(),
             get: m.getattr("Get")?.unbind(),
             binop: m.getattr("Binop")?.unbind(),
-            unop: py.import("pyvex.expr")?.getattr("Unop")?.unbind(),
+            unop: exprs.getattr("Unop")?.unbind(),
+            ccall: exprs.getattr("CCall")?.unbind(),
+            ite: exprs.getattr("ITE")?.unbind(),
             operations: m
                 .getattr("irop")?
                 .getattr("operations")?
@@ -287,12 +292,15 @@ impl Executor {
             attrs.setattr(intern!(py, "reg_write_condition"), py.None())?;
             attrs.setattr(intern!(py, "reg_write_endness"), py.None())?;
         }
-        self.write.bind(py).call1((
-            state.getattr(intern!(py, "registers"))?,
-            offset,
-            target,
+        let registers = state.getattr(intern!(py, "registers"))?;
+        let file = self.register_types.open(&registers)?;
+        self.write_register(
+            &registers,
+            file.as_ref(),
+            offset.into_pyobject(py)?.as_any(),
+            value,
             size,
-        ))?;
+        )?;
         out.getattr(intern!(py, "all_successors"))?
             .cast::<PyList>()?
             .append(&state)?;
@@ -316,6 +324,28 @@ impl Executor {
             inspector.call_method0(intern!(py, "downsize"))?;
         }
         Ok(true)
+    }
+}
+
+impl Executor {
+    /// A Put and a concrete IP update commit exactly the same memory object.
+    fn write_register<'py>(
+        &self,
+        registers: &Bound<'py, PyAny>,
+        file: Option<&registers::Registers<'_, 'py>>,
+        offset: &Bound<'py, PyAny>,
+        data: &Bound<'py, BV>,
+        size: usize,
+    ) -> PyResult<()> {
+        if let Some(file) = file
+            && file.write(offset, data, size)?
+        {
+            return Ok(());
+        }
+        self.write
+            .bind(registers.py())
+            .call1((registers, offset, data, size))?;
+        Ok(())
     }
 }
 
@@ -370,16 +400,13 @@ impl<'py> Frame<'_, 'py> {
         {
             let bits = value.get().size();
             if bits != 0 && bits % 8 == 0 {
-                if let Some(file) = &self.file
-                    && file.write(&offset, value, bits / 8)?
-                {
-                    return Ok(());
-                }
-                self.table
-                    .write
-                    .bind(py)
-                    .call1((&self.registers, offset, data, bits / 8))?;
-                return Ok(());
+                return self.table.write_register(
+                    &self.registers,
+                    self.file.as_ref(),
+                    &offset,
+                    value,
+                    bits / 8,
+                );
             }
         }
         self.engine
@@ -482,6 +509,30 @@ impl<'py> Frame<'_, 'py> {
                     (op, PyList::new(py, [a])?),
                 )?
             }
+        } else if depth < 32 && expr.is_exact_instance(t.ccall.bind(py)) {
+            // Preserve Python's evaluation order. The architecture helper,
+            // option checks and error policy stay in the engine.
+            let name = expr
+                .getattr(intern!(py, "cee"))?
+                .getattr(intern!(py, "name"))?;
+            let ty = expr.getattr(intern!(py, "retty"))?;
+            let args = expr.getattr(intern!(py, "args"))?;
+            let Ok(args) = args.cast_exact::<PyTuple>() else {
+                return fallback();
+            };
+            let values = PyList::empty(py);
+            for arg in args {
+                values.append(self.eval(&arg, depth + 1)?)?;
+            }
+            self.engine
+                .call_method1(intern!(py, "_perform_vex_expr_CCall"), (name, ty, values))?
+        } else if depth < 32 && expr.is_exact_instance(t.ite.bind(py)) {
+            // VEX evaluates both arms, even for a concrete predicate.
+            let cond = self.eval(&expr.getattr(intern!(py, "cond"))?, depth + 1)?;
+            let yes = self.eval(&expr.getattr(intern!(py, "iftrue"))?, depth + 1)?;
+            let no = self.eval(&expr.getattr(intern!(py, "iffalse"))?, depth + 1)?;
+            self.engine
+                .call_method1(intern!(py, "_perform_vex_expr_ITE"), (cond, yes, no))?
         } else {
             return fallback();
         };

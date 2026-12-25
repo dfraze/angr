@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 import pyvex
-from pyvex.expr import Binop, Const, Get, RdTmp, Unop
+from pyvex.enums import IRCallee
+from pyvex.expr import ITE, Binop, CCall, Const, Get, RdTmp, Unop
 from pyvex.stmt import IMark, Put, WrTmp
 
 import angr
@@ -115,6 +116,40 @@ def test_fallback_consumes_operands_once():
     engine._handle_vex_expr.assert_called_once_with(read)
     engine._perform_vex_expr_Op.assert_called_once_with("Iop_Add32", [small, claripy.BVV(4, 32)])
     assert engine.state.scratch.temps[1] is engine._perform_vex_expr_Op.return_value
+
+
+def test_nested_helper_and_conditional_order():
+    engine = _engine(claripy.BVV(1, 1), claripy.BVV(7, 32), None)
+    engine._perform_vex_expr_CCall = Mock(return_value=claripy.BVV(11, 32))
+    engine._perform_vex_expr_ITE = Mock(side_effect=lambda _c, a, _b: a)
+    cond, arg = RdTmp(0), RdTmp(1)
+    literal, other = Const(pyvex.const.U32(4)), Const(pyvex.const.U32(0))
+    helper = CCall("Ity_I32", IRCallee(0, "helper", 0), [arg, literal])
+    # The constructor takes the false arm first. VEX evaluates the true arm first.
+    expr = ITE(cond, other, helper)
+    seen = []
+
+    def visit(node, value):
+        seen.append(node)
+        return value + 1 if node is arg else value
+
+    _executor().run(engine, [WrTmp(2, expr)], visit, None)
+    assert seen == [cond, arg, literal, helper, other, expr]
+    engine._perform_vex_expr_CCall.assert_called_once_with(
+        "helper", "Ity_I32", [claripy.BVV(8, 32), claripy.BVV(4, 32)]
+    )
+    engine._perform_vex_expr_ITE.assert_called_once_with(claripy.BVV(1, 1), claripy.BVV(11, 32), claripy.BVV(0, 32))
+    assert engine.state.scratch.temps[2] is claripy.BVV(11, 32)
+
+
+def test_helper_exception_stops_evaluation():
+    engine = _engine(None)
+    engine._perform_vex_expr_CCall = Mock(side_effect=RuntimeError("helper failed"))
+    helper = CCall("Ity_I32", IRCallee(0, "helper", 0), [])
+    expr = ITE(Const(pyvex.const.U1(0)), RdTmp(8), helper)
+    with pytest.raises(RuntimeError, match="helper failed"):
+        _executor().run(engine, [WrTmp(0, expr)], None, None)
+    assert engine.state.scratch.temps == [None]
 
 
 def test_statement_resilience():
