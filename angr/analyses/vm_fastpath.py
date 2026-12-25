@@ -54,16 +54,16 @@ _FAST_STATEMENTS = (WrTmp, Put, IMark)
 _DISPATCH_HOOKS = frozenset(("_handle_vex_stmt", "_handle_vex_expr", "_fast_expr", "_analyze_vex_expr_CCall_arg"))
 _SLOW_EXIT = frozenset(
     (
+        *_INSTRUMENTED,
         o.SIMPLIFY_EXIT_STATE,
         o.SIMPLIFY_EXIT_GUARD,
         o.SIMPLIFY_EXIT_TARGET,
         o.APPROXIMATE_GUARDS,
         o.APPROXIMATE_SATISFIABILITY,
         o.LAZY_SOLVES,
-        o.AST_DEPS,
-        o.AUTO_REFS,
     )
 )
+_SUCCESSOR_HOOKS = frozenset(("add_successor", "_preprocess_successor", "_categorize_successor"))
 
 
 @cache
@@ -184,8 +184,12 @@ class VMFastpath:
             and type(self.successors) is SimSuccessors
             and self.successors.initial_state is not None
             and not self.successors.successors
-            and "add_successor" not in vars(self.successors)
+            and _SUCCESSOR_HOOKS.isdisjoint(vars(self.successors))
             and type(state) is SimState
+            and "_inspect" not in vars(state)
+            and "_inspect_getattr" not in vars(state)
+            and type(state.registers) in (TopListPagesMemory, DefaultMemory)
+            and type(state.scratch) is SimStateScratch
             and type(state.history) is SimStateHistory
             and type(state.regs) is SimRegNameView
             and type(state.solver) is SimSolver

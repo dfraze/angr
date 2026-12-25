@@ -304,6 +304,33 @@ def test_late_exit_breakpoint_can_redirect():
     assert engine.successors.successors[0].addr == 0x2000
 
 
+@pytest.mark.parametrize("hook", ["_preprocess_successor", "_categorize_successor"])
+def test_preserve_successor_hooks(hook):
+    engine, state = _vm()
+    engine.state = state
+    out = engine.successors = SimSuccessors(0x1000, state)
+    engine.stmt_idx = DEFAULT_STATEMENT
+    engine._native_block = True
+    with patch.object(out, hook, wraps=getattr(out, hook)) as callback:
+        engine._perform_vex_defaultexit(claripy.BVV(0x1003, 32), "Ijk_Boring")
+    callback.assert_called_once()
+    assert out.successors[0].addr == 0x1003
+
+
+def test_exit_honors_late_register_simplification():
+    engine, state = _vm()
+    engine.state = state
+    engine.successors = SimSuccessors(0x1000, state)
+    engine.stmt_idx = DEFAULT_STATEMENT
+    engine._native_block = True
+    state.options.add(o.SIMPLIFY_REGISTER_WRITES)
+    target = claripy.BVV(0x1003, 32)
+    with patch.object(state.solver, "simplify", return_value=target) as simplify:
+        engine._perform_vex_defaultexit(target, "Ijk_Boring")
+    simplify.assert_called_once_with(target)
+    assert engine.successors.successors[0].addr == 0x1003
+
+
 def test_false_guard_stops_at_instruction_boundary():
     engine, state = _vm()
     engine.state = state
