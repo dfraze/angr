@@ -1,7 +1,7 @@
 from typing import Any
 
-def syntactically_dead_batch(blocks: list[Any], sp_offset: int, sp_size: int) -> list[list[int] | None]:
-    """Return dead statement indices per block in input order. None requests the Python fallback for one block."""
+def syntactically_dead_batch(blocks: list[Any], sp_offset: int, sp_size: int) -> list[tuple[list[int], bool] | None]:
+    """Return dead indices and the live-out proof for each reduced body. None requests Python for one block."""
 
 class IrBlock:
     """

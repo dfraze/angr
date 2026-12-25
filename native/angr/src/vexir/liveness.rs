@@ -21,16 +21,28 @@ enum Access {
 struct Effects {
     write: Option<Access>,
     reads: SmallVec<[Access; 2]>,
+    store: bool,
+    non_flat: bool,
 }
+
+// Indices to remove, and whether the surviving body satisfies the
+// all_assignments_live rules. Python still checks the exit and project hooks.
+type Plan = (Vec<usize>, bool);
 
 // The last row represents the default exit. In SSA order, a single
 // backwards sweep sees all uses still live before deciding whether to
 // remove their definition. Discarding a row also discards its reads.
-fn eliminate(rows: &[Effects], sp: (u32, u32)) -> Option<Vec<usize>> {
+fn eliminate(rows: &[Effects], sp: (u32, u32)) -> Option<Plan> {
     let mut seen = FxHashSet::default();
     let mut needed = FxHashSet::default();
     let mut covered = FxHashSet::default();
     let mut dead = Vec::new();
+    let mut flat = true;
+    let mut stored = false;
+    // Distinguish bytes covered for elimination from bytes that must be
+    // live at the exit. A stack-pointer write is always kept, but it can
+    // still prevent us from proving an earlier write live.
+    let mut live_regs = FxHashSet::default();
     for (i, row) in rows.iter().enumerate().rev() {
         let discard = match row.write {
             Some(Access::Tmp(t)) => {
@@ -56,6 +68,12 @@ fn eliminate(rows: &[Effects], sp: (u32, u32)) -> Option<Vec<usize>> {
         };
         if discard {
             dead.push(i);
+        } else if flat {
+            flat = !(row.non_flat || row.store && stored);
+            stored |= row.store;
+            if let Some(Access::Register(lo, hi)) = row.write {
+                flat &= (lo..hi).all(|byte| live_regs.insert(byte));
+            }
         }
         for &read in &row.reads {
             match read {
@@ -68,13 +86,16 @@ fn eliminate(rows: &[Effects], sp: (u32, u32)) -> Option<Vec<usize>> {
                 Access::Register(lo, hi) if !discard => {
                     for byte in lo..hi {
                         covered.remove(&byte);
+                        if flat {
+                            live_regs.remove(&byte);
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    Some(dead)
+    Some((dead, flat && needed.is_empty()))
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +108,8 @@ enum Kind {
     AbiHint,
     Const,
     RdTmp,
+    TargetTmp,
+    WideArgs,
     Get,
     Load,
     Args,
@@ -135,15 +158,15 @@ impl<'py> Reader<'py> {
                 ("Load", Kind::Load),
                 ("Unop", Kind::Args),
                 ("Binop", Kind::Args),
-                ("Triop", Kind::Args),
-                ("Qop", Kind::Args),
+                ("Triop", Kind::WideArgs),
+                ("Qop", Kind::WideArgs),
                 ("CCall", Kind::Args),
                 ("ITE", Kind::Ite),
             ],
         )?;
         register(
             "angr.engines.vex.data_sensitive",
-            &[("DataSensitiveRdTmp", Kind::RdTmp)],
+            &[("DataSensitiveRdTmp", Kind::TargetTmp)],
         )?;
         Ok(Self { types })
     }
@@ -188,9 +211,14 @@ impl<'py> Reader<'py> {
             return Err(unsupported());
         }
         let py = expr.py();
-        match self.kind(expr)? {
+        let kind = self.kind(expr)?;
+        // Nested operands must be ordinary RdTmp or Const. The original
+        // live-out proof handles unary, binary and CCall arguments only.
+        row.non_flat |= (depth != 0 && !matches!(kind, Kind::RdTmp | Kind::Const))
+            || matches!(kind, Kind::TargetTmp | Kind::WideArgs);
+        match kind {
             Kind::Const => {}
-            Kind::RdTmp => row
+            Kind::RdTmp | Kind::TargetTmp => row
                 .reads
                 .push(Access::Tmp(expr.getattr(intern!(py, "tmp"))?.extract()?)),
             Kind::Get => row.reads.push(Self::register(expr, expr, tyenv)?),
@@ -200,7 +228,7 @@ impl<'py> Reader<'py> {
                     self.read(&expr.getattr(field)?, tyenv, row, depth + 1)?;
                 }
             }
-            Kind::Args => {
+            Kind::Args | Kind::WideArgs => {
                 let args = expr.getattr(intern!(py, "args"))?;
                 if let Ok(args) = args.cast_exact::<PyList>() {
                     for arg in args.iter() {
@@ -243,13 +271,15 @@ impl<'py> Reader<'py> {
                     row.write = Some(Self::register(&stmt, &data, &tyenv)?);
                 }
                 Kind::Store => {
-                    self.read(&stmt.getattr(intern!(py, "addr"))?, &tyenv, &mut row, 0)?;
+                    row.store = true;
+                    self.read(&stmt.getattr(intern!(py, "addr"))?, &tyenv, &mut row, 1)?;
                     self.read(&stmt.getattr(intern!(py, "data"))?, &tyenv, &mut row, 0)?;
                 }
                 Kind::Exit => {
-                    self.read(&stmt.getattr(intern!(py, "guard"))?, &tyenv, &mut row, 0)?
+                    self.read(&stmt.getattr(intern!(py, "guard"))?, &tyenv, &mut row, 1)?
                 }
                 Kind::AbiHint => {
+                    row.non_flat = true;
                     self.read(&stmt.getattr(intern!(py, "base"))?, &tyenv, &mut row, 0)?;
                     self.read(&stmt.getattr(intern!(py, "nia"))?, &tyenv, &mut row, 0)?;
                 }
@@ -261,6 +291,9 @@ impl<'py> Reader<'py> {
         let next = block.getattr(intern!(py, "next"))?;
         if !next.is_none() {
             self.read(&next, &tyenv, &mut exit, 0)?;
+            // The default exit is the one site at which a data-sensitive
+            // temporary is a supported live-out read.
+            exit.non_flat = !matches!(self.kind(&next)?, Kind::TargetTmp | Kind::Const);
         }
         rows.push(exit);
         Ok(rows)
@@ -273,7 +306,7 @@ pub(super) fn syntactically_dead_batch(
     blocks: Vec<Bound<'_, PyAny>>,
     sp_offset: u32,
     sp_size: u32,
-) -> PyResult<Vec<Option<Vec<usize>>>> {
+) -> PyResult<Vec<Option<Plan>>> {
     let Some(hi) = sp_offset.checked_add(sp_size) else {
         return Ok(vec![None; blocks.len()]);
     };

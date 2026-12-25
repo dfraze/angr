@@ -6332,11 +6332,11 @@ class VMDeobfuscation(Analysis):
                     continue
                 snapshot = ready.get(node)
                 if snapshot is not None and epoch == self._coarse_epoch and self._node_dirty.get(node, -1) <= counter:
-                    block, statements, nxt, dead = snapshot
+                    block, statements, nxt, (dead, proof) = snapshot
                     if block is node.irsb and statements is block.statements and nxt is block.next:
-                        yield node, set(dead)
+                        yield node, set(dead), proof
                         continue
-                yield node, None
+                yield node, None, None
 
     # Eliminates dead memdefs, tmpdefs and regdefs in a single basic block
     @logtime
@@ -6356,13 +6356,15 @@ class VMDeobfuscation(Analysis):
                 break
 
         nodes_to_remove = set()
-        for node, pre_dead in self._dae_prepass(list(dsa_new_model.nodes()), proj):
+        for node, pre_dead, pre_live in self._dae_prepass(list(dsa_new_model.nodes()), proj):
             _clean_epoch, _clean_counter = self._coarse_epoch, self._change_counter
 
             block_fixpoint = _project_bool_attr(self.project, "vm_deob_dae_block_fixpoint", True)
             first_overwrite = _project_bool_attr(self.project, "vm_deob_dae_first_overwrite", True)
             cur_irsb = node.irsb
-            if block_fixpoint and _project_bool_attr(self.project, "vm_deob_dae_syntactic_prepass", True):
+            if not (block_fixpoint and _project_bool_attr(self.project, "vm_deob_dae_syntactic_prepass", True)):
+                pre_live = None
+            else:
                 if pre_dead is None:
                     pre_dead = syntactically_dead_statements(node.irsb, proj.arch.sp_offset, proj.arch.bytes)
                 if pre_dead:
@@ -6396,7 +6398,7 @@ class VMDeobfuscation(Analysis):
                 dead_stmts is None
                 and _project_bool_attr(self.project, "vm_deob_dae_prove_live", True)
                 and proj.arch.byte_width == 8
-                and all_assignments_live(cur_irsb, proj)
+                and all_assignments_live(cur_irsb, proj, body_proof=pre_live)
             ):
                 dead_stmts = set()
                 if memo_key is not None:

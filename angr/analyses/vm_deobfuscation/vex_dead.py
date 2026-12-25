@@ -20,7 +20,7 @@ from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
 _BARRIERS = (pyvex.stmt.Dirty, pyvex.stmt.PutI)
 
 
-def all_assignments_live(irsb: pyvex.IRSB, project) -> bool:
+def all_assignments_live(irsb: pyvex.IRSB, project, *, body_proof: bool | None = None) -> bool:
     """
     Prove that block-local reaching definitions cannot remove any more assignments.
 
@@ -40,6 +40,11 @@ def all_assignments_live(irsb: pyvex.IRSB, project) -> bool:
         needed.add(irsb.next.tmp)
     elif not isinstance(irsb.next, pyvex.expr.Const):
         return False
+
+    # The native result already includes the default exit's temporary read.
+    # Test the jump kind and any project hook at the original point of use.
+    if body_proof is not None:
+        return body_proof
 
     def read(operand):
         if type(operand) is pyvex.expr.RdTmp:
