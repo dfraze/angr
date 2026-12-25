@@ -1002,6 +1002,89 @@ fn immediate_dominators<'py>(
     Ok(result)
 }
 
+/// Back edges reachable from the entry, in *adjacency* order. Unlike
+/// GraphUtils.dfs_back_edges, the symbolizer never sorts successors. Sorting
+/// can select different headers for a loop with multiple entries.
+fn entry_back_edges(g: &Csr, start: u32) -> Vec<(u32, u32)> {
+    let mut color = vec![0u8; g.len()];
+    let mut edges = Vec::new();
+    color[start as usize] = 1;
+    let mut stack = vec![(start, g.succ(start as usize).iter())];
+    while let Some((node, children)) = stack.last_mut() {
+        if let Some(&child) = children.next() {
+            match color[child as usize] {
+                0 => {
+                    color[child as usize] = 1;
+                    stack.push((child, g.succ(child as usize).iter()));
+                }
+                1 => edges.push((*node, child)),
+                _ => {}
+            }
+        } else {
+            color[*node as usize] = 2;
+            stack.pop();
+        }
+    }
+    edges
+}
+
+/// Peel sources in every component. A node survives exactly when we can
+/// follow predecessors indefinitely, i.e. a cycle reaches it. This includes
+/// self-loops and descendants of cycles unreachable from the entry.
+fn once_only(g: &Csr) -> Vec<u32> {
+    let mut indeg = g.in_degrees();
+    let mut peeled: Vec<u32> = (0..g.len() as u32)
+        .filter(|&n| indeg[n as usize] == 0)
+        .collect();
+    let mut i = 0;
+    while i < peeled.len() {
+        for &child in g.succ(peeled[i] as usize) {
+            let count = &mut indeg[child as usize];
+            *count -= 1;
+            if *count == 0 {
+                peeled.push(child);
+            }
+        }
+        i += 1;
+    }
+    peeled
+}
+
+type Node<'py> = Bound<'py, PyAny>;
+type SymbolizerRegions<'py> = (Vec<(Node<'py>, Node<'py>)>, Vec<Node<'py>>);
+
+/// The two traversals have different roots but use the same immutable graph.
+/// No Python objects, simulator states or callbacks cross the worker boundary.
+#[pyfunction]
+fn symbolizer_regions<'py>(
+    successors: &Node<'py>,
+    start: &Node<'py>,
+    skip_once_only_inputs: bool,
+) -> PyResult<SymbolizerRegions<'py>> {
+    let enc = Encoded::from_successors(successors)?;
+    let start_id = enc.require(start)?;
+    let graph = &enc.csr;
+    let (backs, once) = successors.py().detach(|| {
+        let entry = || entry_back_edges(graph, start_id);
+        if !skip_once_only_inputs {
+            return (entry(), Vec::new());
+        }
+        let all = || once_only(graph);
+        if graph.len() >= 2048
+            && let Some(pool) = crate::cfg::parallel::pool()
+        {
+            pool.install(|| rayon::join(entry, all))
+        } else {
+            (entry(), all())
+        }
+    });
+    let node = |idx: u32| enc.nodes[idx as usize].clone();
+    Ok((
+        backs.into_iter().map(|(u, v)| (node(u), node(v))).collect(),
+        once.into_iter().map(node).collect(),
+    ))
+}
+
 #[pymodule]
 pub fn graph_utils(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quasi_topological_sort_nodes, m)?)?;
@@ -1009,5 +1092,6 @@ pub fn graph_utils(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dfs_back_edges, m)?)?;
     m.add_function(wrap_pyfunction!(immediate_dominators, m)?)?;
     m.add_function(wrap_pyfunction!(select_loop_head, m)?)?;
+    m.add_function(wrap_pyfunction!(symbolizer_regions, m)?)?;
     Ok(())
 }

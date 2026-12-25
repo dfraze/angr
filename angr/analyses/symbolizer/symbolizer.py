@@ -13,6 +13,7 @@ from angr.analyses.cfg.vm_cfg_node import VMCFGENode
 from angr.analyses.vm_fastpath import VMFastpath, has_external_breakpoints
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32, DataSensitiveU64, is_same_ip_branch
 from angr.knowledge_plugins.cfg.block_id import BlockID
+from angr.rustylib.graph_utils import symbolizer_regions
 from angr.storage.memory_mixins.paged_memory.pages.list_page import ListPage
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.graph import GraphUtils, as_networkx
@@ -1077,15 +1078,21 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         self._engine = PropagatorEmulatedEngine(project=self.project)
         self._engine.private_state = private_state
 
-        backs = self.back_edges_from_start(self._graph, start)
-        headers = self.loop_headers_from_back_edges(backs)
-        self.project.loop_start_nodes = headers
-        # a node that the traversal visits exactly once never compares against its previous input
-        self._once_only = (
-            self._nodes_visited_once(graph)
-            if getattr(self.project, "vm_deob_symbolizer_skip_once_only_inputs", True)
-            else set()
-        )
+        skip_once = getattr(self.project, "vm_deob_symbolizer_skip_once_only_inputs", True)
+        if (
+            type(self) is Symbolizer
+            and type(graph) is networkx.DiGraph
+            and start in graph
+            and getattr(self.project, "vm_deob_symbolizer_native_graph", True)
+        ):
+            # Both traversals read the same topology. Only the entry DFS depends
+            # on adjacency order. State propagation and merges remain ordered.
+            backs, once = symbolizer_regions(graph._succ, start, bool(skip_once))
+            self._once_only = set(once)
+        else:
+            backs = self.back_edges_from_start(graph, start)
+            self._once_only = self._nodes_visited_once(graph) if skip_once else set()
+        self.project.loop_start_nodes = self.loop_headers_from_back_edges(backs)
         self._start_node = start
         ids = defaultdict(int)
         for n in graph.nodes():
