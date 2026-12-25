@@ -246,7 +246,11 @@ impl BV {
     }
 
     #[inline]
-    fn extend_bits(&self, amount: u32, signed: bool) -> Result<AstRef<'static>, ClaripyError> {
+    pub(crate) fn extend_bits(
+        &self,
+        amount: u32,
+        signed: bool,
+    ) -> Result<AstRef<'static>, ClaripyError> {
         if let AstOp::BVV(value) = self.inner.op()
             && self.inner.annotations().is_empty()
             && value.len() > 0

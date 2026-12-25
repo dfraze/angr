@@ -52,8 +52,9 @@ fn binary<'py>(name: &str, left: &Bound<'py, PyAny>, right: &Bound<'py, PyAny>) 
         if width == 8 {
             CoerceBV::BV(y.inner.clone())
         } else {
-            match y.zero_extend(py, width as u32 - 8) {
-                Ok(wide) => CoerceBV::BV(wide.get().inner.clone()),
+            // The widened shift count never leaves this operation.
+            match y.extend_bits(width as u32 - 8, false) {
+                Ok(wide) => CoerceBV::BV(wide),
                 Err(err) => return Some(Err(err)),
             }
         }
