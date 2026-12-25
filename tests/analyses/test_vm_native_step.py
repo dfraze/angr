@@ -538,6 +538,36 @@ def test_instance_dispatch_hooks(hook):
     assert result.successors[0].regs.eax is claripy.BVV(123, 32)
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("kind", ["unary", "binary", "put"])
+def test_replaced_dispatch_entries(native, kind):
+    engine, state = _vm()
+    engine.project.vm_deob_native_step = native
+    block = engine.project.factory.block(0x1000).vex
+    assert engine.process(state.copy(), irsb=block).successors[0].regs.eax is claripy.BVV(123, 32)
+    write = next(s for s in block.statements if isinstance(s, Put) and s.offset == state.arch.registers["eax"][0])
+    value = claripy.BVV(27, 32)
+    if kind == "put":
+        original = engine._vex_stmt_handlers[Put.tag_int]
+
+        def handle(stmt):
+            if stmt is write:
+                stmt.data = Const(pyvex.const.U32(27))
+            return original(stmt)
+
+        handler = Mock(side_effect=handle)
+        engine._vex_stmt_handlers[Put.tag_int] = handler
+    else:
+        arg = Const(pyvex.const.U32(0))
+        write.data = Unop("Iop_Not32", [arg]) if kind == "unary" else Binop("Iop_Add32", [arg, arg])
+        handler = Mock(return_value=value)
+        engine._vex_expr_handlers[write.data.tag_int] = handler
+
+    result = engine.process(state, irsb=block)
+    assert handler.called
+    assert result.successors[0].regs.eax is value
+
+
 def test_transition_rejects_before_mutating():
     engine, state = _vm()
     engine.state = state

@@ -58,6 +58,21 @@ _BINARY = {
     for width in (8, 16, 32, 64)
 }
 _FAST_STATEMENTS = (WrTmp, Put, IMark)
+_STMT_HANDLERS = tuple((t.tag_int, f"_handle_vex_stmt_{t.__name__}") for t in _FAST_STATEMENTS)
+_EXPR_HANDLERS = tuple(
+    (t.tag_int, f"_handle_vex_expr_{t.__name__}")
+    for t in (
+        RdTmp,
+        DataSensitiveRdTmp,
+        Const,
+        Get,
+        Binop,
+        pyvex.expr.Unop,
+        pyvex.expr.Load,
+        pyvex.expr.ITE,
+        pyvex.expr.CCall,
+    )
+)
 _DISPATCH_HOOKS = frozenset(
     (
         "_handle_vex_stmt",
@@ -157,6 +172,22 @@ class VMFastpath(heavy.HeavyVEXMixin):
     def _use_fast_dispatch(self):
         return self.private_state
 
+    def _standard_handlers(self, table, expected, count):
+        # Both fast loops bypass parts of the VEX dispatch tables. A client
+        # can replace an entry in place, even after a previous block ran.
+        if type(table) is not list or len(table) != count:
+            return False
+        cls = type(self)
+        for tag, name in expected:
+            handler = table[tag]
+            if (
+                type(handler) is not MethodType
+                or handler.__self__ is not self
+                or handler.__func__ is not getattr(cls, name, None)
+            ):
+                return False
+        return True
+
     def _can_run_fast(self):
         state = self.state
         if (
@@ -174,6 +205,8 @@ class VMFastpath(heavy.HeavyVEXMixin):
             or not _register_chain(type(state.registers), "load")[0]
             or not _register_chain(type(state.registers), "store")[0]
             or any(opt in state.options for opt in _INSTRUMENTED)
+            or not self._standard_handlers(self._vex_expr_handlers, _EXPR_HANDLERS, pyvex.expr.tag_count + 1)
+            or not self._standard_handlers(self._vex_stmt_handlers, _STMT_HANDLERS, pyvex.stmt.tag_count)
         ):
             return False
         return not has_external_breakpoints(state)
