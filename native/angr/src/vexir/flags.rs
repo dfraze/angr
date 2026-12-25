@@ -1,5 +1,5 @@
-//! Per-engine cache of pure x86 flag expressions. The selector(s) must
-//! be literal: symbolic selectors can request a fresh state-specific flag.
+//! Concrete x86 status words and a per-engine cache of pure flag expressions.
+//! Selectors must be literal: symbolic selectors can request a fresh state-specific flag.
 
 use std::sync::Arc;
 
@@ -10,6 +10,126 @@ use smallvec::SmallVec;
 use crate::claripy::prelude::{AstOp, AstRef, BV};
 
 const SLOTS: usize = 1024;
+
+fn literal(value: &Bound<'_, PyAny>) -> Option<(u64, u32)> {
+    let ast = &value.cast_exact::<BV>().ok()?.get().inner;
+    if let AstOp::BVV(n) = ast.op()
+        && ast.annotations().is_empty()
+    {
+        return Some((n.to_u64()?, n.len()));
+    }
+    None
+}
+
+/// VEX supplies the original inputs for addition and subtraction. For the
+/// other operations the first argument already contains the result.
+fn status(op: &str, width: u32, left: u64, right: u64) -> Option<u16> {
+    if !matches!(width, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let sign = 1_u64 << (width - 1);
+    let mask = sign | (sign - 1);
+    let a = left & mask;
+    let b = right & mask;
+    let (result, carry, aux, overflow) = match op {
+        "LOGIC" => (a, false, false, false),
+        "ADD" | "SUB" => {
+            let (result, carry, signs) = if op == "ADD" {
+                let result = a.wrapping_add(b) & mask;
+                (result, result < a, !(a ^ b))
+            } else {
+                (a.wrapping_sub(b) & mask, a < b, a ^ b)
+            };
+            let aux = (result ^ a ^ b) & 0x10 != 0;
+            let overflow = signs & (a ^ result) & sign != 0;
+            (result, carry, aux, overflow)
+        }
+        "INC" | "DEC" => {
+            // Carry is preserved. Auxiliary carry records a low-nibble wrap.
+            let (aux, overflow) = if op == "INC" {
+                (a & 15 == 0, a == sign)
+            } else {
+                (a & 15 == 15, a == sign - 1)
+            };
+            (a, b & 1 != 0, aux, overflow)
+        }
+        "SHL" | "SHR" => {
+            // b is the value immediately before the last shift.
+            let carry = if op == "SHL" {
+                b & sign != 0
+            } else {
+                b & 1 != 0
+            };
+            (a, carry, false, (a ^ b) & sign != 0)
+        }
+        _ => return None,
+    };
+    let parity = (result as u8).count_ones() & 1 == 0;
+    Some(
+        u16::from(carry)
+            | u16::from(parity) << 2
+            | u16::from(aux) << 4
+            | u16::from(result == 0) << 6
+            | u16::from(result & sign != 0) << 7
+            | u16::from(overflow) << 11,
+    )
+}
+
+/// The individual flag actions receive already sliced operands.
+#[pyfunction]
+pub(super) fn _literal_flag_word(
+    op: &str,
+    width: u32,
+    left: &Bound<'_, PyAny>,
+    right: &Bound<'_, PyAny>,
+) -> Option<u16> {
+    let (a, bits) = literal(left)?;
+    if width != bits {
+        return None;
+    }
+    let b = if op == "LOGIC" {
+        0
+    } else {
+        let (value, bits) = literal(right)?;
+        if bits == 0 || (bits != width && !matches!(op, "INC" | "DEC")) {
+            return None;
+        }
+        value
+    };
+    status(op, width, a, b)
+}
+
+/// For a full VEX helper call we can also fold the low-bit extracts.
+/// Defer to the original operation for unusual widths and annotations.
+#[pyfunction]
+pub(super) fn _vex_flag_word(
+    name: &str,
+    left: &Bound<'_, PyAny>,
+    right: &Bound<'_, PyAny>,
+    previous: &Bound<'_, PyAny>,
+) -> Option<u16> {
+    let (a, bits) = literal(left)?;
+    let (b, rb) = literal(right)?;
+    let (prior, pb) = literal(previous)?;
+    if !matches!(bits, 32 | 64) || rb != bits || pb != bits {
+        return None;
+    }
+    let code = name.strip_prefix("G_CC_OP_")?;
+    let width = match code.as_bytes().last()? {
+        b'B' => 8,
+        b'W' => 16,
+        b'L' => 32,
+        b'Q' if bits == 64 => 64,
+        _ => return None,
+    };
+    let op = &code[..code.len() - 1];
+    let rhs = if matches!(op, "INC" | "DEC") {
+        prior
+    } else {
+        b
+    };
+    status(op, width, a, rhs)
+}
 
 struct Key {
     helper: u8,
@@ -88,6 +208,41 @@ impl FlagCache {
             && let Some((slot, key)) = Key::read(helper, args)
         {
             self.entries[slot] = Some((key, value.get().inner.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status;
+
+    #[test]
+    fn byte_arithmetic_matches_signed_and_unsigned_overflow() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                for (op, (value, carry), (_, overflow), auxiliary) in [
+                    (
+                        "ADD",
+                        a.overflowing_add(b),
+                        (a as i8).overflowing_add(b as i8),
+                        (a & 15) + (b & 15) > 15,
+                    ),
+                    (
+                        "SUB",
+                        a.overflowing_sub(b),
+                        (a as i8).overflowing_sub(b as i8),
+                        (a & 15) < (b & 15),
+                    ),
+                ] {
+                    let flags = status(op, 8, u64::from(a), u64::from(b)).unwrap();
+                    assert_eq!(flags & 1 != 0, carry);
+                    assert_eq!(flags & 4 != 0, value.count_ones().is_multiple_of(2));
+                    assert_eq!(flags & 16 != 0, auxiliary);
+                    assert_eq!(flags & 64 != 0, value == 0);
+                    assert_eq!(flags & 128 != 0, (value as i8) < 0);
+                    assert_eq!(flags & 2048 != 0, overflow);
+                }
+            }
         }
     }
 }

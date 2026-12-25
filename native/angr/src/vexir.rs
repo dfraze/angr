@@ -1049,5 +1049,7 @@ pub fn vexir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(liveness::syntactically_dead_batch, m)?)?;
     m.add_class::<step::Executor>()?;
     m.add_class::<flags::FlagCache>()?;
+    m.add_function(wrap_pyfunction!(flags::_literal_flag_word, m)?)?;
+    m.add_function(wrap_pyfunction!(flags::_vex_flag_word, m)?)?;
     Ok(())
 }

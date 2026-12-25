@@ -10,6 +10,7 @@ from archinfo.arch_arm import is_arm_arch
 from angr import claripy, errors
 from angr.engines.vex.claripy.irop import _literal_integer
 from angr.errors import SimCCallError, SimError
+from angr.rustylib.vexir import _literal_flag_word, _vex_flag_word
 from angr.sim_options import USE_SIMPLIFIED_CCALLS
 from angr.state_plugins.sim_action_object import SimActionObject, _raw_ast
 
@@ -374,62 +375,18 @@ def pc_make_rdata_if_necessary(nbits, cf, pf, af, zf, sf, of, platform: Platform
 
 
 @cache
-def _flag_bits():
-    return claripy.BVV(0, 1), claripy.BVV(1, 1)
+def _unpack_flags(word: int):
+    """There are only 64 combinations of the six x86 status bits."""
+    return tuple(claripy.BVV((word >> bit) & 1, 1) for bit in (0, 2, 4, 6, 7, 11))
 
 
 def _literal_flags(
     op: Literal["ADD", "SUB", "LOGIC", "INC", "DEC", "SHL", "SHR"], nbits, arg_l, arg_r, platform: Platform
 ):
     """Compute the six one-bit flags together for plain, correctly sized operands."""
-    if nbits not in (8, 16, 32, 64) or (left := _literal_integer(arg_l)) is None or len(arg_l) != nbits:
+    if nbits not in (8, 16, 32, 64) or (word := _literal_flag_word(op, nbits, arg_l, arg_r)) is None:
         return None
-    if op == "LOGIC":
-        result = left
-        carry = auxiliary = overflow = 0
-    elif op in ("INC", "DEC"):
-        # These helpers receive the result and the old flags. Carry is preserved.
-        if (prior := _literal_integer(arg_r)) is None or not len(arg_r):
-            return None
-        offsets = data[platform]["CondBitOffsets"]
-        carry = (prior >> offsets["G_CC_SHIFT_C"]) & 1
-        result = left
-        previous = result - 1 if op == "INC" else result + 1
-        auxiliary = ((result ^ previous ^ 1) >> offsets["G_CC_SHIFT_A"]) & 1
-        sign = 1 << (nbits - 1)
-        overflow = result == (sign if op == "INC" else sign - 1)
-    else:
-        if (right := _literal_integer(arg_r)) is None or len(arg_r) != nbits:
-            return None
-        if op in ("SHL", "SHR"):
-            # The second operand holds the value one shift before the result.
-            result = left
-            carry = right >> (nbits - 1) if op == "SHL" else right & 1
-            auxiliary = 0
-            overflow = (left ^ right) >> (nbits - 1)
-        else:
-            mask = (1 << nbits) - 1
-            if op == "ADD":
-                result = (left + right) & mask
-                carry = result < left
-                overflow = (~(left ^ right) & (left ^ result)) >> (nbits - 1)
-            else:
-                result = (left - right) & mask
-                carry = left < right
-                overflow = ((left ^ right) & (left ^ result)) >> (nbits - 1)
-            auxiliary = ((result ^ left ^ right) >> data[platform]["CondBitOffsets"]["G_CC_SHIFT_A"]) & 1
-
-    bits = _flag_bits()
-    return pc_make_rdata(
-        data[platform]["size"],
-        bits[carry],
-        bits[1 ^ ((result & 0xFF).bit_count() & 1)],
-        bits[auxiliary],
-        bits[result == 0],
-        bits[result >> (nbits - 1)],
-        bits[overflow],
-        platform=platform,
-    )
+    return pc_make_rdata(data[platform]["size"], *_unpack_flags(word), platform=platform)
 
 
 def pc_actions_ADD(state, nbits, arg_l, arg_r, cc_ndep, platform: Platform):
@@ -689,7 +646,9 @@ def pc_actions_SMULQ(*args, **kwargs):
     raise SimCCallError("Unsupported flag action. Please implement or bug Yan.")
 
 
-def pc_calculate_rdata_all_WRK(state, cc_op, cc_dep1_formal, cc_dep2_formal, cc_ndep_formal, platform: Platform):
+def pc_calculate_rdata_all_WRK(
+    state, cc_op, cc_dep1_formal, cc_dep2_formal, cc_ndep_formal, platform: Platform, *, packed=False
+):
     # sanity check
     if not isinstance(cc_op, int) and cc_op.symbolic and "cur_block_id" in state.globals:
         # In the VM deobfuscation pipeline, `cc_op` becomes conditional after an obfuscated shr.
@@ -709,6 +668,13 @@ def pc_calculate_rdata_all_WRK(state, cc_op, cc_dep1_formal, cc_dep2_formal, cc_
         )
 
     cc_str = data_inverted[platform]["OpTypes"][cc_op]
+
+    # For plain literals, slice the operands and produce the status word in one call.
+    # Condition and carry helpers consume the individual bits instead.
+    if not l.isEnabledFor(logging.DEBUG):
+        word = _vex_flag_word(cc_str, cc_dep1_formal, cc_dep2_formal, cc_ndep_formal)
+        if word is not None:
+            return claripy.BVV(word, data[platform]["size"]) if packed else _unpack_flags(word)
 
     nbits = _get_nbits(cc_str)
     l.debug("nbits == %d", nbits)
@@ -798,7 +764,7 @@ def pc_calculate_rdata_all_WRK(state, cc_op, cc_dep1_formal, cc_dep2_formal, cc_
 
 # This function returns all the data
 def pc_calculate_rdata_all(state, cc_op, cc_dep1, cc_dep2, cc_ndep, platform: Platform):
-    rdata_all = pc_calculate_rdata_all_WRK(state, cc_op, cc_dep1, cc_dep2, cc_ndep, platform=platform)
+    rdata_all = pc_calculate_rdata_all_WRK(state, cc_op, cc_dep1, cc_dep2, cc_ndep, platform=platform, packed=True)
     if isinstance(rdata_all, tuple):
         return pc_make_rdata_if_necessary(data[platform]["size"], *rdata_all, platform=platform)
     return rdata_all

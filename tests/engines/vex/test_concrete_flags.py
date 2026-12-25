@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from angr import claripy
 from angr.claripy.annotation import SimplificationAvoidanceAnnotation, UninitializedAnnotation
+from angr.engines.vex.claripy import ccall
 from angr.engines.vex.claripy.ccall import (
     _concat_flags,
     calc_paritybit,
@@ -117,3 +118,49 @@ def test_increment_decrement_and_shift_flags():
                 with patch("angr.engines.vex.claripy.ccall._literal_flags", return_value=None):
                     reference = method(*args)
                 assert all(a is b for a, b in zip(flags, reference, strict=True))
+
+
+def test_full_width_helpers_match_individual_flag_formulas():
+    for platform, bits in (("X86", 32), ("AMD64", 64)):
+        for width, suffix in ((8, "B"), (16, "W"), (32, "L"), (64, "Q")):
+            if width > bits:
+                continue
+            sign = 1 << (width - 1)
+            high = (1 << bits) - (1 << width)
+            # Include bits above the operation width and a previous carry different from dep2.
+            inputs = ((0, 0), (0, 1), (15, 1), (sign - 1, 1), (sign, sign), (2 * sign - 1, 1))
+            for op, (left, right) in product(("ADD", "SUB", "LOGIC", "INC", "DEC", "SHL", "SHR"), inputs):
+                name = f"G_CC_OP_{op}{suffix}"
+                code = ccall.data[platform]["OpTypes"][name]
+                operands = tuple(claripy.BVV(v | high, bits) for v in (left, right, right ^ 1))
+                args = None, code, *operands, platform
+                with (
+                    patch.object(ccall, "_vex_flag_word", return_value=None),
+                    patch.object(ccall, "_literal_flags", return_value=None),
+                ):
+                    expected = ccall.pc_calculate_rdata_all(*args)
+                    flags = ccall.pc_calculate_rdata_all_WRK(*args)
+                assert ccall._vex_flag_word(name, *operands) == expected.concrete_value
+                assert ccall.pc_calculate_rdata_all(*args) is expected
+                actual = ccall.pc_calculate_rdata_all_WRK(*args)
+                assert all(a is b for a, b in zip(actual, flags, strict=True))
+
+
+def test_full_width_helpers_decline_nonstandard_inputs():
+    plain = claripy.BVV(3, 32)
+    for other in (
+        claripy.BVS("input", 32),
+        plain.annotate(SimplificationAvoidanceAnnotation()),
+        plain.annotate(UninitializedAnnotation()),
+        claripy.BVV(1, 64),
+        3,
+    ):
+        for index in range(3):
+            args = [plain] * 3
+            args[index] = other
+            assert ccall._vex_flag_word("G_CC_OP_ADDL", *args) is None
+    for name in ("G_CC_OP_ADDQ", "G_CC_OP_ADCL", "G_CC_OP_COPY", "G_CC_OP_", ""):
+        assert ccall._vex_flag_word(name, plain, plain, plain) is None
+    assert ccall._literal_flag_word("ADD", 16, plain, plain) is None
+    assert ccall._literal_flag_word("ADD", 32, plain, claripy.BVV(1, 8)) is None
+    assert ccall._literal_flag_word("INC", 32, plain, claripy.BVV(1, 8)) == 5
