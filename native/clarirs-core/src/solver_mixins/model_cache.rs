@@ -934,7 +934,13 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 None
             };
             match completed {
-                Some(two) => two,
+                Some(two) => {
+                    // The only assignments used here come from an already
+                    // verified model or the empty path. There is no new
+                    // assertion model for cache_model to extract.
+                    self.sat = Some(true);
+                    return Ok(two);
+                }
                 None if unique => {
                     // we give the implied form to the backend when the implied form shares no variable with
                     // the constraints
@@ -1820,6 +1826,34 @@ mod tests {
         solver.add(&ctx.ugt(&x, &one)?)?;
         assert_eq!(solver.batch_eval(&batch)?, backend);
         assert_eq!(solver.inner.batch_calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn two_completions_do_not_rebuild_a_verified_model() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let (mut solver, calls) = stub(&ctx, true);
+        let x = ctx.bvs("wide", 128)?;
+        let y = ctx.bvs("y", 8)?;
+        let five = bv(&ctx, 5, 8)?;
+        solver.add(&ctx.eq_(&y, &five)?)?;
+        solver.inner.model.insert(y.hash(), five.clone());
+        assert_eq!(solver.eval_unique(&y)?, vec![five.clone()]);
+        assert_eq!(solver.inner.batch_calls, 1);
+        let values = solver.eval_unique(&x)?;
+        assert_eq!(values.len(), 2);
+        assert_ne!(values[0], values[1]);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(solver.inner.batch_calls, 1);
+        assert!(!solver.eval_exhausted.contains_key(&x.hash()));
+        assert_eq!(solver.eval_unique(&y)?, vec![five]);
+        assert_eq!(solver.inner.batch_calls, 1);
+        let mut branch = solver.clone();
+        branch.add(&ctx.ult(&y, bv(&ctx, 5, 8)?)?)?;
+        branch.inner.sat = false;
+        assert!(!branch.satisfiable()?);
+        assert!(branch.eval_unique(&x)?.is_empty());
+        assert_eq!(solver.eval_unique(&x)?.len(), 2);
         Ok(())
     }
 
