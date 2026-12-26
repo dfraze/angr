@@ -176,6 +176,12 @@ def load_register(state, offset, size):
         and type(size) is int
         and size > 0
         and type(mem) in _stock_register_files()
+        # A listener always needs the full mixin chain. Check it before
+        # scanning instance overrides, options and the storage layout.
+        and (
+            not state.supports_inspect
+            or (type(inspector := state.inspect) is SimInspector and not inspector._breakpoints.get("reg_read"))
+        )
         and _REGISTER_READ_HOOKS.isdisjoint(vars(mem))
         and "_inspect" not in vars(state)
         and "_inspect_getattr" not in vars(state)

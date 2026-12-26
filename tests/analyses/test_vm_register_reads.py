@@ -63,7 +63,9 @@ def test_read_register_observes_late_listener(state):
         st.inspect.attrs.reg_read_expr = claripy.BVV(3, 32)
 
     state.inspect.b("reg_read", when=angr.BP_AFTER, action=rewrite)
-    assert load_register(state, off, size).concrete_value == 3
+    with patch("angr.storage.memory_mixins.fast_register_store.fast_register_load") as shortcut:
+        assert load_register(state, off, size).concrete_value == 3
+        shortcut.assert_not_called()
     assert seen == [0x12345678]
 
 
