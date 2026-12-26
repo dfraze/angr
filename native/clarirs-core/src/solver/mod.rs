@@ -48,6 +48,13 @@ pub trait Solver<'c>: Clone + HasContext<'c> {
         None
     }
 
+    /// Whether the first model of `eval_n` assigns zero (false) to every
+    /// free bitvector (Boolean) absent from the assertions. This allows an
+    /// exact pair to be returned in the same order as the backend.
+    fn zero_completion(&self) -> bool {
+        false
+    }
+
     /// Simplify the constraints held internally by the solver
     fn simplify(&mut self) -> Result<(), ClarirsError>;
 

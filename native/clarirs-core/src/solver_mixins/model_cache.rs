@@ -20,6 +20,9 @@ fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
             AstType::BitVec(bits @ 2..=64) => bits,
             _ => return false,
         };
+        if expr.known.at_most_one_unknown(bits) {
+            return true;
+        }
         match expr.op() {
             AstOp::ITE(_, a, b) => {
                 return matches!(a.op(), AstOp::BVV(_)) && matches!(b.op(), AstOp::BVV(_));
@@ -62,7 +65,11 @@ fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
         let mut input = None;
         let mut multiple = false;
         expr.op().for_each_child(|child| {
-            if !matches!(child.op(), AstOp::BVV(_)) && input.replace(child).is_some() {
+            if !matches!(child.op(), AstOp::BVV(_))
+                && input
+                    .replace(child)
+                    .is_some_and(|old| !Arc::ptr_eq(old, child))
+            {
                 multiple = true;
             }
         });
@@ -832,7 +839,8 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         // A satisfying assignment to the constraints can be extended with
         // *any* assignment to variables absent from those constraints. Test
         // common machine-word expressions without rebuilding a DAG per sample.
-        // Only reaching the entire limit is conclusive.
+        // A proven upper bound can stand in for the requested limit. We
+        // still require that many distinct satisfying assignments.
         let unique = cardinality_only && n == 2;
         if cardinality_only && (self.sat == Some(true) || constraints.is_empty()) {
             let target = pinned.as_ref().and_then(Option::as_ref).unwrap_or(expr);
@@ -840,10 +848,18 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 && constraints
                     .iter()
                     .all(|c| c.variables().is_disjoint(target.variables()))
-                && let Ok(Some(values)) = completions::distinct_values(target, n)
             {
-                self.sat = Some(true);
-                return Ok(values);
+                // A below-limit pair must keep the backend's first model.
+                // Lane zero uses the same completion for every free variable.
+                let need = if n > 2 && self.inner.zero_completion() && at_most_two_values(target) {
+                    2
+                } else {
+                    n
+                };
+                if let Ok(Some(values)) = completions::distinct_values(target, need) {
+                    self.sat = Some(true);
+                    return Ok(values);
+                }
             }
         }
         let skip_evals = matches!(&pinned, Some(Some(form)) if matches!(form.op(), AstOp::BoolV(..) | AstOp::BVV(..)));
@@ -1633,6 +1649,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct StubSolver<'c> {
         ctx: &'c Context<'c>,
+        zero_completion: bool,
         constraints: Vec<AstRef<'c>>,
         sat: bool,
         eval_calls: Rc<Cell<usize>>,
@@ -1649,6 +1666,10 @@ mod tests {
     }
 
     impl<'c> Solver<'c> for StubSolver<'c> {
+        fn zero_completion(&self) -> bool {
+            self.zero_completion
+        }
+
         fn add(&mut self, c: &AstRef<'c>) -> Result<(), ClarirsError> {
             self.constraints.push(c.clone());
             Ok(())
@@ -1720,6 +1741,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0));
         let inner = StubSolver {
             ctx,
+            zero_completion: false,
             constraints: Vec::new(),
             sat,
             eval_calls: calls.clone(),
@@ -1997,6 +2019,61 @@ mod tests {
         assert_eq!(solver.eval_for_cardinality(&y, 3)?.len(), 3);
         assert!(solver.eval_for_cardinality(&x, 3).is_err());
         assert_eq!(calls.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_pair_needs_a_bound_and_two_free_witnesses() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 8)?;
+        let k = |v| bv(&ctx, v, 8);
+        let bit = ctx.and2(&x, k(4)?)?;
+        let (mut solver, calls) = stub(&ctx, true);
+        solver.inner_mut().zero_completion = true;
+        // The zero assignment comes first, even if its value is larger.
+        let reversed = ctx.sub(k(10)?, &bit)?;
+        assert_eq!(
+            solver.eval_for_cardinality(&reversed, 3)?,
+            vec![k(10)?, k(6)?]
+        );
+        let twice = ctx.concat([bit.clone(), bit.clone()])?;
+        assert!(at_most_two_values(&twice));
+        assert_eq!(solver.eval_for_cardinality(&twice, 5)?.len(), 2);
+        assert_eq!(calls.get(), 0);
+        assert!(solver.eval_exhausted.is_empty());
+        assert!(solver.eval_n(&reversed, 3).is_err());
+        assert_eq!(calls.get(), 1);
+        // The sign bit and all low bits are fixed after this shift.
+        let shifted = ctx.lshr(ctx.and2(&x, k(0x7f)?)?, k(6)?)?.simplify()?;
+        assert!(at_most_two_values(&shifted));
+        assert_eq!(
+            solver.eval_for_cardinality(&shifted, 3)?,
+            vec![k(0)?, k(1)?]
+        );
+        // Independent bits and an outcome missed by every sample need the backend.
+        let four = ctx.concat([bit.clone(), ctx.and2(&y, k(4)?)?])?;
+        assert!(!at_most_two_values(&four));
+        assert!(solver.eval_for_cardinality(&four, 5).is_err());
+        let missing = (0..=255)
+            .find(|v| {
+                (0..COMPLETION_PATTERNS)
+                    .all(|i| completions::word(i, x.hash_without_annotations(), 0) & 255 != *v)
+            })
+            .unwrap();
+        let rare = ctx.ite(ctx.eq_(&x, k(missing)?)?, k(1)?, k(0)?)?;
+        assert!(solver.eval_for_cardinality(&rare, 3).is_err());
+        assert_eq!(calls.get(), 3);
+        // A valid model is required, and the free variable must be disjoint.
+        solver.add(&ctx.ult(&x, k(7)?)?)?;
+        assert!(solver.satisfiable()?);
+        assert!(solver.eval_for_cardinality(&bit, 3).is_err());
+        assert_eq!(calls.get(), 4);
+        let (mut unsat, _) = stub(&ctx, false);
+        unsat.inner_mut().zero_completion = true;
+        unsat.add(&ctx.eq_(&y, k(9)?)?)?;
+        assert!(!unsat.satisfiable()?);
+        assert!(unsat.eval_for_cardinality(&bit, 3)?.is_empty());
         Ok(())
     }
 

@@ -521,6 +521,12 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
         (self.timeout.is_none() && !self.unsat_core).then_some(&self.assertions)
     }
 
+    fn zero_completion(&self) -> bool {
+        // eval_n_impl uses model completion on a fresh solver. No exclusions
+        // have been asserted for the first model.
+        self.plain_constraints().is_some()
+    }
+
     fn simplify(&mut self) -> Result<(), ClarirsError> {
         // Z3 otherwise sorts disjunctions by internal AST ids. Unrelated
         // solver calls can then change the hashes of stored constraints
@@ -1676,6 +1682,54 @@ mod tests {
         assert!(!conflict.satisfiable()?);
         assert!(cached(&conflict));
         assert_eq!(s.batch_eval_n(&[x, y], 3)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_witnesses_match_backend_order() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("free", 8)?;
+        let y = ctx.bvs("pinned", 8)?;
+        let select = ctx.bools("switch")?;
+        let k = |v: u64| ctx.bvv(BitVec::from((v, 8)));
+        let mut raw = Z3Solver::new(&ctx);
+        assert!(raw.zero_completion());
+        assert!(!Z3Solver::new_with_timeout(&ctx, Some(1000)).zero_completion());
+        assert!(!Z3Solver::new_with_options(&ctx, None, true).zero_completion());
+        let bit = ctx.and2(&x, k(16)?)?;
+        let terms = [
+            ctx.sub(k(100)?, &bit)?,
+            ctx.ite(&select, k(3)?, k(41)?)?,
+            ctx.concat([bit.clone(), bit.clone()])?,
+            ctx.ashr(&x, k(7)?)?,
+            ctx.lshr(ctx.and2(&x, k(0x7f)?)?, k(6)?)?.simplify()?,
+            ctx.ite(ctx.eq_(&x, k(0)?)?, k(23)?, k(5)?)?,
+        ];
+        for constrained in [false, true] {
+            if constrained {
+                raw.add(&ctx.eq_(&y, k(7)?)?)?;
+            }
+            let mut cached = ModelCacheMixin::new(raw.clone());
+            assert!(cached.satisfiable()?);
+            for expr in &terms {
+                let pair = raw.eval_n(expr, 3)?;
+                assert_eq!(pair.len(), 2);
+                assert_eq!(cached.eval_for_cardinality(expr, 3)?, pair);
+            }
+            if constrained {
+                let offset = ctx.sub(&y, &bit)?;
+                assert_eq!(
+                    cached.eval_for_cardinality(&offset, 3)?,
+                    raw.eval_n(&offset, 3)?
+                );
+            }
+        }
+        let mut branch = ModelCacheMixin::new(raw);
+        branch.add(&ctx.ult(&x, k(16)?)?)?;
+        assert!(branch.satisfiable()?);
+        assert_eq!(branch.eval_for_cardinality(&bit, 3)?, vec![k(0)?]);
+        branch.add(&ctx.uge(&x, k(16)?)?)?;
+        assert!(branch.eval_for_cardinality(&bit, 3)?.is_empty());
         Ok(())
     }
 
