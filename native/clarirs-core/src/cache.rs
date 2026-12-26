@@ -58,6 +58,26 @@ impl<K: Hash + Eq, V: Clone> Cache<K, V> for GenericCache<K, V> {
     }
 }
 
+/// Scratch results owned by a single traversal. This table is never
+/// published to the context and cannot be shared between threads.
+pub(crate) struct WalkCache<V>(std::cell::RefCell<HashMap<u64, V>>);
+
+impl<V> Default for WalkCache<V> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<V: Clone> Cache<u64, V> for WalkCache<V> {
+    fn get(&self, key: &u64) -> Option<V> {
+        self.0.borrow().get(key).cloned()
+    }
+
+    fn insert(&self, key: u64, value: &V) {
+        self.0.borrow_mut().insert(key, value.clone());
+    }
+}
+
 /// A special cache for when the result type is an AST. Unlike the generic cache,
 /// this cache stores weak references to the AST nodes; the value is a
 /// `Weak<AstNode>`.

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{algorithms::walk, ast::op::AstOp, cache::GenericCache, prelude::*};
+use crate::{algorithms::walk, ast::op::AstOp, cache::WalkCache, prelude::*};
 
 impl<'c> AstNode<'c> {
     /// Excavates if-then-else expressions to the top level of the AST.
@@ -14,7 +14,7 @@ impl<'c> AstNode<'c> {
             self.clone(),
             |_| Ok(None),
             |node, children| excavate_node(&node, children),
-            &GenericCache::default(),
+            &WalkCache::default(),
         )
     }
 }

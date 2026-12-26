@@ -4,7 +4,7 @@ use std::iter;
 use std::mem::discriminant;
 use std::sync::Arc;
 
-use crate::{algorithms::walk, cache::GenericCache, prelude::*};
+use crate::{algorithms::walk, cache::WalkCache, prelude::*};
 
 /// The operands of `op` when it is associative and commutative, so that the
 /// order and grouping of its operands carry no meaning; `None` otherwise.
@@ -240,7 +240,7 @@ impl<'c> AstNode<'c> {
                     ),
                 }
             },
-            &GenericCache::default(),
+            &WalkCache::default(),
         )
     }
 
@@ -260,7 +260,7 @@ impl<'c> AstNode<'c> {
             self.clone(),
             |node| Ok(replacements.get(&node.hash()).cloned()),
             |node, children| rebuild_unannotated(ctx, &node, children),
-            &GenericCache::default(),
+            &WalkCache::default(),
         )
     }
 
@@ -352,7 +352,7 @@ impl<'c> AstNode<'c> {
                 }
             },
             |node, children| rebuild_unannotated(ctx, &node, children),
-            &GenericCache::default(),
+            &WalkCache::default(),
         )
     }
 }

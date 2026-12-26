@@ -3,7 +3,7 @@
 //! that those variables are unconstrained. Only a proved bound or an
 //! exclusion check can make a partial set of samples conclusive.
 
-use crate::{algorithms::walk, cache::GenericCache, prelude::*};
+use crate::{algorithms::walk, cache::WalkCache, prelude::*};
 
 const LANES: usize = super::COMPLETION_PATTERNS as usize;
 type Samples = [u64; LANES];
@@ -130,7 +130,7 @@ fn samples(expr: &AstRef<'_>) -> Result<Option<Samples>, ClarirsError> {
         // No result above an unsupported width can use the subtree.
         |node| Ok(width(node).is_none().then_some(None)),
         |node, args| Ok(evaluate(&node, args)),
-        &GenericCache::default(),
+        &WalkCache::default(),
     )
 }
 
