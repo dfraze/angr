@@ -28,11 +28,12 @@ from angr.errors import SimError, SimValueError
 from angr.sim_state import SimState
 from angr.sim_state_options import SimStateOptions
 from angr.state_plugins.history import SimStateHistory
-from angr.state_plugins.inspect import BP, SimInspector
+from angr.state_plugins.inspect import BP, BP_AFTER, BP_BEFORE, SimInspector
 from angr.state_plugins.scratch import SimStateScratch
 from angr.state_plugins.solver import SimSolver
 from angr.state_plugins.view import SimRegNameView
 from angr.storage.memory_mixins import DefaultMemory, TopListPagesMemory
+from angr.storage.memory_mixins.dirty_addrs_mixin import DirtyAddrsMixin
 from angr.storage.memory_mixins.fast_register_store import _LOAD_OPTIONS_READ, _OPTIONS_READ, _register_chain
 from angr.storage.memory_mixins.inspect_mixin import InspectMixin
 from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
@@ -49,6 +50,9 @@ _INSTRUMENTED = (
     *_LOAD_OPTIONS_READ,
     *_OPTIONS_READ,
 )
+
+_MEMORY_EVENTS = frozenset(("_inspect", "_inspect_getattr"))
+_SOLVER_HOOKS = frozenset(("symbolic", "eval"))
 
 # These scalar operations have identical input and output widths. For two
 # correctly sized BVs, SimIROp._op_mapped dispatches directly to this method.
@@ -323,8 +327,8 @@ class VMFastpath(heavy.HeavyVEXMixin):
 
     def _typed_memory(self, addr, action, condition, op):
         # The ListPage stack calls InspectMixin immediately after normalizing
-        # data, actions and sizes. Keep inspection and everything below it:
-        # a memory callback can still replace the address, size or value.
+        # data, actions and sizes. Keep inspection and everything below it
+        # when a callback can replace the address, size or value.
         if not self._native_block or action is not None or condition is not None or type(addr) not in (int, BV):
             return None
         mem = self.state.memory
@@ -340,20 +344,60 @@ class VMFastpath(heavy.HeavyVEXMixin):
             return None
         return mem
 
+    def _direct_address(self, mem, addr, inspect, event):
+        """A literal address needs no concretization. Keep the full path for listeners and overrides."""
+        state = self.state
+        if (
+            (inspect and state.supports_inspect and _idle_inspector(state, event) is None)
+            or type(state) is not SimState
+            or not _MEMORY_EVENTS.isdisjoint(vars(state))
+            or ("_load_one_addr" if event == "mem_read" else "_store_one_addr") in vars(mem)
+        ):
+            return None
+        if type(addr) is int:
+            return addr
+        if type(addr) is BV and type(state.solver) is SimSolver and _SOLVER_HOOKS.isdisjoint(vars(state.solver)):
+            return addr._unannotated_bvv
+        return None
+
     def _load_vex_memory(self, addr, ty, endness, action, inspect, condition):
         if (
             "_ty_to_bytes" not in vars(self)
             and (mem := self._typed_memory(addr, action, condition, "load")) is not None
         ):
+            size = _type_bits(ty) // 8
+            concrete = self._direct_address(mem, addr, inspect, "mem_read")
+            if concrete is not None:
+                state = self.state
+                notify = inspect and state.supports_inspect
+                if notify:
+                    state._inspect(
+                        "mem_read",
+                        BP_BEFORE,
+                        mem_read_address=addr,
+                        mem_read_length=size,
+                        mem_read_condition=None,
+                        mem_read_endness=endness,
+                        mem_read_expr=None,
+                    )
+                result = PagedMemoryMixin.load(
+                    mem, concrete, size, endness=endness, action=None, inspect=inspect, condition=None
+                )
+                if notify:
+                    # A page miss may install a listener during the read.
+                    state._inspect(
+                        "mem_read",
+                        BP_AFTER,
+                        mem_read_expr=result,
+                        mem_read_address=addr,
+                        mem_read_length=size,
+                        mem_read_condition=None,
+                        mem_read_endness=endness,
+                    )
+                    return state._inspect_getattr("mem_read_expr", result)
+                return result
             return InspectMixin.load(
-                mem,
-                addr,
-                _type_bits(ty) // 8,
-                endness=endness,
-                action=None,
-                inspect=inspect,
-                condition=None,
-                fallback=None,
+                mem, addr, size, endness=endness, action=None, inspect=inspect, condition=None, fallback=None
             )
         return super()._load_vex_memory(addr, ty, endness, action, inspect, condition)
 
@@ -366,8 +410,40 @@ class VMFastpath(heavy.HeavyVEXMixin):
             and "_convert_to_ast" not in vars(mem)
             and o.SIMPLIFY_MEMORY_WRITES not in self.state.options
         ):
+            size = bits // 8
+            state = self.state
+            if (
+                (concrete := self._direct_address(mem, addr, inspect, "mem_write")) is not None
+                and o.MEMORY_SYMBOLIC_BYTES_MAP not in state.options
+                and o.REVERSE_MEMORY_NAME_MAP not in state.options
+                and o.REVERSE_MEMORY_HASH_MAP not in state.options
+            ):
+                notify = inspect and state.supports_inspect
+                if notify:
+                    state._inspect(
+                        "mem_write",
+                        BP_BEFORE,
+                        mem_write_address=addr,
+                        mem_write_length=size,
+                        mem_write_expr=data,
+                        mem_write_condition=None,
+                        mem_write_endness=endness,
+                    )
+                # Preserve dirty ranges, write permissions and copy-on-write page ownership.
+                DirtyAddrsMixin.store(mem, concrete, data, size, endness=endness, action=None, inspect=inspect)
+                if notify:
+                    state._inspect(
+                        "mem_write",
+                        BP_AFTER,
+                        mem_write_address=addr,
+                        mem_write_length=size,
+                        mem_write_expr=data,
+                        mem_write_condition=None,
+                        mem_write_endness=endness,
+                    )
+                return None
             return InspectMixin.store(
-                mem, addr, data, bits // 8, endness=endness, action=None, inspect=inspect, condition=None
+                mem, addr, data, size, endness=endness, action=None, inspect=inspect, condition=None
             )
         return super()._store_vex_memory(addr, data, endness, action, inspect, condition)
 
