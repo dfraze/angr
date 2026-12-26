@@ -13,8 +13,13 @@ from functools import cache
 
 from angr import claripy
 from angr import sim_options as o
+from angr.sim_state import SimState
 from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, SimInspector
-from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import PagedMemoryMixin
+from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import (
+    _DEFAULT_EVENTS,
+    PagedMemoryMixin,
+    _stock_register_files,
+)
 
 # the store implementations in MRO order that `fast_register_store` reproduces
 _EXPECTED_STORE_CHAIN = (
@@ -158,6 +163,27 @@ def fast_register_store(state, offset, data, inspect=True, *, size=None) -> bool
 _LOAD_OPTIONS_READ = (o.AUTO_REFS, o.AST_DEPS)
 
 NO_FAST_LOAD = object()
+
+_REGISTER_READ_HOOKS = frozenset(("load", "_load_one_addr", "_constrain_underconstrained_index"))
+
+
+def load_register(state, offset, size):
+    """Read exactly as `state.registers.load(offset, size)`, including the default event policy."""
+    mem = state.registers
+    if (
+        type(state) is SimState
+        and type(offset) is int
+        and type(size) is int
+        and size > 0
+        and type(mem) in _stock_register_files()
+        and _REGISTER_READ_HOOKS.isdisjoint(vars(mem))
+        and "_inspect" not in vars(state)
+        and "_inspect_getattr" not in vars(state)
+    ):
+        value = fast_register_load(state, offset, size, events=_DEFAULT_EVENTS)
+        if value is not NO_FAST_LOAD:
+            return value
+    return mem.load(offset, size)
 
 
 def fast_register_load(state, offset, size, inspect=True, *, events=True):

@@ -14,6 +14,7 @@ from angr.analyses.vm_fastpath import VMFastpath, has_external_breakpoints
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp, DataSensitiveU32, DataSensitiveU64, is_same_ip_branch
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.rustylib.graph_utils import symbolizer_schedule
+from angr.storage.memory_mixins.fast_register_store import load_register
 from angr.storage.memory_mixins.paged_memory.pages.list_page import ListPage
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.graph import GraphUtils, as_networkx
@@ -1297,7 +1298,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         if entry is None:
             return None
         offset, size, traced = entry
-        return state.registers.load(offset, size), traced
+        return load_register(state, offset, size), traced
 
     def _graph_succ_for_state(self, node, state, addr):
         """
@@ -1565,7 +1566,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         if value is None:
             return
         solver = succ.partial_symbolic_constraint_solver
-        reg_val = succ.registers.load(reg_offset, self.project.arch.bytes)
+        reg_val = load_register(succ, reg_offset, self.project.arch.bytes)
         if succ.solver.symbolic(reg_val):
             solver.add(reg_val == value)
         var = succ.globals.get("last_added_state_split_cond")
@@ -1578,7 +1579,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         for reg in arch.register_list:
             if not reg.general_purpose or reg.vex_offset in (arch.sp_offset, arch.ip_offset):
                 continue
-            old_val = succ.registers.load(reg.vex_offset, reg.size)
+            old_val = load_register(succ, reg.vex_offset, reg.size)
             if not succ.solver.symbolic(old_val) or any(v.startswith("precon_sp") for v in old_val.variables):
                 continue
             try:

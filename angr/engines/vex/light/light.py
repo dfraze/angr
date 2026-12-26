@@ -9,6 +9,7 @@ import pyvex
 from angr import claripy, sim_options
 from angr.engines.engine import SimEngine
 from angr.engines.vex.data_sensitive import DataSensitiveRdTmp
+from angr.storage.memory_mixins.fast_register_store import load_register
 from angr.utils.constants import DEFAULT_STATEMENT
 from angr.utils.solver_values import eval_for_cardinality
 
@@ -3758,7 +3759,7 @@ class VEXMixin(SimEngine):
                     inspector.action_attrs_set = False
                 return [value]
 
-        reg_val = registers.load(offset, size)
+        reg_val = load_register(state, offset, size)
         values = self._vip_eval_upto(reg_val, 3, sig)
         if len(values) == 1 and not any(var.startswith("precon_sp") for var in reg_val.variables):
             # Store a unique solution so that the next probe need not solve it again.

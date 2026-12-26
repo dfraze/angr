@@ -18,6 +18,7 @@ from angr.analyses.vm_fastpath import has_external_breakpoints
 from angr.knowledge_plugins.cfg.block_id import BlockID
 from angr.procedures import SIM_PROCEDURES
 from angr.state_plugins.inspect import BP, BP_AFTER, BP_BEFORE
+from angr.storage.memory_mixins.fast_register_store import load_register
 from angr.utils.graph import GraphUtils, as_networkx
 from angr.utils.pushan_artifacts import store_for as artifact_store_for
 from angr.utils.solver_errors import SOLVER_EVAL_ERRORS
@@ -3208,7 +3209,7 @@ class CFGVMDeobfuscation(ForwardAnalysis, CFGBase):  # pylint: disable=abstract-
     @staticmethod
     def _single_value(state, reg):
         """Return the single value that the register `reg`, given as `(offset, size)`, holds in `state`, or None."""
-        vip = state.registers.load(reg[0], reg[1])
+        vip = load_register(state, reg[0], reg[1])
         if not vip.symbolic:
             return vip.concrete_value
         try:
