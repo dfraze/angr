@@ -259,6 +259,20 @@ class ExplorationMemo:
         """Check whether every job of the last pass replayed its recorded result."""
         return self.stats is not None and self.stats.misses == 0
 
+    def can_defer_collection(self):
+        """Check memory headroom without changing the pass's recording policy."""
+        if not self.recording or self._saturated is not None:
+            return False
+        if self.max_growth:
+            rss = self._read_rss()
+            if rss is None or self._rss_base is None or rss - self._rss_base >= self.max_growth // 2:
+                return False
+        if self.min_available:
+            available = self._read_available()
+            if available is None or available <= self.min_available:
+                return False
+        return True
+
     def clear(self):
         self._records.clear()
         self._key_ids.clear()

@@ -743,11 +743,11 @@ def _project_bool_attr(project, name, default):
     return bool(value)
 
 
-def _return_freed_memory():
+def _return_freed_memory(generation=2):
     """
     Collect garbage and return freed heap pages to the OS.
     """
-    gc.collect()
+    gc.collect(generation)
     try:
         ctypes.CDLL(None).malloc_trim(0)
     except (OSError, AttributeError):
@@ -843,26 +843,46 @@ def _check_vex_tmps(result, name):
             raise DanglingTmpError(name, node.addr, getattr(node, "block_id", None), idx, tmp, stmt)
 
 
+_DEFAULT_THRESHOLDS = (700, 10, 10)
+_SPACED_THRESHOLDS = (7000, 10, 100)
+
+
+def _can_manage_collections(thresholds):
+    return (
+        sys.implementation.name == "cpython"
+        and gc.get_threshold() == thresholds
+        and gc.isenabled()
+        and threading.active_count() == 1
+    )
+
+
+def _collect_between_rounds(thresholds, memo, iteration):
+    # Old memo entries tend to stay live across rounds. Scan the younger
+    # generations on intervening rounds if the memo has space. There is
+    # always a full sweep after exploration, once the memo is released.
+    if (
+        iteration % 3 != 2
+        and thresholds is not None
+        and _can_manage_collections(thresholds)
+        and type(memo) is ExplorationMemo
+        and memo.can_defer_collection()
+    ):
+        _return_freed_memory(1)
+    else:
+        _return_freed_memory()
+
+
 def _call_with_spaced_collections(func, args, kwargs):
     """Reduce repeated scans of the live graph and states between full collections."""
-    original = gc.get_threshold()
-    if (
-        sys.implementation.name != "cpython"
-        or original != (700, 10, 10)
-        or not gc.isenabled()
-        or threading.active_count() != 1
-    ):
+    if not _can_manage_collections(_DEFAULT_THRESHOLDS):
         return func(*args, **kwargs)
 
-    # Keep cyclic collection enabled. There are explicit full collections
-    # between rounds, after dropping the old graph and its solver states.
-    thresholds = (7000, 10, 100)
-    gc.set_threshold(*thresholds)
+    gc.set_threshold(*_SPACED_THRESHOLDS)
     try:
         return func(*args, **kwargs)
     finally:
-        if gc.get_threshold() == thresholds:
-            gc.set_threshold(*original)
+        if gc.get_threshold() == _SPACED_THRESHOLDS:
+            gc.set_threshold(*_DEFAULT_THRESHOLDS)
 
 
 def _call_with_frozen_heap(func, args, kwargs):
@@ -1049,13 +1069,16 @@ def _restores_project_state(init):
             # Keep the same thresholds across adjacent passes. Resetting them
             # between passes can immediately collect the graph we are about to
             # release, followed by another full scan at the round boundary.
+            self._round_gc_thresholds = None
             if (
                 not _gc_frozen
-                and sys.implementation.name == "cpython"
                 and _project_bool_attr(project, "vm_deob_gc_freeze_passes", True)
-                and gc.get_freeze_count()
+                and _can_manage_collections(_DEFAULT_THRESHOLDS)
             ):
-                return _call_with_spaced_collections(init, (self, *args), kwargs)
+                if gc.get_freeze_count():
+                    self._round_gc_thresholds = _SPACED_THRESHOLDS
+                    return _call_with_spaced_collections(init, (self, *args), kwargs)
+                self._round_gc_thresholds = _DEFAULT_THRESHOLDS
             return init(self, *args, **kwargs)
         finally:
             project.vm_deobfuscation = vm_deobfuscation
@@ -1500,7 +1523,7 @@ class VMDeobfuscation(Analysis):
             else:
                 new_cfg.graph.clear()
             new_cfg = None
-            _return_freed_memory()
+            _collect_between_rounds(self._round_gc_thresholds, self._exploration_memo, symb_iter)
             if self._exploration_memo is not None:
                 self._exploration_memo.recording = ExplorationMemo.records_in_pass(symb_iter, max_symbolizer_iterations)
             # here we discover new nodes based on the values to symbolize from the symbolizer

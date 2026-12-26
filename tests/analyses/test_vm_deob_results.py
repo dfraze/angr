@@ -50,6 +50,65 @@ def _deobfuscated_cfg(proj):
 
 
 class TestVMDeobfuscationResults(unittest.TestCase):
+    def test_full_collection_boundaries(self):
+        memo = ExplorationMemo(min_available=100, max_growth=1000)
+        memo._rss_base = 1000
+        memo._read_rss = lambda: 1100
+        memo._read_available = lambda: 200
+        with (
+            mock.patch.object(vm, "gc") as collector,
+            mock.patch.object(vm, "sys") as system,
+            mock.patch.object(vm.threading, "active_count", return_value=1) as threads,
+            mock.patch.object(vm, "_return_freed_memory") as release,
+        ):
+            system.implementation.name = "cpython"
+            collector.get_threshold.return_value = (7000, 10, 100)
+            collector.isenabled.return_value = True
+            for iteration in range(6):
+                vm._collect_between_rounds((7000, 10, 100), memo, iteration)
+            assert release.call_args_list == [mock.call(1), mock.call(1), mock.call()] * 2
+
+            def full(expected=(7000, 10, 100), owner=memo):
+                release.reset_mock()
+                vm._collect_between_rounds(expected, owner, 0)
+                release.assert_called_once_with()
+
+            full(None)
+            full(owner=None)
+            full(owner=mock.Mock(spec=ExplorationMemo))
+            full((700, 10, 10))
+            threads.return_value = 2
+            full()
+            threads.return_value = 1
+            collector.isenabled.return_value = False
+            full()
+            collector.isenabled.return_value = True
+            system.implementation.name = "pypy"
+            full()
+            collector.freeze.assert_not_called()
+            collector.set_threshold.assert_not_called()
+
+    def test_memo_collection_headroom(self):
+        memo = ExplorationMemo(min_available=100, max_growth=1000)
+        memo._rss_base = 1000
+        memo._read_available = lambda: 200
+        memo._read_rss = lambda: 1100
+        assert memo.can_defer_collection()
+        memo.recording = False
+        assert not memo.can_defer_collection()
+        memo.recording = True
+        memo._saturated = "budget"
+        assert not memo.can_defer_collection()
+        memo._saturated = None
+        for available, rss in ((100, 1100), (99, 1100), (None, 1100), (200, None), (200, 1500), (200, 2001)):
+            memo._read_available = lambda value=available: value
+            memo._read_rss = lambda value=rss: value
+            assert not memo.can_defer_collection()
+        assert memo._saturated is None and memo._since_check == 0
+        memo._rss_base = None
+        assert not memo.can_defer_collection()
+        assert ExplorationMemo(min_available=0, max_growth=0).can_defer_collection()
+
     def test_exploration_gc_restores_caller_policy(self):
         analysis = mock.Mock()
         analysis.project.vm_deob_gc_freeze_passes = True
@@ -169,6 +228,10 @@ class TestVMDeobfuscationResults(unittest.TestCase):
         @vm._restores_project_state
         def run(owner, expected, *, fail=False):
             assert vm.gc.get_threshold() == expected
+            if expected == spaced:
+                assert owner._round_gc_thresholds == spaced
+            elif expected != default or not owner.project.vm_deob_gc_freeze_passes:
+                assert owner._round_gc_thresholds is None
             owner.project.vm_deobfuscation = owner.project.manage_callstack = True
             owner.project.kb.cfgs.cfgs = {}
 
