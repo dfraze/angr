@@ -1,7 +1,7 @@
 //! Look for distinct witnesses in a single bottom-up walk. Each lane assigns
 //! every free variable a fixed value. The caller has already established
-//! that those variables are unconstrained. Fewer results than requested
-//! cannot establish the cardinality.
+//! that those variables are unconstrained. Only a proved bound or an
+//! exclusion check can make a partial set of samples conclusive.
 
 use crate::{algorithms::walk, cache::GenericCache, prelude::*};
 
@@ -134,10 +134,12 @@ fn samples(expr: &AstRef<'_>) -> Result<Option<Samples>, ClarirsError> {
     )
 }
 
-pub(super) fn distinct_values<'c>(
+pub(super) fn sample_values<'c>(
     expr: &AstRef<'c>,
     limit: u32,
+    minimum: u32,
 ) -> Result<Option<Vec<AstRef<'c>>>, ClarirsError> {
+    debug_assert!(minimum <= limit);
     let limit = limit as usize;
     if !(2..=LANES).contains(&limit) {
         return Ok(None);
@@ -153,18 +155,21 @@ pub(super) fn distinct_values<'c>(
             distinct[count] = value;
             count += 1;
             if count == limit {
-                return distinct[..count]
-                    .iter()
-                    .map(|&v| match expr.ast_type() {
-                        AstType::Bool => expr.context().boolv(v == 1),
-                        _ => expr.context().bvv(BitVec::from((v, expr.size()))),
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Some);
+                break;
             }
         }
     }
-    Ok(None)
+    if count < minimum as usize {
+        return Ok(None);
+    }
+    distinct[..count]
+        .iter()
+        .map(|&v| match expr.ast_type() {
+            AstType::Bool => expr.context().boolv(v == 1),
+            _ => expr.context().bvv(BitVec::from((v, expr.size()))),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -263,10 +268,13 @@ mod tests {
         let tagged =
             x.clone()
                 .annotate([Annotation::new(AnnotationType::Uninitialized, false, false)])?;
+        let distinct_values = |expr: &AstRef<'_>, n| {
+            sample_values(expr, n, n).map(|values| values.map(|items| items.len()))
+        };
         assert!(distinct_values(&ctx.sub(&tagged, &x)?, 2)?.is_none());
         let sum = ctx.add(&tagged, &x)?;
-        assert_eq!(distinct_values(&sum, 2)?.unwrap().len(), 2);
-        assert_eq!(distinct_values(&sum, 3)?.unwrap().len(), 3);
+        assert_eq!(distinct_values(&sum, 2)?, Some(2));
+        assert_eq!(distinct_values(&sum, 3)?, Some(3));
         let wide = ctx.bvs("wide", 128)?;
         assert!(distinct_values(&wide, 2)?.is_none());
         assert!(distinct_values(&ctx.extract(&wide, 7, 0)?, 2)?.is_none());

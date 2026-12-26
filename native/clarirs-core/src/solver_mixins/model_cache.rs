@@ -797,6 +797,47 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         Ok(())
     }
 
+    /// The caller has proved the path satisfiable and the target free of
+    /// its constraints. Any assignment of the target's variables extends
+    /// a model of that path, including when the target is an implied form.
+    fn free_witnesses(
+        &self,
+        target: &AstRef<'c>,
+        n: u32,
+    ) -> Result<Option<Vec<AstRef<'c>>>, ClarirsError> {
+        // Lane zero and the backend's first model must agree if a caller
+        // will consume the values below the limit. With two possible
+        // answers the first also determines the order of the second.
+        let ordered = self.inner.zero_completion();
+        let limit = if n > 2 && ordered && at_most_two_values(target) {
+            2
+        } else {
+            n
+        };
+        if !ordered || !(2..=3).contains(&limit) || self.inner.plain_constraints().is_none() {
+            return completions::sample_values(target, limit, limit);
+        }
+        let Some(mut values) = completions::sample_values(target, limit, limit - 1)? else {
+            return Ok(None);
+        };
+        if values.len() < limit as usize {
+            // Exactly one more result would reach the limit. Check the
+            // complement of the witnesses once, on an isolated solver.
+            // Only UNSAT establishes that the existing set is exhaustive.
+            let mut remaining = self.inner.clone();
+            remaining.clear()?;
+            for v in &values {
+                remaining.add(&target.context().neq(target, v)?)?;
+            }
+            match remaining.eval(target) {
+                Err(ClarirsError::Unsat) => {}
+                Ok(v) if !values.contains(&v) => values.push(v),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(values))
+    }
+
     fn eval_n_impl(
         &mut self,
         expr: &AstRef<'c>,
@@ -839,8 +880,6 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         // A satisfying assignment to the constraints can be extended with
         // *any* assignment to variables absent from those constraints. Test
         // common machine-word expressions without rebuilding a DAG per sample.
-        // A proven upper bound can stand in for the requested limit. We
-        // still require that many distinct satisfying assignments.
         let unique = cardinality_only && n == 2;
         if cardinality_only && (self.sat == Some(true) || constraints.is_empty()) {
             let target = pinned.as_ref().and_then(Option::as_ref).unwrap_or(expr);
@@ -848,18 +887,10 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 && constraints
                     .iter()
                     .all(|c| c.variables().is_disjoint(target.variables()))
+                && let Ok(Some(values)) = self.free_witnesses(target, n)
             {
-                // A below-limit pair must keep the backend's first model.
-                // Lane zero uses the same completion for every free variable.
-                let need = if n > 2 && self.inner.zero_completion() && at_most_two_values(target) {
-                    2
-                } else {
-                    n
-                };
-                if let Ok(Some(values)) = completions::distinct_values(target, need) {
-                    self.sat = Some(true);
-                    return Ok(values);
-                }
+                self.sat = Some(true);
+                return Ok(values);
             }
         }
         let skip_evals = matches!(&pinned, Some(Some(form)) if matches!(form.op(), AstOp::BoolV(..) | AstOp::BVV(..)));

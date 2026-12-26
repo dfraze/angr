@@ -1734,6 +1734,50 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_after_sampling_preserves_rare_outcomes() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("rare", 32)?;
+        let y = ctx.bvs("unrelated", 32)?;
+        let k = |v: u64| ctx.bvv(BitVec::from((v, 32)));
+        let mut raw = Z3Solver::new(&ctx);
+        raw.add(&ctx.eq_(&y, k(7)?)?)?;
+        let mut cached = ModelCacheMixin::new(raw.clone());
+        assert!(cached.satisfiable()?);
+        let uncommon = ctx.eq_(&x, k(37)?)?;
+        let bit = ctx.and2(&x, k(1)?)?;
+        let rare = ctx.ite(&uncommon, k(99)?, k(3)?)?;
+        let three = ctx.ite(&uncommon, k(99)?, &bit)?;
+        let pair = ctx.ite(&uncommon, k(1)?, &bit)?;
+        // One sample, with and without an alternative.
+        assert_eq!(cached.eval_unique(&rare)?.len(), 2);
+        let zero = ctx.sub(&x, &x)?;
+        assert_eq!(cached.eval_unique(&zero)?, vec![k(0)?]);
+        assert_eq!(
+            cached.eval_for_cardinality(&rare, 3)?,
+            raw.eval_n(&rare, 3)?
+        );
+        // Two samples, with and without a third value.
+        let vals = cached.eval_for_cardinality(&three, 3)?;
+        assert_eq!(vals.len(), 3);
+        for v in [0, 1, 99] {
+            assert!(vals.contains(&k(v)?));
+        }
+        assert_eq!(
+            cached.eval_for_cardinality(&pair, 3)?,
+            raw.eval_n(&pair, 3)?
+        );
+        // The isolated exclusion does not change the original solver.
+        assert_eq!(cached.constraints()?, raw.constraints()?);
+        assert_eq!(cached.eval_n(&y, 2)?, vec![k(7)?]);
+        let mut constrained = cached.clone();
+        constrained.add(&ctx.neq(&x, k(37)?)?)?;
+        assert!(constrained.satisfiable()?);
+        assert_eq!(constrained.eval_unique(&rare)?, vec![k(3)?]);
+        assert_eq!(cached.eval_unique(&rare)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn test_model_cache_matches_cacheless() -> Result<(), ClarirsError> {
         let ctx = Context::new();
         let mut cached = ModelCacheMixin::new(Z3Solver::new(&ctx));
