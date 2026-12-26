@@ -19,62 +19,44 @@ pub fn walk<'c, T>(
     mut post_visit: impl FnMut(AstRef<'c>, &[T]) -> Result<T, ClarirsError>,
     cache: &impl Cache<u64, T>,
 ) -> Result<T, ClarirsError> {
-    struct NodeState<'c, T> {
-        node: AstRef<'c>,
-        num_children: usize,
-        child_results: Vec<T>,
-    }
+    // A frame borrows its node from the input DAG. Its offset marks the
+    // first child result, so ancestors can keep their partial argument
+    // lists in the same buffer. A cache hit doesn't need a frame at all.
+    let mut path = smallvec::SmallVec::<[(&AstRef<'c>, usize); 8]>::new();
+    let mut values = Vec::new();
+    let mut node = &ast;
 
-    impl<'c, T> NodeState<'c, T> {
-        fn new(node: AstRef<'c>) -> Self {
-            let num_children = node.child_iter().len();
-            NodeState {
-                node,
-                num_children,
-                child_results: Vec::with_capacity(num_children),
-            }
-        }
-    }
-
-    let mut stack = vec![NodeState::new(ast)];
-    let mut last_result: Option<T> = None;
-
-    while let Some(mut state) = stack.pop() {
-        // Collect result from a completed child
-        if let Some(result) = last_result.take() {
-            state.child_results.push(result);
-        }
-
-        let children_done = state.child_results.len();
-
-        if children_done == 0 {
-            // First visit — check cache, then pre_visit
-            if let Some(cached) = cache.get(&state.node.hash()) {
-                last_result = Some(cached);
-                continue;
-            }
-            if let Some(result) = pre_visit(&state.node)? {
-                cache.insert(state.node.hash(), &result);
-                last_result = Some(result);
-                continue;
-            }
-        }
-
-        if children_done < state.num_children {
-            // Descend into the next child
-            let child = state.node.get_child(children_done).unwrap();
-            stack.push(state);
-            stack.push(NodeState::new(child));
+    'visit: loop {
+        let mut result = if let Some(cached) = cache.get(&node.hash()) {
+            cached
+        } else if let Some(value) = pre_visit(node)? {
+            cache.insert(node.hash(), &value);
+            value
+        } else if let Some(child) = node.op().child_ref(0) {
+            path.push((node, values.len()));
+            node = child;
+            continue;
         } else {
-            // All children done — call post_visit
-            let result = cache.get_or_insert(state.node.hash(), || {
-                post_visit(state.node.clone(), &state.child_results)
-            })?;
-            last_result = Some(result);
-        }
-    }
+            cache.get_or_insert(node.hash(), || post_visit(node.clone(), &[]))?
+        };
 
-    last_result.ok_or(ClarirsError::EmptyTraversal)
+        while let Some(&(parent, start)) = path.last() {
+            values.push(result);
+            if let Some(child) = parent.op().child_ref(values.len() - start) {
+                node = child;
+                continue 'visit;
+            }
+
+            // A child visit or another cache user could have filled this
+            // entry since the initial lookup. Keep the final cache check.
+            result = cache.get_or_insert(parent.hash(), || {
+                post_visit(parent.clone(), &values[start..])
+            })?;
+            values.truncate(start);
+            path.pop();
+        }
+        return Ok(result);
+    }
 }
 
 #[cfg(test)]
@@ -82,6 +64,73 @@ mod tests {
     use crate::cache::GenericCache;
 
     use super::*;
+
+    #[test]
+    fn preserve_pending_children_across_nested_subtrees() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let leaves = (0..64)
+            .map(|i| ctx.bvs(&format!("v{i}"), 8))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tree = leaves[0].clone();
+        for pair in leaves[1..63].chunks_exact(2) {
+            tree = ctx.concat([pair[0].clone(), tree, pair[1].clone()])?;
+        }
+        let first = tree.clone();
+        let root = ctx.concat([leaves[63].clone(), tree.clone(), leaves[62].clone(), tree])?;
+        let cache = GenericCache::default();
+        let mut visited = 0;
+        let result = walk(
+            root,
+            |n| {
+                // This leaf is resolved by the pre-visit, including on its
+                // later appearance outside the nested tree.
+                Ok((n == &leaves[62]).then_some(vec![62]))
+            },
+            |node, children: &[Vec<usize>]| {
+                if node == first {
+                    visited += 1;
+                }
+                if children.is_empty() {
+                    return Ok(vec![leaves.iter().position(|leaf| leaf == &node).unwrap()]);
+                }
+                Ok(children.concat())
+            },
+            &cache,
+        )?;
+        let mut expected: Vec<_> = (1..63).step_by(2).rev().collect();
+        expected.push(0);
+        expected.extend((2..63).step_by(2));
+        assert_eq!(
+            result,
+            [vec![63], expected.clone(), vec![62], expected].concat()
+        );
+        assert_eq!(visited, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parent_cached_while_visiting_a_child() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let root = ctx.add(&x, ctx.bvs("y", 8)?)?;
+        let cache = GenericCache::default();
+        let result = walk(
+            root.clone(),
+            |node| {
+                if node == &x {
+                    cache.insert(root.hash(), &42);
+                }
+                Ok(None)
+            },
+            |node, _| {
+                assert!(node.is_leaf());
+                Ok(1)
+            },
+            &cache,
+        )?;
+        assert_eq!(result, 42);
+        Ok(())
+    }
 
     #[test]
     fn test_walk_visits_all_nodes() -> Result<(), ClarirsError> {
