@@ -14,6 +14,7 @@ from angr.knowledge_plugins.key_definitions.atoms import Atom, ConstantSrc, Guar
 from angr.knowledge_plugins.key_definitions.definition import A, CodeLoc
 from angr.knowledge_plugins.key_definitions.environment import Environment
 from angr.knowledge_plugins.key_definitions.heap_address import HeapAddress
+from angr.knowledge_plugins.key_definitions.rd_model import ReachingDefinitionsModel
 from angr.knowledge_plugins.key_definitions.tag import InitialValueTag, Tag
 from angr.storage.memory_mixins import MultiValuedMemory
 from angr.storage.memory_mixins.paged_memory.pages.multi_values import MultiValues
@@ -23,6 +24,8 @@ from .rd_initializer import RDAStateInitializer
 from .subject import Subject, SubjectType
 
 _UNSET = object()
+_MODEL_ADD = ReachingDefinitionsModel.add_def
+_MODEL_KILL = ReachingDefinitionsModel.kill_def
 
 if TYPE_CHECKING:
     from .reaching_definitions import ReachingDefinitionsAnalysis
@@ -390,11 +393,26 @@ class ReachingDefinitionsState:
         override_codeloc: CodeLocation | None = None,
     ) -> tuple[MultiValues | None, set[Definition[A, CodeLoc]]]:
         codeloc = override_codeloc or self.codeloc
-        existing_defs = self.live_definitions.get_definitions(atom)
+        # Only the liveness model needs to know which definitions the store
+        # overwrites. Avoid loading and unpacking the old annotations when
+        # both callbacks are no-ops. Preserve custom models and observers.
+        model = getattr(self.analysis, "model", None)
+        if (
+            type(model) is ReachingDefinitionsModel
+            and model.liveness is None
+            and type(self.live_definitions) is LiveDefinitions
+            and ReachingDefinitionsModel.add_def is _MODEL_ADD
+            and ReachingDefinitionsModel.kill_def is _MODEL_KILL
+            and "kill_def" not in model.__dict__
+            and "add_def" not in model.__dict__
+        ):
+            existing_defs = None
+        else:
+            existing_defs = self.live_definitions.get_definitions(atom)
         if type(atom) is Tmp and not annotated and tags is None:
             # we do not keep the annotated values of a tmp, and build the definition directly
             mv = self.live_definitions.kill_and_add_tmp_definition(atom, codeloc, data, dummy=dummy)
-            tmp_defs = {Definition(atom, codeloc, dummy=dummy)}
+            tmp_defs = {Definition(atom, codeloc, dummy=dummy)} if mv is not None else None
         else:
             mv = self.live_definitions.kill_and_add_definition(
                 atom, codeloc, data, dummy=dummy, tags=tags, endness=endness, annotated=annotated
@@ -468,10 +486,11 @@ class ReachingDefinitionsState:
         else:
             defs = set()
 
-        for def_ in existing_defs:
-            self.analysis.model.kill_def(def_)
-        for def_ in defs:
-            self.analysis.model.add_def(def_)
+        if existing_defs is not None:
+            for def_ in existing_defs:
+                self.analysis.model.kill_def(def_)
+            for def_ in defs:
+                self.analysis.model.add_def(def_)
 
         return mv, defs
 

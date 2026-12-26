@@ -407,6 +407,10 @@ class LiveDefinitions:
 
     @staticmethod
     def extract_defs_from_mv(mv: MultiValues) -> Generator[Definition]:
+        single = mv.one_value()
+        if single is not None:
+            yield from LiveDefinitions.extract_defs(single)
+            return
         for vs in mv.values():
             for v in vs:
                 yield from LiveDefinitions.extract_defs(v)
@@ -580,13 +584,19 @@ class LiveDefinitions:
             d = data
         else:
             definition: Definition = Definition(atom, code_loc, dummy=dummy, tags=tags)
-            d = MultiValues()
-            count = 0
-            for offset, vs in data.items():
-                for v in vs:
-                    count += 1
-                    d.add_value(offset, self.annotate_with_def(v, definition))
-            assert count != 0, "MV may not be empty, use TOP instead"
+            # A single value at offset zero needs neither byte splitting
+            # nor a new offset map. add_value ignores zero-width vectors.
+            single = data.one_value()
+            if single is not None and len(single):
+                d = MultiValues(self.annotate_with_def(single, definition))
+            else:
+                d = MultiValues()
+                count = 0
+                for offset, vs in data.items():
+                    for v in vs:
+                        count += 1
+                        d.add_value(offset, self.annotate_with_def(v, definition))
+                assert count != 0, "MV may not be empty, use TOP instead"
 
         # set_object() replaces kill (not implemented) and add (add) in one step
         if isinstance(atom, Register):
@@ -653,10 +663,8 @@ class LiveDefinitions:
         """
         if data is None:
             raise TypeError("kill_and_add_definition() does not take None as data.")
-        count = 0
-        for _, vs in data.items():
-            count += len(vs)
-        assert count != 0, "MV may not be empty, use TOP instead"
+        # Don't materialize a singleton set just to test that it has a value.
+        assert data.one_value() is not None or any(data.values()), "MV may not be empty, use TOP instead"
         if self.track_tmps:
             self.tmps[atom.tmp_idx] = {Definition(atom, code_loc, dummy=dummy)}
             return data
