@@ -517,3 +517,29 @@ lock held. The worker pool still handles graph and liveness work. Set
 ``project.vm_deob_native_step = False`` before starting the analysis to
 use the Python statement loop and disable the per-engine cache. This keeps
 the same worker count and the shared Claripy and flag operations.
+
+Single-threaded exploration
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+While stepping a private state, Pushan can read fixed register slots and
+access ordinary list-backed memory at literal addresses directly. The
+memory mixins still handle page allocation, access checks, dirty ranges
+and copy-on-write. Inspection callbacks, custom memory plugins and
+symbolic addresses can require the general path.
+
+Some solver queries only need to distinguish a unique result, two
+possibilities or at least three. For these queries, a concrete assignment
+establishes that a value is possible. It cannot establish that a list is
+complete. Pushan can stop early when the requested number of values has
+been found, when a bit-level bound proves that no other value is possible,
+or when the solver rules out a further value.
+
+On CPython, scanning a large graph for cyclic garbage at every round
+boundary can be expensive. With one Python thread, the default collector
+settings and room in the exploration memo, Pushan collects younger objects
+between full scans. It runs a full collection at least every third round
+and again after releasing the memo. Memory pressure, a saturated memo or
+custom collector settings keep the full scans. To turn off Pushan's
+collector scheduling, set ``project.vm_deob_gc_freeze_passes = False``
+before starting the analysis. This leaves the explicit full collections
+at round boundaries in place.
