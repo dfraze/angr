@@ -58,13 +58,15 @@ impl KnownSlot {
         self.0.load(Ordering::Acquire) == unknown_ptr()
     }
 
-    /// A previously simplified word with at most one varying bit has at
-    /// most two values. A missing mask gives no information.
-    pub(crate) fn at_most_one_unknown(&self, width: u32) -> bool {
-        !self.is_unknown()
-            && self
-                .get(width)
-                .is_some_and(|bits| bits.known.count_ones() + 1 >= width as usize)
+    /// Return only facts already established during simplification.
+    /// No bits are fixed when the slot is empty or unknown.
+    pub(crate) fn known_mask(&self, width: u32) -> u64 {
+        if self.is_unknown() {
+            return 0;
+        }
+        self.get(width)
+            .and_then(|bits| bits.known.to_u64())
+            .unwrap_or(0)
     }
 
     fn set(&self, k: KnownBits) {

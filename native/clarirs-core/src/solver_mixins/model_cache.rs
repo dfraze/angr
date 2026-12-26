@@ -14,49 +14,74 @@ mod completions;
 /// single varying operand through deterministic operations, stopping at a
 /// mask, a shift or a choice between two constants. No sampling is involved.
 fn at_most_two_values(mut expr: &AstRef<'_>) -> bool {
+    // Bits outside this mask cannot affect the original result. For
+    // example, several high bits that survive a mask and a shift may
+    // all be copies of the very same sign bit.
+    let mut demand = u64::MAX;
     loop {
         let bits = match expr.ast_type() {
             AstType::Bool | AstType::BitVec(1) => return true,
             AstType::BitVec(bits @ 2..=64) => bits,
             _ => return false,
         };
-        if expr.known.at_most_one_unknown(bits) {
+        let mask = u64::MAX >> (64 - bits);
+        demand &= mask & !expr.known.known_mask(bits);
+        if demand.count_ones() <= 1 {
             return true;
         }
         match expr.op() {
             AstOp::ITE(_, a, b) => {
                 return matches!(a.op(), AstOp::BVV(_)) && matches!(b.op(), AstOp::BVV(_));
             }
-            AstOp::ShL(_, n) | AstOp::LShR(_, n) | AstOp::AShR(_, n) => {
+            AstOp::ShL(x, n) | AstOp::LShR(x, n) | AstOp::AShR(x, n) => {
                 if let AstOp::BVV(amount) = n.op()
-                    && amount.to_u64().is_some_and(|v| v >= u64::from(bits - 1))
+                    && let Some(k) = amount.to_u64()
                 {
-                    return true;
+                    if k >= u64::from(bits - 1) {
+                        return true;
+                    }
+                    demand = match expr.op() {
+                        AstOp::ShL(..) => demand >> k,
+                        AstOp::AShR(..) if demand & !(mask >> k) != 0 => {
+                            (demand << k) | (1 << (bits - 1))
+                        }
+                        _ => demand << k,
+                    };
+                    expr = x;
+                    continue;
                 }
+                // The count itself varies. Any bit of it may matter.
+                demand = u64::MAX;
             }
             AstOp::And(terms) | AstOp::Or(terms) => {
-                let fixed = if matches!(expr.op(), AstOp::Or(_)) {
-                    u64::MAX >> (64 - bits)
-                } else {
-                    0
-                };
-                if terms.iter().any(|term| {
-                    matches!(term.op(), AstOp::BVV(v) if v.to_u64().is_some_and(|v| (v ^ fixed).count_ones() <= 1))
-                }) {
+                for term in terms {
+                    if let AstOp::BVV(v) = term.op()
+                        && let Some(k) = v.to_u64()
+                    {
+                        demand &= if matches!(expr.op(), AstOp::Or(_)) {
+                            !k
+                        } else {
+                            k
+                        };
+                    }
+                }
+                if demand.count_ones() <= 1 {
                     return true;
                 }
             }
-            AstOp::Add(_)
-            | AstOp::Sub(..)
-            | AstOp::Mul(_)
-            | AstOp::Xor(_)
-            | AstOp::Neg(_)
-            | AstOp::Not(_)
-            | AstOp::ByteReverse(_)
-            | AstOp::Extract(..)
-            | AstOp::ZeroExt(..)
-            | AstOp::SignExt(..)
-            | AstOp::Concat(_) => {}
+            AstOp::Extract(x, _, low) if x.size() <= 64 && *low < 64 => demand <<= low,
+            AstOp::SignExt(x, _) if (1..=bits).contains(&x.size()) => {
+                let original = u64::MAX >> (64 - x.size());
+                if demand & !original != 0 {
+                    demand |= 1 << (x.size() - 1);
+                }
+            }
+            AstOp::Xor(_) | AstOp::Not(_) | AstOp::ZeroExt(..) => {}
+            // Carries can depend on every lower bit.
+            AstOp::Add(_) | AstOp::Sub(..) | AstOp::Mul(_) | AstOp::Neg(_) => {
+                demand = u64::MAX >> demand.leading_zeros();
+            }
+            AstOp::Concat(_) | AstOp::ByteReverse(_) => demand = u64::MAX,
             _ => return false,
         }
 
@@ -2084,6 +2109,88 @@ mod tests {
         assert_eq!(solver.eval_for_cardinality(&y, 3)?.len(), 3);
         assert!(solver.eval_for_cardinality(&x, 3).is_err());
         assert_eq!(calls.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn cardinality_bound_follows_only_bits_surviving_shifts() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("x", 8)?;
+        let y = ctx.bvs("y", 16)?;
+        let k = |v| bv(&ctx, v, 16);
+        let word = ctx.sign_ext(&x, 8)?;
+        let masked = ctx.and2(&word, k(0xff18)?)?;
+        let signed = ctx.ashr(&masked, k(5)?)?;
+        let unsigned = ctx.lshr(&masked, k(5)?)?;
+        let (mut solver, calls) = stub(&ctx, true);
+        solver.inner.zero_completion = true;
+        for e in [
+            signed,
+            ctx.add(&unsigned, k(17)?)?,
+            ctx.extract(&masked, 13, 5)?,
+            ctx.or2(&masked, k(0x18)?)?,
+            ctx.shl(ctx.extract(&word, 14, 7)?, bv(&ctx, 1, 8)?)?,
+        ] {
+            assert!(at_most_two_values(&e));
+            assert_eq!(solver.eval_for_cardinality(&e, 3)?.len(), 2);
+        }
+        assert_eq!(calls.get(), 0);
+        // A low bit, a carry into the selected bits, or a variable shift
+        // still permits an additional outcome.
+        for e in [
+            ctx.ashr(&masked, k(4)?)?,
+            ctx.lshr(&masked, k(4)?)?,
+            ctx.extract(&masked, 13, 4)?,
+            ctx.extract(ctx.add(&word, k(8)?)?, 11, 7)?,
+            ctx.lshr(&masked, &y)?,
+            ctx.and2(ctx.lshr(k(0x8000)?, &y)?, k(0x8080)?)?,
+        ] {
+            assert!(!at_most_two_values(&e));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bit_demand_proofs_cover_only_one_or_two_results() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let x = ctx.bvs("var", 4)?;
+        let wide = ctx.sign_ext(&x, 4)?;
+        let k = |n| bv(&ctx, n, 8);
+        let mut proofs = 0;
+        for mask in 0..=255u8 {
+            let selected = ctx.and2(&wide, k(mask as u64)?)?;
+            for count in 0..=8u32 {
+                let n = k(count as u64)?;
+                let values = (0..16)
+                    .map(|x: u8| {
+                        let extended = (((x << 4) as i8) >> 4) as u8;
+                        let v = extended & mask;
+                        [
+                            v.checked_shl(count).unwrap_or(0),
+                            v.checked_shr(count).unwrap_or(0),
+                            ((v as i8) >> count.min(7)) as u8,
+                            v.wrapping_add(9).checked_shr(count).unwrap_or(0),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                for (pos, term) in [
+                    ctx.shl(&selected, &n)?,
+                    ctx.lshr(&selected, &n)?,
+                    ctx.ashr(&selected, &n)?,
+                    ctx.lshr(ctx.add(&selected, k(9)?)?, &n)?,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let expected: HashSet<_> = values.iter().map(|row| row[pos]).collect();
+                    if at_most_two_values(&term) {
+                        assert!(expected.len() <= 2, "mask {mask}, shift {count}, op {pos}");
+                        proofs += 1;
+                    }
+                }
+            }
+        }
+        assert!(proofs > 4000);
         Ok(())
     }
 
