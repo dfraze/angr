@@ -1109,6 +1109,8 @@ class VMDeobfuscation(Analysis):
     :ivar virtualizer:      The virtualizer that protects the function, which is one of `VIRTUALIZERS`.
     """
 
+    _round_gc_thresholds: tuple[int, int, int] | None = None
+
     @_restores_project_state
     def __init__(
         self,

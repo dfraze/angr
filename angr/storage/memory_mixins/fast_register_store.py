@@ -10,11 +10,12 @@ normal store.
 from __future__ import annotations
 
 from functools import cache
+from typing import cast
 
 from angr import claripy
 from angr import sim_options as o
 from angr.sim_state import SimState
-from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, SimInspector
+from angr.state_plugins.inspect import BP_AFTER, BP_BEFORE, EventType, SimInspector
 from angr.storage.memory_mixins.paged_memory.paged_memory_mixin import (
     _DEFAULT_EVENTS,
     PagedMemoryMixin,
@@ -167,7 +168,7 @@ NO_FAST_LOAD = object()
 _REGISTER_READ_HOOKS = frozenset(("load", "_load_one_addr", "_constrain_underconstrained_index"))
 
 
-def load_register(state, offset, size):
+def load_register(state, offset, size) -> claripy.ast.BV:
     """Read exactly as `state.registers.load(offset, size)`, including the default event policy."""
     mem = state.registers
     if (
@@ -180,7 +181,7 @@ def load_register(state, offset, size):
         # scanning instance overrides, options and the storage layout.
         and (
             not state.supports_inspect
-            or (type(inspector := state.inspect) is SimInspector and not inspector._breakpoints.get("reg_read"))
+            or (type(inspector := state.inspect) is SimInspector and not inspector._breakpoints.get(EventType.REG_READ))
         )
         and _REGISTER_READ_HOOKS.isdisjoint(vars(mem))
         and "_inspect" not in vars(state)
@@ -188,11 +189,11 @@ def load_register(state, offset, size):
     ):
         value = fast_register_load(state, offset, size, events=_DEFAULT_EVENTS)
         if value is not NO_FAST_LOAD:
-            return value
+            return cast("claripy.ast.BV", value)
     return mem.load(offset, size)
 
 
-def fast_register_load(state, offset, size, inspect=True, *, events=True):
+def fast_register_load(state, offset, size, inspect=True, *, events: object = True):
     """
     Run `state.registers.load(offset, size, action=None, inspect=inspect)` for an int or BVV offset and an int
     size. Return NO_FAST_LOAD and do nothing when the shortcut does not apply.
