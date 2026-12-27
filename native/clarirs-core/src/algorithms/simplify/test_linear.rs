@@ -103,8 +103,8 @@ fn cancellation_preserves_the_normal_form_of_a_negative_offset() -> Result<()> {
 fn cancellation_keeps_positive_and_minimum_offsets_as_additions() -> Result<()> {
     let ctx = Context::new();
     for (width, value) in [(1, 1), (8, 1), (8, 127), (8, 128), (32, 0x8000_0000)] {
-        let x = ctx.bvs(&format!("x{width}"), width)?;
-        let y = ctx.bvs(&format!("y{width}"), width)?;
+        let x = ctx.bvs(format!("x{width}"), width)?;
+        let y = ctx.bvs(format!("y{width}"), width)?;
         let offset = bvv(&ctx, value, width);
         let input = ctx.add_many([x.clone(), y.clone(), offset.clone()])?;
         let result = ctx.sub(input, &y)?.simplify()?;

@@ -69,11 +69,13 @@ mod tests {
     fn preserve_pending_children_across_nested_subtrees() -> Result<(), ClarirsError> {
         let ctx = Context::new();
         let leaves = (0..64)
-            .map(|i| ctx.bvs(&format!("v{i}"), 8))
+            .map(|i| ctx.bvs(format!("v{i}"), 8))
             .collect::<Result<Vec<_>, _>>()?;
         let mut tree = leaves[0].clone();
-        for pair in leaves[1..63].chunks_exact(2) {
-            tree = ctx.concat([pair[0].clone(), tree, pair[1].clone()])?;
+        let (pairs, tail) = leaves[1..63].as_chunks::<2>();
+        assert!(tail.is_empty());
+        for [left, right] in pairs {
+            tree = ctx.concat([left.clone(), tree, right.clone()])?;
         }
         let first = tree.clone();
         let root = ctx.concat([leaves[63].clone(), tree.clone(), leaves[62].clone(), tree])?;
