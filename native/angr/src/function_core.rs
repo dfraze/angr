@@ -1414,9 +1414,18 @@ impl FunctionIndex {
         self.labels.states.reserve(count);
     }
 
-    /// Build independent indexes concurrently. Every ordered map still
-    /// sees the records in creation order. The address set alone sorts.
+    /// Build the independent indexes concurrently inside a worker pool.
     pub(crate) fn index_recovered(&mut self, rows: &[IndexRow<'_>]) {
+        self.fill_recovered(rows, true);
+    }
+
+    /// Build the same indexes on the caller without starting the global pool.
+    pub(crate) fn index_recovered_serial(&mut self, rows: &[IndexRow<'_>]) {
+        self.fill_recovered(rows, false);
+    }
+
+    // Each ordered map sees the records in creation order. Only the address set sorts.
+    fn fill_recovered(&mut self, rows: &[IndexRow<'_>], parallel: bool) {
         let mut membership = Self {
             addrs: std::mem::take(&mut self.addrs),
             changes: std::mem::take(&mut self.changes),
@@ -1424,24 +1433,24 @@ impl FunctionIndex {
         };
         let mut next_count = self.next_count;
         let mut attributes = std::mem::take(&mut self.attributes);
-        rayon::scope(|scope| {
-            scope.spawn(|_| {
-                if membership.addrs.is_empty() && !membership.changes.enabled {
-                    membership.addrs = rows.iter().map(|f| f.addr).collect();
-                } else {
-                    for f in rows {
-                        membership.add(f.addr);
-                    }
-                }
-            });
-            scope.spawn(|_| {
+        let mut add_addresses = || {
+            if membership.addrs.is_empty() && !membership.changes.enabled {
+                membership.addrs = rows.iter().map(|f| f.addr).collect();
+            } else {
                 for f in rows {
-                    attributes
-                        .entry(f.addr)
-                        .or_insert_with(|| Attributes::new(true))
-                        .recover(true, f.flags, f.returning, f.blocks, &mut next_count);
+                    membership.add(f.addr);
                 }
-            });
+            }
+        };
+        let mut add_attributes = || {
+            for f in rows {
+                attributes
+                    .entry(f.addr)
+                    .or_insert_with(|| Attributes::new(true))
+                    .recover(true, f.flags, f.returning, f.blocks, &mut next_count);
+            }
+        };
+        let mut add_names = || {
             for f in rows {
                 let Some(f) = f.object else {
                     if let Some(meta) = f.stored {
@@ -1463,7 +1472,18 @@ impl FunctionIndex {
                     self.name_changed(f.addr, None, &f.name());
                 }
             }
-        });
+        };
+        if parallel {
+            rayon::scope(|scope| {
+                scope.spawn(|_| add_addresses());
+                scope.spawn(|_| add_attributes());
+                add_names();
+            });
+        } else {
+            add_addresses();
+            add_attributes();
+            add_names();
+        }
         self.addrs = membership.addrs;
         self.changes = membership.changes;
         self.next_count = next_count;
@@ -2428,27 +2448,33 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        for track in [false, true] {
-            let mut idx = FunctionIndex::default();
-            let cursor = track.then(|| idx.changes_cursor());
-            pool.install(|| idx.index_recovered(&rows));
-            assert_eq!(idx.addrs(), [10, 20, 30]);
-            assert_eq!(
-                idx.current_addrs("shared").collect::<Vec<_>>(),
-                [30, 10, 20]
-            );
-            assert_eq!(
-                idx.ordered_counts(None).map(|p| p.0).collect::<Vec<_>>(),
-                [30, 10, 20]
-            );
-            assert_eq!(idx.from_signature(10), Some("flirt"));
-            assert_eq!(idx.flags(10), Some(2));
-            assert!(idx.is_returning_unknown(10));
-            assert!(idx.is_nonreturning(20));
-            if let Some(c) = cursor {
-                let (added, removed, _) = idx.changes_since(c).unwrap();
-                assert_eq!(added, [10, 20, 30]);
-                assert!(removed.is_empty());
+        for parallel in [false, true] {
+            for track in [false, true] {
+                let mut idx = FunctionIndex::default();
+                let cursor = track.then(|| idx.changes_cursor());
+                if parallel {
+                    pool.install(|| idx.index_recovered(&rows));
+                } else {
+                    idx.index_recovered_serial(&rows);
+                }
+                assert_eq!(idx.addrs(), [10, 20, 30]);
+                assert_eq!(
+                    idx.current_addrs("shared").collect::<Vec<_>>(),
+                    [30, 10, 20]
+                );
+                assert_eq!(
+                    idx.ordered_counts(None).map(|p| p.0).collect::<Vec<_>>(),
+                    [30, 10, 20]
+                );
+                assert_eq!(idx.from_signature(10), Some("flirt"));
+                assert_eq!(idx.flags(10), Some(2));
+                assert!(idx.is_returning_unknown(10));
+                assert!(idx.is_nonreturning(20));
+                if let Some(c) = cursor {
+                    let (added, removed, _) = idx.changes_since(c).unwrap();
+                    assert_eq!(added, [10, 20, 30]);
+                    assert!(removed.is_empty());
+                }
             }
         }
     }

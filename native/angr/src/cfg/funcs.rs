@@ -2958,9 +2958,9 @@ impl FunctionsBuilder {
         Ok(empty)
     }
 
-    /// Index fresh graphs on Rayon while the GIL owner creates the
-    /// objects and fills the dictionary. Keep public initializers and
-    /// user-edited names on the ordinary, checked path.
+    /// Register staged graphs in creation order. Large batches can keep
+    /// private records in FunctionRows even when no worker pool is available.
+    /// Public initializers and edited names still use their Python objects.
     #[staticmethod]
     #[pyo3(signature=(callgraph, index, data, builder, cache=None))]
     fn _register_staged(
@@ -2975,13 +2975,12 @@ impl FunctionsBuilder {
             .staged
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("no staged functions"))?;
-        let Some(pool) = (pending.len() >= 8192)
-            .then(crate::cfg::parallel::pool)
-            .flatten()
-        else {
+        let large = pending.len() >= 8192;
+        let pool = large.then(crate::cfg::parallel::pool).flatten();
+        if !large || (pool.is_none() && cache.is_none()) {
             let funcs = PyList::new(py, builder._materialize_staged(py)?)?;
             return Ok(Self::register_functions(callgraph, index, data, &funcs, true)?.unwrap());
-        };
+        }
         let guards = builder
             .published
             .iter()
@@ -3028,17 +3027,27 @@ impl FunctionsBuilder {
             });
         }
         index.reserve_functions(rows.len());
-        pool.in_place_scope(|scope| -> PyResult<()> {
-            scope.spawn(|_| index.index_recovered(&rows));
-            scope.spawn(|_| {
-                for (i, row) in rows.iter().enumerate() {
-                    callgraph.add_node_at(row.addr, i);
-                }
-            });
+        let mut add_nodes = || {
+            for (i, row) in rows.iter().enumerate() {
+                callgraph.add_node_at(row.addr, i);
+            }
+        };
+        let publish = || {
             builder.complete_batch(py, cache.map(|c| (c, eligible.as_slice())), |i, obj| {
                 data.set_item(rows[i].addr, obj)
             })
-        })?;
+        };
+        if let Some(pool) = pool {
+            pool.in_place_scope(|scope| {
+                scope.spawn(|_| index.index_recovered(&rows));
+                scope.spawn(|_| add_nodes());
+                publish()
+            })?;
+        } else {
+            index.index_recovered_serial(&rows);
+            add_nodes();
+            publish()?;
+        }
         Ok(empty)
     }
 
