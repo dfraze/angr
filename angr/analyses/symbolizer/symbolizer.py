@@ -4,6 +4,7 @@ import logging
 import time
 import weakref
 from collections import Counter, defaultdict
+from typing import cast
 
 import networkx
 import pyvex
@@ -1385,7 +1386,7 @@ class Symbolizer(ForwardAnalysis, Analysis):  # pylint:disable=abstract-method
         if not vip.symbolic:
             return
         conds = {
-            leaf.args[0]: leaf
+            leaf.args[0]: cast("claripy.ast.Bool", leaf)
             for leaf in vip.leaf_asts()
             if leaf.op == "BoolS" and leaf.args[0].startswith("mba_state_split_cond")
         }
