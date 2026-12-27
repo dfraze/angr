@@ -839,7 +839,7 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
         } else {
             n
         };
-        if !ordered || !(2..=3).contains(&limit) || self.inner.plain_constraints().is_none() {
+        if !ordered || !(2..=3).contains(&limit) {
             return completions::sample_values(target, limit, limit);
         }
         let Some(mut values) = completions::sample_values(target, limit, limit - 1)? else {
@@ -849,14 +849,16 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
             // Exactly one more result would reach the limit. Check the
             // complement of the witnesses once, on an isolated solver.
             // Only UNSAT establishes that the existing set is exhaustive.
-            let mut remaining = self.inner.clone();
-            remaining.clear()?;
+            let Some(mut remaining) = self.inner.independent_solver() else {
+                return Ok(None);
+            };
             for v in &values {
                 remaining.add(&target.context().neq(target, v)?)?;
             }
             match remaining.eval(target) {
                 Err(ClarirsError::Unsat) => {}
                 Ok(v) if !values.contains(&v) => values.push(v),
+                Err(e @ ClarirsError::SolverUnknown(_)) => return Err(e),
                 _ => return Ok(None),
             }
         }
@@ -912,10 +914,17 @@ impl<'c, S: Solver<'c>> ModelCacheMixin<'c, S> {
                 && constraints
                     .iter()
                     .all(|c| c.variables().is_disjoint(target.variables()))
-                && let Ok(Some(values)) = self.free_witnesses(target, n)
             {
-                self.sat = Some(true);
-                return Ok(values);
+                match self.free_witnesses(target, n) {
+                    Ok(Some(values)) => {
+                        self.sat = Some(true);
+                        return Ok(values);
+                    }
+                    // Never turn a timeout into an exhaustion proof or
+                    // retry the query with another full timeout budget.
+                    Err(e @ ClarirsError::SolverUnknown(_)) => return Err(e),
+                    _ => {}
+                }
             }
         }
         let skip_evals = matches!(&pinned, Some(Some(form)) if matches!(form.op(), AstOp::BoolV(..) | AstOp::BVV(..)));
@@ -1712,6 +1721,7 @@ mod tests {
     struct StubSolver<'c> {
         ctx: &'c Context<'c>,
         zero_completion: bool,
+        unknown_on_missing: bool,
         constraints: Vec<AstRef<'c>>,
         sat: bool,
         eval_calls: Rc<Cell<usize>>,
@@ -1730,6 +1740,14 @@ mod tests {
     impl<'c> Solver<'c> for StubSolver<'c> {
         fn zero_completion(&self) -> bool {
             self.zero_completion
+        }
+
+        fn independent_solver(&self) -> Option<Self> {
+            self.unknown_on_missing.then(|| {
+                let mut probe = self.clone();
+                probe.constraints.clear();
+                probe
+            })
         }
 
         fn add(&mut self, c: &AstRef<'c>) -> Result<(), ClarirsError> {
@@ -1776,6 +1794,9 @@ mod tests {
         fn eval_n(&mut self, _: &AstRef<'c>, n: u32) -> Result<Vec<AstRef<'c>>, ClarirsError> {
             self.last_limit = n;
             self.eval_calls.set(self.eval_calls.get() + 1);
+            if self.unknown_on_missing && n == 1 {
+                return Err(ClarirsError::SolverUnknown("timeout".to_string()));
+            }
             Err(ClarirsError::UnsupportedOperation("stub".to_string()))
         }
         fn eval_unique(&mut self, e: &AstRef<'c>) -> Result<Vec<AstRef<'c>>, ClarirsError> {
@@ -1804,6 +1825,7 @@ mod tests {
         let inner = StubSolver {
             ctx,
             zero_completion: false,
+            unknown_on_missing: false,
             constraints: Vec::new(),
             sat,
             eval_calls: calls.clone(),
@@ -2191,6 +2213,35 @@ mod tests {
             }
         }
         assert!(proofs > 4000);
+        Ok(())
+    }
+
+    #[test]
+    fn a_timed_out_missing_value_is_neither_retried_nor_cached() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let (mut solver, calls) = stub(&ctx, true);
+        solver.inner_mut().zero_completion = true;
+        solver.inner_mut().unknown_on_missing = true;
+        let x = ctx.bvs("free", 8)?;
+        let missing = (0..=255)
+            .find(|v| {
+                (0..COMPLETION_PATTERNS)
+                    .all(|i| completions::word(i, x.hash_without_annotations(), 0) & 255 != *v)
+            })
+            .unwrap();
+        let term = ctx.ite(
+            ctx.eq_(&x, bv(&ctx, missing, 8)?)?,
+            bv(&ctx, 4, 8)?,
+            bv(&ctx, 6, 8)?,
+        )?;
+        for _ in 0..2 {
+            assert!(matches!(
+                solver.eval_for_cardinality(&term, 3),
+                Err(ClarirsError::SolverUnknown(reason)) if reason == "timeout"
+            ));
+            assert!(solver.eval_exhausted.is_empty());
+        }
+        assert_eq!(calls.get(), 2);
         Ok(())
     }
 

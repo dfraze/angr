@@ -523,8 +523,13 @@ impl<'c> Solver<'c> for Z3Solver<'c> {
 
     fn zero_completion(&self) -> bool {
         // eval_n_impl uses model completion on a fresh solver. No exclusions
-        // have been asserted for the first model.
-        self.plain_constraints().is_some()
+        // have been asserted for the first model. A timeout does not change
+        // how that model assigns variables absent from every assertion.
+        !self.unsat_core
+    }
+
+    fn independent_solver(&self) -> Option<Self> {
+        (!self.unsat_core).then(|| Self::new_with_timeout(self.ctx, self.timeout))
     }
 
     fn simplify(&mut self) -> Result<(), ClarirsError> {
@@ -1686,6 +1691,43 @@ mod tests {
     }
 
     #[test]
+    fn free_queries_preserve_timeout_and_assertions() -> Result<(), ClarirsError> {
+        let ctx = Context::new();
+        let mut raw = Z3Solver::new_with_timeout(&ctx, Some(5000));
+        let x = ctx.bvs("independent", 8)?;
+        let y = ctx.bvs("subject", 8)?;
+        let k = |v: u64| ctx.bvv(BitVec::from((v, 8)));
+        raw.add(&ctx.eq_(&y, k(9)?)?)?;
+        let empty = raw.independent_solver().unwrap();
+        assert_eq!(empty.timeout, raw.timeout);
+        assert!(empty.constraints()?.is_empty());
+        assert!(raw.plain_constraints().is_none());
+        let tracked = Z3Solver::new_with_options(&ctx, Some(5000), true);
+        assert!(tracked.independent_solver().is_none());
+        assert!(!tracked.zero_completion());
+        let mut cache = ModelCacheMixin::new(raw.clone());
+        assert!(cache.satisfiable()?);
+        for term in [
+            ctx.sub(k(17)?, ctx.and2(&x, k(64)?)?)?,
+            ctx.ite(ctx.eq_(&x, k(173)?)?, k(4)?, k(15)?)?,
+            ctx.ite(ctx.ult(&x, k(91)?)?, k(6)?, k(9)?)?,
+        ] {
+            let values = raw.eval_n(&term, 3)?;
+            assert_eq!(values.len(), 2);
+            assert_eq!(cache.eval_for_cardinality(&term, 3)?, values);
+            assert_eq!(cache.constraints()?, raw.constraints()?);
+        }
+        let mut branch = cache.clone();
+        branch.add(&ctx.eq_(&x, k(173)?)?)?;
+        assert_eq!(branch.eval_unique(&x)?, vec![k(173)?]);
+        assert_eq!(cache.eval_unique(&x)?.len(), 2);
+        branch.add(&ctx.eq_(&y, k(8)?)?)?;
+        assert!(!branch.satisfiable()?);
+        assert!(cache.satisfiable()?);
+        Ok(())
+    }
+
+    #[test]
     fn exact_witnesses_match_backend_order() -> Result<(), ClarirsError> {
         let ctx = Context::new();
         let x = ctx.bvs("free", 8)?;
@@ -1694,7 +1736,7 @@ mod tests {
         let k = |v: u64| ctx.bvv(BitVec::from((v, 8)));
         let mut raw = Z3Solver::new(&ctx);
         assert!(raw.zero_completion());
-        assert!(!Z3Solver::new_with_timeout(&ctx, Some(1000)).zero_completion());
+        assert!(Z3Solver::new_with_timeout(&ctx, Some(1000)).zero_completion());
         assert!(!Z3Solver::new_with_options(&ctx, None, true).zero_completion());
         let bit = ctx.and2(&x, k(16)?)?;
         let terms = [

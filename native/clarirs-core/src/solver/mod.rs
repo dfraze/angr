@@ -55,6 +55,13 @@ pub trait Solver<'c>: Clone + HasContext<'c> {
         false
     }
 
+    /// An empty instance for checking a query independent of all current
+    /// assertions, with the same timeout. Opt out for tracked assertions
+    /// or backends that cannot preserve the calling solver's options.
+    fn independent_solver(&self) -> Option<Self> {
+        None
+    }
+
     /// Simplify the constraints held internally by the solver
     fn simplify(&mut self) -> Result<(), ClarirsError>;
 
