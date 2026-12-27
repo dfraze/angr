@@ -86,6 +86,34 @@ fn test_partial_cancel_and_coefficients() -> Result<()> {
 }
 
 #[test]
+fn cancellation_preserves_the_normal_form_of_a_negative_offset() -> Result<()> {
+    let ctx = Context::new();
+    let x = ctx.bvs("x", 16)?;
+    let y = ctx.bvs("y", 16)?;
+    let expected = ctx.sub(&x, bvv(&ctx, 0x65a2, 16))?;
+    let after_cancel = ctx.sub(ctx.add(&expected, &y)?, &y)?.simplify()?;
+    let direct = ctx.add(&x, bvv(&ctx, 0x9a5e, 16))?.simplify()?;
+    assert_eq!(direct, expected);
+    assert_eq!(after_cancel, expected);
+    assert_eq!(after_cancel.simplify()?, expected);
+    Ok(())
+}
+
+#[test]
+fn cancellation_keeps_positive_and_minimum_offsets_as_additions() -> Result<()> {
+    let ctx = Context::new();
+    for (width, value) in [(1, 1), (8, 1), (8, 127), (8, 128), (32, 0x8000_0000)] {
+        let x = ctx.bvs(&format!("x{width}"), width)?;
+        let y = ctx.bvs(&format!("y{width}"), width)?;
+        let offset = bvv(&ctx, value, width);
+        let input = ctx.add_many([x.clone(), y.clone(), offset.clone()])?;
+        let result = ctx.sub(input, &y)?.simplify()?;
+        assert_eq!(result, ctx.add(x, offset)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_wraparound_and_widths() -> Result<()> {
     let ctx = Context::new();
     let x = ctx.bvs("x", 32)?;

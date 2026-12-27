@@ -19,6 +19,18 @@ enum Arithmetic {
     Mul,
 }
 
+/// Write a negative offset as subtraction of its magnitude. The signed
+/// minimum is its own negation, so it must stay an addition.
+pub(super) fn subtrahend(offset: &BitVec) -> Result<Option<BitVec>, ClarirsError> {
+    if offset.len() > 1 && offset.sign() {
+        let magnitude = (-offset.clone())?;
+        if !magnitude.sign() {
+            return Ok(Some(magnitude));
+        }
+    }
+    Ok(None)
+}
+
 /// Flatten one level, fold constants to the right, and remove identities.
 /// Most operands already have this form. In that case reuse their vector
 /// and avoid interning another copy of a trailing literal.
@@ -592,22 +604,16 @@ pub(crate) fn simplify_bv<'c>(
                 0 => Ok(ctx.bvv(BitVec::zeros(size))?),
                 1 => Ok(sym_args.into_iter().next().unwrap()),
                 _ => {
-                    // x + c with the sign bit of c set is x - (-c), so that one value has one
-                    // form. The smallest signed value is its own negation and stays an Add.
                     if let AstOp::BVV(c) = sym_args[sym_args.len() - 1].op()
-                        && c.len() > 1
-                        && c.sign()
+                        && let Some(magnitude) = subtrahend(c)?
                     {
-                        let negated = (-c.clone())?;
-                        if !negated.sign() {
-                            sym_args.pop();
-                            let sum = if sym_args.len() == 1 {
-                                sym_args.pop().unwrap()
-                            } else {
-                                ctx.add_many(sym_args)?
-                            };
-                            return state.rerun(ctx.sub(sum, ctx.bvv(negated)?)?);
-                        }
+                        sym_args.pop();
+                        let sum = if sym_args.len() == 1 {
+                            sym_args.pop().unwrap()
+                        } else {
+                            ctx.add_many(sym_args)?
+                        };
+                        return state.rerun(ctx.sub(sum, ctx.bvv(magnitude)?)?);
                     }
                     if changed {
                         state.rerun(ctx.add_many(sym_args)?)

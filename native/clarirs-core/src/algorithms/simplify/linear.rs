@@ -171,6 +171,16 @@ pub(super) fn cancel_terms<'c>(
             pos.push(ctx.mul(rep, ctx.bvv(coeff.into_owned())?)?);
         }
     }
+    // A cancellation result goes directly into the simplification cache.
+    // Give its final sum the same form as the ordinary addition rule.
+    // Otherwise cancelling y in (x - c + y) - y can cache x + (-c) as
+    // already simplified and change the result of a later addition.
+    if neg.is_empty()
+        && !pos.is_empty()
+        && let Some(magnitude) = super::bv::subtrahend(&constant)?
+    {
+        return Ok(Some(ctx.sub(sum(ctx, pos)?, ctx.bvv(magnitude)?)?));
+    }
     if !constant.is_zero() {
         pos.push(ctx.bvv(constant)?);
     }
